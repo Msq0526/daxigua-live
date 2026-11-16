@@ -1,0 +1,241 @@
+import { genId } from "./audit";
+import { q, q1, exec } from "./mysql";
+
+/**
+ * 支付订单 / 提现申请 —— MySQL 实现（P1 迁移）
+ * 金额一律存"分"（整数），避免浮点；对外仍返回元/币的语义由调用方换算。
+ */
+export type OrderStatus =
+  | "pending"
+  | "pending_review"
+  | "paid"
+  | "failed"
+  | "refunded"
+  | "expired";
+
+export interface PaymentOrderRow {
+  id: string;
+  userId: string;
+  amount: number;
+  coins: number;
+  rate: number;
+  provider: string;
+  status: OrderStatus;
+  remarkCode: string;
+  payerNote?: string;
+  screenshotUrl?: string;
+  reviewedBy?: string;
+  reviewedAt?: number;
+  createdAt: number;
+}
+
+interface RawOrder {
+  id: string;
+  user_id: string;
+  amount_fen: string | number;
+  coins: string | number;
+  rate: string | number;
+  provider: string;
+  status: OrderStatus;
+  remark_code: string;
+  payer_note: string | null;
+  screenshot_url: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | number | null;
+  created_at: string | number;
+}
+
+function mapOrder(r: RawOrder): PaymentOrderRow {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    amount: Number(r.amount_fen) / 100,
+    coins: Number(r.coins),
+    rate: Number(r.rate),
+    provider: r.provider,
+    status: r.status,
+    remarkCode: r.remark_code,
+    payerNote: r.payer_note ?? undefined,
+    screenshotUrl: r.screenshot_url ?? undefined,
+    reviewedBy: r.reviewed_by ?? undefined,
+    reviewedAt: r.reviewed_at ? Number(r.reviewed_at) : undefined,
+    createdAt: Number(r.created_at),
+  };
+}
+
+/** 订单备注码：6 位大写字母数字（用户转账时填在备注里，用于人工匹配到账） */
+function makeRemarkCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 去掉易混字符 I/O/0/1
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return out;
+}
+
+export async function createPaymentOrder(input: {
+  userId: string;
+  amountFen: number;
+  coins: number;
+  rate: number;
+  provider: string;
+  orderId?: string;
+}): Promise<PaymentOrderRow> {
+  const id = input.orderId ?? genId("ord_");
+  const now = Date.now();
+
+  // 备注码唯一：冲突就重试
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const remarkCode = makeRemarkCode();
+    try {
+      await exec(
+        `INSERT INTO payment_orders (id, user_id, amount_fen, coins, rate, provider, status,
+                                     remark_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        [id, input.userId, input.amountFen, input.coins, input.rate, input.provider, remarkCode, now, now],
+      );
+      return {
+        id,
+        userId: input.userId,
+        amount: input.amountFen / 100,
+        coins: input.coins,
+        rate: input.rate,
+        provider: input.provider,
+        status: "pending",
+        remarkCode,
+        createdAt: now,
+      };
+    } catch (e) {
+      const code = (e as Error & { code?: string }).code;
+      if (code !== "ER_DUP_ENTRY" || attempt === 4) throw e;
+    }
+  }
+  throw new Error("createPaymentOrder: 生成备注码失败");
+}
+
+export async function getPaymentOrder(orderId: string): Promise<PaymentOrderRow | null> {
+  const row = await q1<RawOrder>("SELECT * FROM payment_orders WHERE id = ? LIMIT 1", [orderId]);
+  return row ? mapOrder(row) : null;
+}
+
+/** 用户提交"我已完成转账"（填备注/交易号，可选截图） */
+export async function claimPaymentOrder(
+  orderId: string,
+  input: { payerNote?: string; screenshotUrl?: string },
+): Promise<void> {
+  await exec(
+    `UPDATE payment_orders SET status = 'pending_review', payer_note = ?, screenshot_url = ?, updated_at = ?
+      WHERE id = ? AND status IN ('pending','pending_review')`,
+    [input.payerNote ?? null, input.screenshotUrl ?? null, Date.now(), orderId],
+  );
+}
+
+export async function setPaymentOrderStatus(
+  orderId: string,
+  status: OrderStatus,
+  opts: { reviewedBy?: string } = {},
+): Promise<void> {
+  await exec(
+    `UPDATE payment_orders SET status = ?, reviewed_by = COALESCE(?, reviewed_by), reviewed_at = ?, updated_at = ?
+      WHERE id = ?`,
+    [status, opts.reviewedBy ?? null, Date.now(), Date.now(), orderId],
+  );
+}
+
+export async function listPaymentOrders(opts: {
+  status?: OrderStatus;
+  userId?: string;
+  limit?: number;
+}): Promise<PaymentOrderRow[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.status) {
+    where.push("status = ?");
+    params.push(opts.status);
+  }
+  if (opts.userId) {
+    where.push("user_id = ?");
+    params.push(opts.userId);
+  }
+  params.push(opts.limit ?? 100);
+  const rows = await q<RawOrder>(
+    `SELECT * FROM payment_orders
+      ${where.length ? "WHERE " + where.join(" AND ") : ""}
+      ORDER BY created_at DESC LIMIT ?`,
+    params,
+  );
+  return rows.map(mapOrder);
+}
+
+/* ---------------- 提现 ---------------- */
+
+export type WithdrawalStatus = "pending" | "processing" | "completed" | "rejected";
+
+export async function createWithdrawal(input: {
+  userId: string;
+  amountFen: number;
+  feeFen: number;
+  netFen: number;
+  accountInfo?: string;
+}): Promise<string> {
+  const id = genId("wd_");
+  const now = Date.now();
+  await exec(
+    `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, status, account_info, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    [id, input.userId, input.amountFen, input.feeFen, input.netFen, input.accountInfo ?? null, now, now],
+  );
+  return id;
+}
+
+export async function getWithdrawal(id: string) {
+  return q1<{
+    id: string;
+    user_id: string;
+    amount_fen: string | number;
+    fee_fen: string | number;
+    net_fen: string | number;
+    status: WithdrawalStatus;
+    created_at: string | number;
+  }>("SELECT * FROM withdrawals WHERE id = ? LIMIT 1", [id]);
+}
+
+export async function setWithdrawalStatus(
+  id: string,
+  status: WithdrawalStatus,
+  reviewedBy?: string,
+): Promise<void> {
+  await exec(
+    `UPDATE withdrawals SET status = ?, reviewed_by = COALESCE(?, reviewed_by), reviewed_at = ?, updated_at = ?
+      WHERE id = ?`,
+    [status, reviewedBy ?? null, Date.now(), Date.now(), id],
+  );
+}
+
+export async function listWithdrawals(status?: WithdrawalStatus, limit = 100) {
+  const rows = await q<{
+    id: string;
+    user_id: string;
+    amount_fen: string | number;
+    fee_fen: string | number;
+    net_fen: string | number;
+    status: WithdrawalStatus;
+    account_info: string | null;
+    created_at: string | number;
+    reviewed_at: string | number | null;
+  }>(
+    `SELECT * FROM withdrawals ${status ? "WHERE status = ?" : ""} ORDER BY created_at DESC LIMIT ?`,
+    status ? [status, limit] : [limit],
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    userId: r.user_id,
+    amount: Number(r.amount_fen) / 100,
+    fee: Number(r.fee_fen) / 100,
+    net: Number(r.net_fen) / 100,
+    status: r.status,
+    accountInfo: r.account_info ?? undefined,
+    createdAt: Number(r.created_at),
+    reviewedAt: r.reviewed_at ? Number(r.reviewed_at) : undefined,
+  }));
+}

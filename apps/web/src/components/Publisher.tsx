@@ -1,0 +1,195 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+/**
+ * 主播端浏览器推流（WHIP）。
+ *
+ * getUserMedia 采集摄像头/麦克风 → RTCPeerConnection 加 sendonly 轨道 →
+ * POST SDP offer 到 MediaMTX 的 /<streamKey>/whip → 应用 answer → 观众 WHEP 可拉。
+ * 断开时发 WHIP DELETE + 停轨道 + 关闭 pc。
+ */
+
+type State = "idle" | "preparing" | "live" | "error";
+
+interface Props {
+  /** MediaMTX 路径名（房间的 streamKey） */
+  streamKey?: string;
+  /** WHIP 基址，如 http://localhost:8889 */
+  whipBaseUrl?: string;
+  /** 推流成功（房间置 active 由服务端 hook 完成） */
+  onLive?: () => void;
+  /** 推流结束 */
+  onEnd?: () => void;
+}
+
+export default function Publisher({
+  streamKey,
+  whipBaseUrl,
+  onLive,
+  onEnd,
+}: Props) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const sessionUrlRef = useRef<string | null>(null);
+  const [state, setState] = useState<State>("idle");
+  const [errMsg, setErrMsg] = useState("");
+  const [micOn, setMicOn] = useState(true);
+  const [camOn, setCamOn] = useState(true);
+
+  const whipUrl = streamKey && whipBaseUrl ? `${whipBaseUrl}/${streamKey}/whip` : undefined;
+
+  const teardown = useCallback(() => {
+    const url = sessionUrlRef.current;
+    if (url) {
+      // WHIP DELETE：让 MediaMTX 立即释放路径
+      void fetch(url, { method: "DELETE" }).catch(() => {});
+      sessionUrlRef.current = null;
+    }
+    pcRef.current?.close();
+    pcRef.current = null;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
+  useEffect(() => () => teardown(), [teardown]);
+
+  const start = useCallback(async () => {
+    if (!whipUrl || state !== "idle") return;
+    setState("preparing");
+    setErrMsg("");
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: { echoCancellation: true, noiseSuppression: true },
+      });
+      streamRef.current = media;
+
+      const pc = new RTCPeerConnection({
+        iceServers: [], // 本机/内网部署无需 STUN；跨网再配
+      });
+      pcRef.current = pc;
+      media.getTracks().forEach((track) => pc.addTrack(track, media));
+
+      // 收集完 ICE 再发 offer（内网 immediate complete）
+      await new Promise<void>((resolve) => {
+        if (pc.iceGatheringState === "complete") return resolve();
+        const done = () => resolve();
+        pc.addEventListener("icegatheringstatechange", () => {
+          if (pc.iceGatheringState === "complete") done();
+        });
+        setTimeout(done, 1500); // 兜底
+      });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      const res = await fetch(whipUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: pc.localDescription?.sdp ?? "",
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => "");
+        throw new Error(`WHIP ${res.status}: ${txt.slice(0, 120)}`);
+      }
+      const answerSdp = await res.text();
+      const answerType = res.headers.get("Content-Type")?.includes("sdp") ? "answer" : "answer";
+      await pc.setRemoteDescription({ type: answerType, sdp: answerSdp });
+
+      // WHIP 标准头：Location 是会话 URL，用于 DELETE
+      const loc = res.headers.get("Location");
+      if (loc) {
+        sessionUrlRef.current = new URL(loc, whipUrl).toString();
+      }
+
+      // 本地预览
+      if (videoRef.current) {
+        videoRef.current.srcObject = media;
+        await videoRef.current.play().catch(() => {});
+      }
+
+      pc.addEventListener("iceconnectionstatechange", () => {
+        if (["failed", "disconnected", "closed"].includes(pc.iceConnectionState)) {
+          setState("error");
+          setErrMsg(`连接断开：${pc.iceConnectionState}`);
+          teardown();
+          onEnd?.();
+        }
+      });
+
+      setState("live");
+      onLive?.();
+    } catch (e) {
+      teardown();
+      setState("error");
+      setErrMsg(e instanceof Error ? e.message : String(e));
+    }
+  }, [whipUrl, state, teardown, onLive, onEnd]);
+
+  const stop = useCallback(() => {
+    teardown();
+    setState("idle");
+    setErrMsg("");
+    onEnd?.();
+  }, [teardown, onEnd]);
+
+  const toggleMic = () => {
+    const t = streamRef.current?.getAudioTracks()[0];
+    if (t) {
+      t.enabled = !t.enabled;
+      setMicOn(t.enabled);
+    }
+  };
+  const toggleCam = () => {
+    const t = streamRef.current?.getVideoTracks()[0];
+    if (t) {
+      t.enabled = !t.enabled;
+      setCamOn(t.enabled);
+    }
+  };
+
+  if (!streamKey) return null;
+
+  return (
+    <div className="card publisher-card">
+      <h3>📡 开始直播（浏览器推流）</h3>
+      <p className="muted">
+        使用摄像头/麦克风直接开播，观众进房间即可观看。也可以用下方 RTMP 地址 + OBS 推流。
+      </p>
+
+      {state === "idle" && (
+        <button className="btn-primary" onClick={start}>
+          🎬 开播
+        </button>
+      )}
+
+      {state === "preparing" && (
+        <p>⏳ 正在请求摄像头/麦克风并建立连接…</p>
+      )}
+
+      {(state === "live" || state === "error") && (
+        <div className="publisher-preview">
+          <video
+            ref={videoRef}
+            autoPlay
+            muted
+            playsInline
+            style={{ width: "100%", maxWidth: 640, borderRadius: 8, background: "#000" }}
+          />
+          <div className="publisher-controls">
+            <span className="live-badge">
+              {state === "live" ? "🔴 直播中" : "⚠️ 已断开"}
+            </span>
+            <button onClick={toggleMic}>{micOn ? "🎙️ 关麦" : "🔇 开麦"}</button>
+            <button onClick={toggleCam}>{camOn ? "📷 关摄像头" : "📷 开摄像头"}</button>
+            <button className="btn-danger" onClick={stop}>
+              ⏹️ 结束直播
+            </button>
+          </div>
+          {state === "error" && <p className="alert-error">{errMsg}</p>}
+        </div>
+      )}
+    </div>
+  );
+}

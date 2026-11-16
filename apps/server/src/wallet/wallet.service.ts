@@ -1,0 +1,279 @@
+import { Injectable } from "@nestjs/common";
+import { ErrorCode, Keys, type WithdrawalStatus } from "@starlive/shared";
+import { acquireLock } from "../common/lock";
+import { BizException } from "../common/errors";
+import { redis } from "../common/redis";
+import {
+  claimPaymentOrder,
+  createPaymentOrder,
+  createWithdrawal,
+  getPaymentOrder,
+  getWithdrawal,
+  listPaymentOrders,
+  listWithdrawals,
+  setPaymentOrderStatus,
+  setWithdrawalStatus,
+  type OrderStatus,
+} from "../common/payment-store";
+import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
+import { PaymentService } from "../payment/payment.service";
+import { SystemService } from "../system/system.service";
+
+@Injectable()
+export class WalletService {
+  constructor(
+    private readonly payment: PaymentService,
+    private readonly system: SystemService,
+  ) {}
+
+  async balance(userId: string) {
+    const b = await getBalance(userId);
+    return { coins: b.coins, totalRecharged: b.totalRecharged, totalWithdrawn: b.totalWithdrawn };
+  }
+
+  async transactions(userId: string, limit = 50) {
+    const { listTransactions } = await import("../common/wallet-store");
+    return listTransactions(userId, Math.min(Math.max(limit, 1), 100));
+  }
+
+  async getDistribute(userId: string) {
+    const raw = await redis().hgetall(Keys.userDistribute(userId));
+    return raw ?? {};
+  }
+
+  async setDistribute(userId: string, input: { payeeId: string; payeeName: string }) {
+    if (!input.payeeId) throw new BizException(ErrorCode.INVALID_AMOUNT, "收款人不能为空");
+    await redis().hset(Keys.userDistribute(userId), {
+      payeeId: input.payeeId,
+      payeeName: input.payeeName ?? "",
+    });
+    return { ok: true };
+  }
+
+  /** 下单：订单落 MySQL，再由渠道生成支付参数（收款码 / 表单 / 跳转链接） */
+  async createOrder(userId: string, coins: number, provider: string) {
+    if (!Number.isFinite(coins) || coins <= 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额无效");
+    }
+    const cfg = await this.system.getConfig();
+    const rate = Number(cfg.gift_coin_ratio ?? 100) || 100; // 1 元 = rate 币
+    const amount = Math.round((coins / rate) * 100) / 100; // 元
+    if (amount <= 0) throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额过小");
+
+    const order = await createPaymentOrder({
+      userId,
+      amountFen: Math.round(amount * 100),
+      coins,
+      rate,
+      provider,
+    });
+
+    const payResult = await this.payment.createOrder(provider, {
+      orderId: order.id,
+      amount: order.amount,
+      coins,
+      subject: `充值 ${coins} ${cfg.currency_name ?? "星币"}`,
+    });
+
+    return {
+      orderId: order.id,
+      amount: order.amount,
+      coins,
+      remarkCode: order.remarkCode,
+      payResult,
+    };
+  }
+
+  /** 我的充值订单 */
+  async myOrders(userId: string, limit = 20) {
+    const rows = await listPaymentOrders({ userId, limit });
+    return rows.map((o) => ({
+      orderId: o.id,
+      amount: o.amount,
+      coins: o.coins,
+      provider: o.provider,
+      status: o.status,
+      remarkCode: o.remarkCode,
+      createdAt: o.createdAt,
+      reviewedAt: o.reviewedAt,
+    }));
+  }
+
+  /** 用户声明"我已转账"：订单进入待人工核对 */
+  async claimOrder(
+    userId: string,
+    orderId: string,
+    input: { payerNote?: string; screenshotUrl?: string },
+  ) {
+    const order = await getPaymentOrder(orderId);
+    if (!order) throw new BizException(ErrorCode.NOT_FOUND, "订单不存在", 404);
+    if (order.userId !== userId) throw new BizException(ErrorCode.FORBIDDEN, "无权操作该订单", 403);
+    if (order.status === "paid") return { status: "paid" as const };
+    if (order.status === "expired" || order.status === "failed") {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "订单已关闭，请重新下单");
+    }
+    await claimPaymentOrder(orderId, input);
+    return { status: "pending_review" as const };
+  }
+
+  /** 管理员：按状态查订单（收款码核账用） */
+  async adminListOrders(status?: OrderStatus, limit = 100) {
+    const rows = await listPaymentOrders({ status, limit });
+    return rows.map((o) => ({
+      orderId: o.id,
+      userId: o.userId,
+      amount: o.amount,
+      coins: o.coins,
+      provider: o.provider,
+      status: o.status,
+      remarkCode: o.remarkCode,
+      payerNote: o.payerNote,
+      screenshotUrl: o.screenshotUrl,
+      reviewedBy: o.reviewedBy,
+      reviewedAt: o.reviewedAt,
+      createdAt: o.createdAt,
+    }));
+  }
+
+  /** 幂等入账（网关回调 / 手动补单 / 后台核账共用） */
+  private async creditOrder(orderId: string, tradeNo: string, expectAmount?: number) {
+    const release = await acquireLock(`payment:${orderId}`, 15000);
+    if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    try {
+      const order = await getPaymentOrder(orderId);
+      if (!order) throw new BizException(ErrorCode.NOT_FOUND, "订单不存在", 404);
+      if (order.status === "paid") {
+        return { alreadyPaid: true as const, coins: order.coins };
+      }
+      // 已关闭订单（超时过期 / 人工驳回 / 已退款）不得再入账：
+      // 网关迟到通知、重放旧通知都到这里挡住，防止"关闭单复活"造成资金损失
+      if (order.status === "expired" || order.status === "failed" || order.status === "refunded") {
+        throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, `订单已关闭（${order.status}），拒绝入账`);
+      }
+      if (expectAmount !== undefined && Math.abs(order.amount - expectAmount) > 0.001) {
+        throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, "金额不一致");
+      }
+
+      await applyBalanceDelta(order.userId, { coins: order.coins, totalRecharged: order.coins });
+      const b = await getBalance(order.userId);
+      await addTransaction(order.userId, "recharge", order.coins, b.coins, `${orderId}@${tradeNo}`);
+      await setPaymentOrderStatus(orderId, "paid");
+      // 充值等级：累计充值定级 + 当月累计充值额（严格续费制），同步免费连麦次数
+      const { onRecharge } = await import("../common/level-store");
+      await onRecharge(order.userId, order.coins).catch(() => undefined);
+      return { alreadyPaid: false as const, coins: order.coins };
+    } finally {
+      await release();
+    }
+  }
+
+  async paymentCallback(provider: string, payload: unknown) {
+    const verified = await this.payment.verifyCallback(provider, payload);
+    const orderId = verified.orderId;
+    if (!orderId) throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, "订单号缺失");
+
+    const r = await this.creditOrder(orderId, verified.providerTradeNo, verified.amount);
+    if (r.alreadyPaid) {
+      return { code: ErrorCode.ORDER_ALREADY_PAID, message: "already paid" };
+    }
+    return { ok: true };
+  }
+
+  /** 用户主动同步订单：向渠道查单，已支付则入账 */
+  async syncOrder(userId: string, orderId: string) {
+    const order = await getPaymentOrder(orderId);
+    if (!order) throw new BizException(ErrorCode.NOT_FOUND, "订单不存在", 404);
+    if (order.userId !== userId) throw new BizException(ErrorCode.FORBIDDEN, "无权操作该订单", 403);
+    if (order.status === "paid") return { status: "paid", coins: order.coins };
+
+    const status = await this.payment.queryOrder(order.provider, orderId);
+    if (status !== "paid") return { status: order.status };
+
+    const r = await this.creditOrder(orderId, `sync_${order.provider}`);
+    return { status: "paid", coins: r.coins };
+  }
+
+  /** 管理员手动补单 / 收款码核账通过：跳过网关验签直接入账 */
+  async adminCompleteOrder(orderId: string, adminId?: string) {
+    const r = await this.creditOrder(orderId, adminId ? `admin_${adminId}` : "admin_manual");
+    if (r.alreadyPaid) {
+      throw new BizException(ErrorCode.ORDER_ALREADY_PAID, "订单已是已支付状态");
+    }
+    return { ok: true, coins: r.coins };
+  }
+
+  /** 管理员驳回（收款码核对不通过 / 未收到款） */
+  async adminRejectOrder(orderId: string, adminId: string) {
+    const order = await getPaymentOrder(orderId);
+    if (!order) throw new BizException(ErrorCode.NOT_FOUND, "订单不存在", 404);
+    if (order.status === "paid") {
+      throw new BizException(ErrorCode.ORDER_ALREADY_PAID, "订单已入账，无法驳回");
+    }
+    await setPaymentOrderStatus(orderId, "failed", { reviewedBy: adminId });
+    return { ok: true };
+  }
+
+  async requestWithdrawal(userId: string, amount: number) {
+    const cfg = await this.system.getConfig();
+    const min = Number(cfg.min_withdrawal ?? 10);
+    const feeRate = Number(cfg.withdrawal_fee ?? 20);
+    if (!Number.isFinite(amount) || amount < min) {
+      throw new BizException(
+        ErrorCode.WITHDRAW_BELOW_MIN,
+        `最低提现 ${min} ${cfg.currency_name ?? "星币"}`,
+      );
+    }
+    const b = await getBalance(userId);
+    if (b.coins < amount) {
+      throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "余额不足");
+    }
+    const fee = Math.round(amount * feeRate) / 100;
+    await applyBalanceDelta(userId, { coins: -amount, frozenCoins: amount });
+    const id = await createWithdrawal({
+      userId,
+      amountFen: Math.round(amount * 100),
+      feeFen: Math.round(fee * 100),
+      netFen: Math.round((amount - fee) * 100),
+    });
+    return { id };
+  }
+
+  async adminProcessWithdrawal(id: string, action: "approve" | "reject", adminId: string) {
+    const release = await acquireLock(`withdrawal:${id}`, 15000);
+    if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    try {
+      const wd = await getWithdrawal(id);
+      if (!wd) throw new BizException(ErrorCode.NOT_FOUND, "提现申请不存在");
+      if (wd.status !== "pending") throw new BizException(ErrorCode.INVALID_AMOUNT, "该申请已处理");
+
+      const amount = Number(wd.amount_fen) / 100;
+      const net = Number(wd.net_fen) / 100;
+      let status: WithdrawalStatus;
+
+      if (action === "approve") {
+        await this.callDistributeApi(wd.user_id, net);
+        await applyBalanceDelta(wd.user_id, { frozenCoins: -amount, totalWithdrawn: net });
+        await addTransaction(wd.user_id, "withdrawal", net, (await getBalance(wd.user_id)).coins, id);
+        status = "completed";
+      } else {
+        await applyBalanceDelta(wd.user_id, { frozenCoins: -amount, coins: amount });
+        status = "rejected";
+      }
+
+      await setWithdrawalStatus(id, status, adminId);
+      return { ok: true, status };
+    } finally {
+      await release();
+    }
+  }
+
+  async listWithdrawalsByStatus(status: string) {
+    return listWithdrawals(status as WithdrawalStatus, 100);
+  }
+
+  private async callDistributeApi(userId: string, amount: number): Promise<void> {
+    // LPay 提现分发（P3 接入真实接口）
+    void userId;
+    void amount;
+  }
+}

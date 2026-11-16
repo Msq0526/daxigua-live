@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Runtime data
+recordings/
+data/
+
+# Redis 本地数据
+*.rdb
+
+# 收款码上传图片（运行时数据，不入库）
+apps/server/uploads/
+
+# App 安装包（体积大，不进 git；由 mobile/android 构建产物复制到 web/public/downloads/）
+apps/web/public/downloads/
+mobile/app-release-perm-preview.apk
+mobile/*.apk
+infra/bin/mediamtx
+infra/bin/*.tar.gz
+apps/web/public/downloads/*.apk

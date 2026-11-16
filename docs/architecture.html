@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: inherit; font-size: 13px; line-height: 1.5; background: transparent; }
+  .wrap { width: 1020px; padding: 4px 0 8px; }
+  h1 { font-size: 17px; margin: 0 0 2px; font-weight: 700; }
+  .sub { color: var(--muted-foreground, #6b7280); font-size: 12px; margin-bottom: 14px; }
+  .legend { display: flex; gap: 14px; font-size: 11.5px; color: var(--muted-foreground, #6b7280); margin-bottom: 12px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
+  .ok { background: #22c55e; } .part { background: #f59e0b; } .todo { background: #94a3b8; }
+
+  .layer { border: 1px solid var(--border, rgba(148,163,184,.35)); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; background: transparent; }
+  .layer-title { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted-foreground, #6b7280); margin-bottom: 8px; }
+  .row { display: flex; gap: 8px; }
+  .box { flex: 1; border: 1px solid var(--border, rgba(148,163,184,.35)); border-radius: 8px; padding: 8px 10px; }
+  .box b { font-size: 13px; font-weight: 600; }
+  .box .m { font-size: 11.5px; color: var(--muted-foreground, #6b7280); margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border, rgba(148,163,184,.35)); margin-left: 6px; color: var(--muted-foreground, #6b7280); }
+  .b-ok { color: #16a34a; border-color: #16a34a55; }
+  .b-part { color: #b45309; border-color: #b4530955; }
+  .b-todo { color: var(--muted-foreground, #6b7280); }
+
+  .arrow { text-align: left; color: var(--muted-foreground, #6b7280); font-size: 11px; padding: 0 0 0 24px; margin: -3px 0 5px; }
+  .arrow span { border-left: 1px solid var(--border, rgba(148,163,184,.35)); padding-left: 8px; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border, rgba(148,163,184,.35)); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .c-ok { border-color: #22c55e66; }
+  .c-todo { color: var(--muted-foreground, #6b7280); border-style: dashed; }
+
+  .split { display: flex; gap: 8px; }
+  .split > .layer { flex: 1; margin-bottom: 0; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border, rgba(148,163,184,.35)); }
+  th { color: var(--muted-foreground, #6b7280); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+
+  .gantt { margin-top: 4px; }
+  .grow { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .gname { width: 62px; font-size: 12px; font-family: ui-monospace, monospace; color: var(--muted-foreground, #6b7280); }
+  .gtrack { flex: 1; height: 20px; border: 1px solid var(--border, rgba(148,163,184,.35)); border-radius: 5px; position: relative; }
+  .gbar { position: absolute; top: -1px; height: 20px; border-radius: 4px; font-size: 10.5px; color: #fff; display: flex; align-items: center; padding: 0 6px; overflow: hidden; white-space: nowrap; }
+  .gdesc { width: 330px; font-size: 11.5px; color: var(--muted-foreground, #6b7280); padding-left: 4px; }
+  .done { background: #16a34a; } .doing { background: #d97706; } .plan { background: #64748b; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>直播平台 · 当前架构与开发计划</h1>
+  <div class="sub">基座 StarLive (Apache-2.0) · 2026-11-13 实测状态 · 工作目录 ~/Desktop/billd-live/live-platform</div>
+
+  <div class="legend">
+    <span><i class="dot ok"></i>已跑通并实测</span>
+    <span><i class="dot part"></i>部分完成</span>
+    <span><i class="dot todo"></i>规划中</span>
+  </div>
+
+  <!-- 客户端层 -->
+  <div class="layer">
+    <div class="layer-title">客户端层</div>
+    <div class="row">
+      <div class="box"><b>Web 端</b><span class="badge b-ok">已跑通</span>
+        <div class="m">React 18 + Vite · Tailwind · hls.js</div>
+        <div class="m">26 页（含 10 个后台页）· 弹幕/礼物/红包/抽奖</div>
+      </div>
+      <div class="box"><b>App 端</b><span class="badge b-todo">规划</span>
+        <div class="m">React Native + Expo (TS) · Android 首发</div>
+        <div class="m">观看端 + 主播端（手机开播 + 免费滤镜）</div>
+      </div>
+      <div class="box"><b>推流端</b><span class="badge b-ok">PC 可用</span>
+        <div class="m">OBS / FFmpeg → RTMP（实测通）</div>
+        <div class="m">手机推流：规划（RootEncoder + 免费美颜）</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="arrow"><span>HTTP · WebSocket · RTMP</span></div>
+
+  <!-- 接入层 -->
+  <div class="layer">
+    <div class="layer-title">接入层</div>
+    <div class="row">
+      <div class="box"><b>NestJS 单端口一体化</b><span class="badge b-ok">已跑通</span>
+        <div class="m">:3000　/api/*　13 controller · 114 路由</div>
+        <div class="m">:3000　/socket.io　弹幕·礼物·红包·抽奖·在线人数</div>
+        <div class="m">:3000　/hls/* → 反向代理 MediaMTX:8888（修过 404）</div>
+        <div class="m">:3000　静态资源 + SPA 回退</div>
+      </div>
+      <div class="box"><b>Nginx</b><span class="badge b-todo">上线再加</span>
+        <div class="m">HTTPS/TLS · 域名分流 · 限流</div>
+        <div class="m">本地开发阶段不需要</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 业务层 -->
+  <div class="layer">
+    <div class="layer-title">业务层 · 13 个模块</div>
+    <div class="chips">
+      <span class="chip c-ok">auth ✅</span><span class="chip c-ok">user ✅</span><span class="chip c-ok">rooms ✅</span>
+      <span class="chip c-ok">danmaku ✅</span><span class="chip c-ok">gift ✅</span><span class="chip c-ok">redpacket ✅</span>
+      <span class="chip c-ok">lottery ✅</span><span class="chip c-ok">wallet ✅</span><span class="chip c-ok">payment ✅</span>
+      <span class="chip c-ok">moderation ✅</span><span class="chip c-ok">recording ✅</span><span class="chip c-ok">stream ✅</span>
+      <span class="chip c-ok">admin ✅</span><span class="chip c-ok">health ✅</span>
+      <span class="chip c-todo">external_sources ⬜</span><span class="chip c-todo">manual 收款 ⬜</span>
+    </div>
+    <div class="m" style="margin-top:7px;color:var(--muted-foreground, #98a2b3);font-size:11.5px">
+      认证已支持双模：Web 走 httpOnly Cookie　·　App 走 Authorization: Bearer / WS auth.token（已实测）
+    </div>
+  </div>
+
+  <!-- 数据层 + 媒体层 -->
+  <div class="split">
+    <div class="layer">
+      <div class="layer-title">数据层</div>
+      <div class="box" style="margin-bottom:6px"><b>Redis 8.10.3</b><span class="badge b-ok">现役</span>
+        <div class="m">全部业务数据 · 在线人数 · 弹幕广播 · 限流 · 锁</div>
+      </div>
+      <div class="box"><b>MySQL 26.10.0</b><span class="badge b-part">已建表未接入</span>
+        <div class="m">库 starlive · 11 表：users roles rooms wallets</div>
+        <div class="m">wallet_transactions payment_orders withdrawals</div>
+        <div class="m">gifts follows moderation_logs system_config</div>
+      </div>
+    </div>
+
+    <div class="layer">
+      <div class="layer-title">媒体层</div>
+      <div class="box" style="margin-bottom:6px"><b>MediaMTX 1.11.3</b><span class="badge b-ok">运行中</span>
+        <div class="m">:1935 RTMP 入流（OBS 推流实测通）</div>
+        <div class="m">:8888 HLS 出流（经 /hls 代理可播）</div>
+        <div class="m">:8889 WebRTC —— 服务已开，前端未接（P1）</div>
+        <div class="m">:9997 API 房间状态 / 鉴权钩子</div>
+      </div>
+      <div class="box"><b>FFmpeg Worker</b><span class="badge b-part">已有队列</span>
+        <div class="m">录播 / 转码队列（默认关闭）</div>
+        <div class="m">⬜ 扩展为外部源拉流转推</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 规划 -->
+  <div class="layer" style="margin-top:8px">
+    <div class="layer-title">开发计划</div>
+    <div class="gantt">
+      <div class="grow"><div class="gname">P0</div><div class="gtrack"><div class="gbar done" style="left:0%;width:8%">完成</div></div><div class="gdesc">基座跑通 · 全链路推拉流 · 修 3 个上游 bug</div></div>
+      <div class="grow"><div class="gname">P1</div><div class="gtrack"><div class="gbar doing" style="left:8%;width:24%">进行中</div></div><div class="gdesc">认证 ✅ 建表 ✅ → 存储迁移 / 收款码 / WebRTC</div></div>
+      <div class="grow"><div class="gname">P1.5</div><div class="gtrack"><div class="gbar plan" style="left:32%;width:12%">待开工</div></div><div class="gdesc">外部源接入（极简）+ 断流看门狗</div></div>
+      <div class="grow"><div class="gname">P2</div><div class="gtrack"><div class="gbar plan" style="left:44%;width:30%">规划</div></div><div class="gdesc">App MVP（Android）· 观看端 + 手机开播</div></div>
+      <div class="grow"><div class="gname">P3</div><div class="gtrack"><div class="gbar plan" style="left:74%;width:14%">规划</div></div><div class="gdesc">Web 换肤 + 分区/排行/搜索 + 运营</div></div>
+      <div class="grow"><div class="gname">P4</div><div class="gtrack"><div class="gbar plan" style="left:88%;width:12%">规划</div></div><div class="gdesc">经济系统正式开发 / 连麦 / 美颜升级 / iOS</div></div>
+    </div>
+
+    <table style="margin-top:10px">
+      <tr><th>阶段</th><th>关键交付</th><th>验收标准</th><th>预估</th></tr>
+      <tr><td>P1</td><td>MySQL 接管交易 · 收款码人工核账 · WebRTC 低延迟 · 配置化货币/礼物</td><td>重启不丢钱；送礼延迟 &lt;1s；改名换图标只改配置</td><td>1.5–2 周</td></tr>
+      <tr><td>P1.5</td><td>后台填源地址 + ☑「本人自愿上传自己的直播源」→ 拉流转推</td><td>外部源 3 分钟内出现在广场并可播</td><td>3–5 天</td></tr>
+      <tr><td>P2</td><td>App 观看端（登录/广场/播放/弹幕/送礼）+ 主播端（开播+免费美颜）</td><td>安卓真机跑通观看与开播</td><td>3–4 周</td></tr>
+      <tr><td>P3</td><td>Web 视觉换肤 · 分区/排行/搜索 · 运营活动</td><td>与 App 功能一致</td><td>1–2 周</td></tr>
+      <tr><td>P4</td><td>经济系统正式开发 · 连麦 PK · 美颜升级 · iOS</td><td>按功能定义验收</td><td>按需</td></tr>
+    </table>
+  </div>
+</div>
+</body>
+</html>

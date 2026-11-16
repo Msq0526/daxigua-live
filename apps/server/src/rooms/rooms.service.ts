@@ -1,0 +1,496 @@
+import { Injectable } from "@nestjs/common";
+import { createHash, randomBytes } from "crypto";
+import { ErrorCode, type Room } from "@starlive/shared";
+import { genId } from "../common/audit";
+import { cached, invalidateCache } from "../common/cache";
+import { BizException } from "../common/errors";
+import {
+  bindStreamKey,
+  countViewers,
+  countViewersBatch,
+  createRoom,
+  deleteRoom,
+  getRoom,
+  getViewerIds,
+  heartbeatViewer,
+  listRooms,
+  setRoomField,
+  setRoomStatus,
+  updateRoomStream,
+} from "../common/room-store";
+import {
+  addFollow,
+  countFollowing,
+  followStatus as followStatusSql,
+  isFollowing,
+  listFollowingIds,
+  removeFollow,
+} from "../common/follow-store";
+import { config } from "../config/config";
+import { MixService } from "../mix/mix.service";
+import { mixPlaybackUrl, mixStreamKey } from "../mix/mix.service";
+import { StreamService } from "../stream/stream.service";
+
+/** 生成 WHEP 播放地址（WebRTC 低延迟）；未配置前缀则返回 undefined（自动回落 HLS） */
+function buildWhepUrl(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  const base = (config.webrtcBaseUrl ?? "").replace(/\/+$/, "");
+  return base ? `${base}/${path}/whep` : undefined;
+}
+
+/** 主播推流用 WHIP 地址（与 WHEP 同一 MediaMTX 基址） */
+function buildWhipUrl(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  const base = (config.webrtcBaseUrl ?? "").replace(/\/+$/, "");
+  return base ? `${base}/${path}/whip` : undefined;
+}
+
+function slugify(s: string): string {
+  return s
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+}
+
+function hashPassword(pwd: string): string {
+  return createHash("sha256").update(pwd).digest("hex");
+}
+
+@Injectable()
+export class RoomsService {
+  constructor(
+    private readonly stream: StreamService,
+    private readonly mix: MixService,
+  ) {}
+
+  async create(
+    userId: string,
+    input: {
+      title: string;
+      customRoomId?: string;
+      announcement?: string;
+      isPublic?: boolean;
+      password?: string;
+      category?: string;
+      tags?: string[];
+    },
+  ) {
+    const title = (input.title ?? "").trim();
+    if (!title) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入房间标题");
+
+    let roomId = input.customRoomId ? slugify(input.customRoomId) : genId("room_");
+    if (!roomId) roomId = genId("room_");
+    if (await getRoom(roomId)) roomId = `${roomId}_${randomBytes(3).toString("hex")}`;
+
+    const provider = await this.stream.getProvider();
+    const streamInfo = await provider.createStream({ title, roomId });
+    const now = Date.now();
+    const room: Room = {
+      id: roomId,
+      title,
+      announcement: input.announcement ?? "",
+      ownerId: userId,
+      isPublic: input.isPublic !== false,
+      category: input.category ?? undefined,
+      tags: input.tags ?? [],
+      status: "idle",
+      streamId: streamInfo.streamId,
+      streamKey: streamInfo.streamKey,
+      playbackId: streamInfo.playbackId,
+      playbackUrl: streamInfo.playbackUrl ?? "",
+      provider: provider.name,
+      banned: false,
+      createdAt: now,
+    };
+    if (input.password) room.passwordHash = hashPassword(input.password);
+
+    await createRoom({
+      id: room.id,
+      title: room.title,
+      announcement: room.announcement,
+      ownerId: room.ownerId,
+      isPublic: room.isPublic,
+      passwordHash: room.passwordHash,
+      category: room.category,
+      tags: room.tags,
+      status: "idle",
+      streamId: room.streamId,
+      streamKey: room.streamKey,
+      playbackId: room.playbackId,
+      playbackUrl: room.playbackUrl,
+      provider: room.provider,
+      createdAt: now,
+    });
+    await bindStreamKey(streamInfo.streamKey, roomId);
+    invalidateCache("rooms:list:");
+
+    const { passwordHash: _ph, ...rest } = room;
+    void _ph;
+    return rest;
+  }
+
+  async get(roomId: string, viewer: { userId?: string }, password?: string) {
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    if (room.banned) throw new BizException(ErrorCode.ROOM_BANNED, "房间已被封禁", 403);
+
+    const isOwner = viewer.userId === room.ownerId;
+
+    // 管理员判定 / 在线人数 / 推流状态相互独立，并发执行（远程 Redis 下省 2 轮往返）
+    const [isAdmin, counts, status] = await Promise.all([
+      viewer.userId && !isOwner ? this.isAdmin(viewer.userId) : Promise.resolve(false),
+      // 3s 内存缓存：多人同时进房只打一次 Redis
+      cached(`viewers:${roomId}`, 3000, () => countViewers(roomId)),
+      (async () => {
+        // 实时同步推流状态（按房间创建时的 Provider 轮询，带缓存降级）
+        if (!room.streamId) return room.status;
+        try {
+          const s = (await this.stream.getStream(room.streamId, room.provider)).status;
+          if (s !== room.status) await setRoomStatus(roomId, s);
+          return s;
+        } catch {
+          return room.status;
+        }
+      })(),
+    ]);
+
+    if (room.passwordHash && !isOwner && !isAdmin) {
+      if (!password) {
+        throw new BizException(ErrorCode.ROOM_PASSWORD_REQUIRED, "需要密码");
+      }
+      if (hashPassword(password) !== room.passwordHash) {
+        throw new BizException(ErrorCode.ROOM_PASSWORD_WRONG, "密码错误");
+      }
+    }
+
+    const result: Record<string, unknown> = {
+      ...room,
+      status,
+      ...counts,
+      whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey),
+      // WHIP 推流地址仅房主/管理员可见（streamKey 对外人隐藏时同样删除）
+      whipUrl: buildWhipUrl(room.playbackId ?? room.streamKey),
+    };
+    // 活跃混流：观众播放地址无缝切到 mix_<roomId>（MicTile 仍用原始 per-seat 流不受影响）
+    if (status === "active" && this.mix.hasActiveMix(roomId)) {
+      result.playbackUrl = mixPlaybackUrl(roomId);
+      result.whepUrl = buildWhepUrl(mixStreamKey(roomId));
+      result.mixActive = true;
+    }
+    if (!isOwner && !isAdmin) {
+      delete result.streamKey;
+      delete result.whipUrl;
+      delete result.streamId;
+    }
+    delete result.passwordHash;
+    return result;
+  }
+
+  async list(opts: {
+    userId?: string;
+    mine?: boolean;
+    publicOnly?: boolean;
+    category?: string;
+    q?: string;
+  }) {
+    // 分区容错：不在预定义列表中的 category 不参与过滤（防脏参数拖垮缓存命中）
+    const { DEFAULT_CATEGORIES } = await import("../common/config-store");
+    const category =
+      opts.category && DEFAULT_CATEGORIES.includes(opts.category) ? opts.category : undefined;
+    // 搜索请求跳过缓存：关键词组合多、命中率低，缓存只会浪费内存
+    if (!opts.mine && !opts.q) {
+      return cached(`rooms:list:${category ?? ""}`, 3000, () =>
+        this.buildList({ ...opts, category }),
+      );
+    }
+    return this.buildList({ ...opts, category });
+  }
+
+  private async buildList(opts: {
+    userId?: string;
+    mine?: boolean;
+    publicOnly?: boolean;
+    category?: string;
+    q?: string;
+  }) {
+    // mine 必须有登录身份；未登录返回空，不回退到公开列表
+    if (opts.mine && !opts.userId) return [];
+
+    const keyword = (opts.q ?? "").trim();
+    const rows = await listRooms({
+      ownerId: opts.mine ? opts.userId : undefined,
+      category: opts.category || undefined,
+      q: keyword || undefined,
+      publicOnly: !opts.mine,
+    });
+
+    const rooms = rows
+      .filter((rm) => !rm.banned && (opts.mine || rm.isPublic || rm.status === "active"))
+      .map((rm) => ({ ...rm, _roomId: rm.id }));
+
+    // 推流状态并发刷新（各自带 5s 内存缓存）+ 在线人数一次 pipeline 批量取
+    const [countsMap] = await Promise.all([
+      countViewersBatch(rooms.map((rm) => rm._roomId)),
+      Promise.all(
+        rooms
+          .filter((rm) => rm.streamId && rm.status === "active")
+          .map(async (rm) => {
+            try {
+              rm.status = (await this.stream.getStream(rm.streamId!, rm.provider)).status;
+              if (rm.status !== "active") {
+                await setRoomStatus(rm._roomId, rm.status as "idle" | "active");
+              }
+            } catch {
+              /* keep */
+            }
+          }),
+      ),
+    ]);
+
+    return rooms.map((rm) => {
+      const { _roomId, ...rest } = rm;
+      // 活跃混流：列表播放地址也切到 mix_<roomId>（观众点击即看合成流）
+      const mixOn = rm.status === "active" && this.mix.hasActiveMix(_roomId);
+      return {
+        ...rest,
+        whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId),
+        ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
+        ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
+      };
+    });
+  }
+
+  async update(
+    roomId: string,
+    userId: string,
+    input: { title?: string; isPublic?: boolean },
+  ) {
+    const room = await this.requireOwnership(roomId, userId);
+    if (input.title !== undefined) {
+      await setRoomField(roomId, "title", input.title);
+    }
+    if (input.isPublic !== undefined) {
+      const pub = input.isPublic;
+      await setRoomField(roomId, "isPublic", pub ? "true" : "false");
+    }
+    invalidateCache("rooms:list:");
+    return { ok: true, ...room };
+  }
+
+  async updateTags(roomId: string, userId: string, input: { category?: string; tags?: string[] }) {
+    const room = await this.requireOwnership(roomId, userId);
+    if (input.category !== undefined) {
+      await setRoomField(roomId, "category", input.category);
+    }
+    if (input.tags !== undefined) {
+      await setRoomField(roomId, "tags", JSON.stringify(input.tags));
+    }
+    invalidateCache("rooms:list:");
+    return { ok: true };
+  }
+
+  async updateAnnouncement(roomId: string, userId: string, announcement: string) {
+    await this.requireOwnership(roomId, userId);
+    await setRoomField(roomId, "announcement", announcement ?? "");
+    return { ok: true };
+  }
+
+  /**
+   * 重置推流：把房间迁移到当前全局配置的直播流服务。
+   * 重新生成推流密钥与播放地址（OBS 需更新配置），直播中不可操作。
+   */
+  async resetStream(roomId: string, userId: string) {
+    const room = await this.requireOwnership(roomId, userId);
+    if (room.status === "active") {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "直播进行中，请先停止推流再重置");
+    }
+
+    const provider = await this.stream.getProvider();
+    const info = await provider.createStream({ title: room.title, roomId });
+
+    // 新流建好后再清旧流与旧密钥映射（失败不阻断迁移）
+    if (room.streamKey) {
+      try {
+        await this.stream.deleteStream(room.streamId ?? room.streamKey, room.provider);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    await updateRoomStream(roomId, {
+      streamId: info.streamId,
+      streamKey: info.streamKey,
+      playbackId: info.playbackId,
+      playbackUrl: info.playbackUrl ?? "",
+      provider: provider.name,
+      status: "idle",
+    });
+    await bindStreamKey(info.streamKey, roomId);
+
+    return {
+      ok: true,
+      provider: provider.name,
+      streamKey: info.streamKey,
+      playbackUrl: info.playbackUrl ?? "",
+    };
+  }
+
+  async remove(roomId: string, userId: string) {
+    const room = await this.requireOwnership(roomId, userId);
+    if (room.streamKey) await this.stream.deleteStream(room.streamId ?? room.streamKey, room.provider);
+    await deleteRoom(roomId);
+    invalidateCache("rooms:list:");
+    return { ok: true };
+  }
+
+  async heartbeat(
+    roomId: string,
+    identity: { userId?: string; guestId?: string },
+  ) {
+    return heartbeatViewer(roomId, identity);
+  }
+
+  /** 手动设置房间状态：仅房主/管理员可调用（否则任何人可把别人房间置为开播/下播） */
+  async setStatus(roomId: string, status: "idle" | "connected" | "active", userId: string) {
+    await this.requireOwnership(roomId, userId);
+    await setRoomStatus(roomId, status);
+    return { ok: true };
+  }
+
+  private async requireOwnership(roomId: string, userId: string): Promise<Room> {
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    const isAdmin = await this.isAdmin(userId);
+    if (room.ownerId !== userId && !isAdmin) {
+      throw new BizException(ErrorCode.FORBIDDEN, "无权限", 403);
+    }
+    return room;
+  }
+
+  private async isAdmin(userId: string): Promise<boolean> {
+    const { resolveAdmin } = await import("../common/admin");
+    const a = await resolveAdmin(userId);
+    return a.isSuperAdmin || a.permissions.includes("rooms.*") || a.permissions.includes("*");
+  }
+
+  private sanitize(room: Record<string, string>) {
+    const { passwordHash: _p, ...rest } = room;
+    void _p;
+    return rest;
+  }
+
+  /** 在线观众名单（注册用户，最多 30 人）+ 游客数 */
+  async onlineViewers(roomId: string) {
+    const { getUsersByIds } = await import("../common/user-store");
+    const { userIds: ids, guestCount } = await getViewerIds(roomId);
+    // 一次批量取用户，保持 zset 顺序
+    const map = await getUsersByIds(ids);
+    const users = ids.flatMap((id) => {
+      const u = map.get(id);
+      return u ? [{ id: u.id, name: u.name ?? u.username, avatarUrl: u.avatarUrl }] : [];
+    });
+    return { users, guestCount };
+  }
+
+  /** 关注主播 */
+  async follow(userId: string, targetUserId: string) {
+    if (userId === targetUserId) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "不能关注自己");
+    }
+    const { getUserById } = await import("../common/user-store");
+    const target = await getUserById(targetUserId);
+    if (!target) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    await addFollow(userId, targetUserId);
+    return this.followStatus(userId, targetUserId);
+  }
+
+  /** 取消关注 */
+  async unfollow(userId: string, targetUserId: string) {
+    await removeFollow(userId, targetUserId);
+    return this.followStatus(userId, targetUserId);
+  }
+
+  /** 关注状态：粉丝数 + 我是否已关注 */
+  async followStatus(userId: string | undefined, targetUserId: string) {
+    return followStatusSql(userId, targetUserId);
+  }
+
+  /** 公开用户主页：基本资料 + 关注数据 + 公开直播间列表 */
+  async publicProfile(viewerId: string | undefined, targetUserId: string) {
+    const { getUserById } = await import("../common/user-store");
+    const u = await getUserById(targetUserId);
+    if (!u || u.banned === "true") {
+      throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    }
+    const [{ followers, following }, followingCount, mine] = await Promise.all([
+      this.followStatus(viewerId, targetUserId),
+      countFollowing(targetUserId),
+      listRooms({ ownerId: targetUserId, includeBanned: false }),
+    ]);
+
+    const visible = mine.filter((rm) => rm.isPublic);
+    const countsMap = await countViewersBatch(visible.map((rm) => rm.id));
+    const rooms: Array<Record<string, unknown>> = visible.map((room) => ({
+      id: room.id,
+      title: room.title,
+      announcement: room.announcement,
+      category: room.category,
+      tags: [],
+      status: room.status,
+      playbackUrl: room.playbackUrl,
+      createdAt: room.createdAt,
+      ...(countsMap.get(room.id) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
+    }));
+    // 开播的排前面
+    rooms.sort((a, b) => Number(b.status === "active") - Number(a.status === "active"));
+
+    return {
+      user: {
+        id: u.id,
+        name: u.name ?? u.username,
+        username: u.username,
+        avatarUrl: u.avatarUrl,
+        createdAt: Number(u.createdAt ?? 0),
+      },
+      followers,
+      following,
+      followingCount,
+      rooms,
+    };
+  }
+
+  /** 我关注的主播列表（含直播间与开播状态） */
+  async followingList(userId: string) {
+    const ids = await listFollowingIds(userId);
+    if (ids.length === 0) return [];
+    const { getUsersByIds } = await import("../common/user-store");
+
+    const users = await getUsersByIds(ids);
+    // 每个主播取最近创建的一个房间，判断是否在播
+    const firstRooms = await Promise.all(
+      ids.map(async (id) => {
+        const list = await listRooms({ ownerId: id, limit: 1 });
+        return list[0];
+      }),
+    );
+
+    const result = ids.flatMap((id, i) => {
+      const u = users.get(id);
+      if (!u) return [];
+      const room = firstRooms[i];
+      return [
+        {
+          userId: id,
+          name: u.name ?? u.username,
+          avatarUrl: u.avatarUrl,
+          roomId: room?.id,
+          live: room?.status === "active",
+        },
+      ];
+    });
+    // 开播的排前面
+    return result.sort((a, b) => Number(b.live) - Number(a.live));
+  }
+}

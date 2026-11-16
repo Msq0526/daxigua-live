@@ -1,0 +1,228 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { useAuth } from "../auth/AuthContext";
+import { api, loadLastAccount } from "../api/client";
+
+export default function LoginScreen() {
+  const { login, register } = useAuth();
+  const [mode, setMode] = useState<"login" | "register">("login");
+  // 预填上一次登录的账号（异步读取，无记录则留空，不影响注册模式手动输入）
+  const [account, setAccount] = useState("");
+  const [password, setPassword] = useState("");
+  // 注册额外字段：邮箱必填 + 验证码（与 Web 注册页一致）
+  const [email, setEmail] = useState("");
+  const [emailCode, setEmailCode] = useState("");
+  const [sending, setSending] = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  const [devCode, setDevCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    // 切换账号：登录页预填上一次用户名（可选辅助，读不到就留空）
+    loadLastAccount().then((a) => {
+      if (a) setAccount(a);
+    });
+    return () => {
+      if (timer.current) clearInterval(timer.current);
+    };
+  }, []);
+
+  const startCountdown = (secs: number) => {
+    setCountdown(secs);
+    if (timer.current) clearInterval(timer.current);
+    timer.current = setInterval(() => {
+      setCountdown((c) => {
+        if (c <= 1) {
+          if (timer.current) clearInterval(timer.current);
+          return 0;
+        }
+        return c - 1;
+      });
+    }, 1000);
+  };
+
+  const sendCode = async () => {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
+      setError("请先输入正确的邮箱");
+      return;
+    }
+    setSending(true);
+    setError("");
+    try {
+      const r = await api.post<{ ok: boolean; expireMinutes: number; devCode?: string }>(
+        "/auth/send-code",
+        { email: email.trim() },
+        false,
+      );
+      startCountdown(60);
+      if (r.devCode) {
+        setDevCode(r.devCode);
+        setEmailCode(r.devCode); // 仅开发环境：服务端未配 SMTP，验证码直接回显
+      } else {
+        setDevCode("");
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const submit = async () => {
+    if (!account.trim() || !password) {
+      setError("请填写账号和密码");
+      return;
+    }
+    if (mode === "register") {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
+        setError("请输入正确的邮箱（必填）");
+        return;
+      }
+      if (!emailCode.trim()) {
+        setError("请先获取邮箱验证码");
+        return;
+      }
+    }
+    setBusy(true);
+    setError("");
+    try {
+      if (mode === "login") await login(account.trim(), password);
+      else await register(account.trim(), password, email.trim(), emailCode.trim());
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <KeyboardAvoidingView
+      style={styles.wrap}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+    >
+      <View style={styles.card}>
+        <Text style={styles.logo}>🍉 大西瓜直播</Text>
+        <Text style={styles.sub}>{mode === "login" ? "登录你的账号" : "注册新账号（需邮箱验证）"}</Text>
+
+        <TextInput
+          style={styles.input}
+          placeholder="用户名"
+          placeholderTextColor="#7c8794"
+          autoCapitalize="none"
+          value={account}
+          onChangeText={setAccount}
+        />
+        {mode === "register" && (
+          <>
+            <TextInput
+              style={styles.input}
+              placeholder="邮箱（必填，用于接收验证码）"
+              placeholderTextColor="#7c8794"
+              autoCapitalize="none"
+              keyboardType="email-address"
+              value={email}
+              onChangeText={setEmail}
+            />
+            <View style={styles.codeRow}>
+              <TextInput
+                style={[styles.input, styles.codeInput]}
+                placeholder="6 位验证码"
+                placeholderTextColor="#7c8794"
+                keyboardType="number-pad"
+                maxLength={6}
+                value={emailCode}
+                onChangeText={setEmailCode}
+              />
+              <Pressable
+                style={[styles.sendBtn, countdown > 0 && styles.sendBtnDisabled]}
+                onPress={sendCode}
+                disabled={sending || countdown > 0}
+              >
+                <Text style={styles.sendBtnText}>
+                  {countdown > 0 ? `${countdown}s` : sending ? "发送中" : "发送验证码"}
+                </Text>
+              </Pressable>
+            </View>
+            {devCode ? (
+              <Text style={styles.devCode}>【仅开发环境】验证码：{devCode}（未配置邮件服务，未真实发送）</Text>
+            ) : null}
+          </>
+        )}
+        <TextInput
+          style={styles.input}
+          placeholder="密码"
+          placeholderTextColor="#7c8794"
+          secureTextEntry
+          value={password}
+          onChangeText={setPassword}
+        />
+
+        {error ? <Text style={styles.error}>{error}</Text> : null}
+
+        <Pressable style={styles.btn} onPress={submit} disabled={busy}>
+          {busy ? (
+            <ActivityIndicator color="#fff" />
+          ) : (
+            <Text style={styles.btnText}>{mode === "login" ? "登录" : "注册并登录"}</Text>
+          )}
+        </Pressable>
+
+        <Pressable onPress={() => setMode(mode === "login" ? "register" : "login")}>
+          <Text style={styles.switch}>
+            {mode === "login" ? "没有账号？去注册" : "已有账号？去登录"}
+          </Text>
+        </Pressable>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: { flex: 1, backgroundColor: "#0b0f17", justifyContent: "center", padding: 24 },
+  card: { backgroundColor: "#141a24", borderRadius: 16, padding: 22 },
+  logo: { color: "#fff", fontSize: 24, fontWeight: "700", textAlign: "center" },
+  sub: { color: "#8b97a8", textAlign: "center", marginTop: 6, marginBottom: 20 },
+  input: {
+    backgroundColor: "#0f1520",
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    color: "#fff",
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: "#22303f",
+  },
+  codeRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  codeInput: { flex: 1 },
+  sendBtn: {
+    backgroundColor: "#1f2937",
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    marginBottom: 12,
+  },
+  sendBtnDisabled: { opacity: 0.5 },
+  sendBtnText: { color: "#60a5fa", fontSize: 13, fontWeight: "600" },
+  devCode: { color: "#fbbf24", fontSize: 12, marginBottom: 10 },
+  btn: {
+    backgroundColor: "#2563eb",
+    borderRadius: 10,
+    paddingVertical: 13,
+    alignItems: "center",
+    marginTop: 6,
+  },
+  btnText: { color: "#fff", fontWeight: "600", fontSize: 16 },
+  error: { color: "#f87171", marginBottom: 10 },
+  switch: { color: "#60a5fa", textAlign: "center", marginTop: 16 },
+});

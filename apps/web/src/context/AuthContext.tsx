@@ -1,0 +1,96 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { get, post } from "../lib/api";
+
+export interface User {
+  id: string;
+  name: string;
+  username: string;
+  email?: string;
+  avatarUrl?: string;
+  banned: boolean;
+  muted: boolean;
+  isSuperAdmin?: boolean;
+  roleId?: string;
+  permissions?: string[];
+  levelBadge?: string;
+}
+
+interface AuthContextValue {
+  user: User | null;
+  loading: boolean;
+  isAdmin: boolean;
+  /** 用户级权限判断（broadcast / external_source）；超管恒 true */
+  hasUserPerm: (perm: string) => boolean;
+  refresh: () => Promise<void>;
+  login: (account: string, password: string) => Promise<void>;
+  register: (username: string, password: string, email?: string, emailCode?: string) => Promise<void>;
+  logout: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const r = await get<{ user: User | null }>("/auth/me");
+      setUser(r.user);
+    } catch {
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const login = useCallback(async (account: string, password: string) => {
+    const r = await post<{ user: User }>("/auth/login", { account, password });
+    setUser(r.user);
+  }, []);
+
+  const register = useCallback(
+    async (username: string, password: string, email?: string, emailCode?: string) => {
+      const r = await post<{ user: User }>("/auth/register", { username, password, email, emailCode });
+      setUser(r.user);
+    },
+    [],
+  );
+
+  const logout = useCallback(async () => {
+    await post("/auth/logout");
+    setUser(null);
+  }, []);
+
+  const isAdmin = !!user?.isSuperAdmin || (user?.permissions?.length ?? 0) > 0;
+  // 用户级权限键（broadcast / external_source）由后端 /auth/me 合并进 permissions 下发
+  const hasUserPerm = (perm: string): boolean =>
+    !!user?.isSuperAdmin || (user?.permissions?.includes(perm) ?? false);
+
+  // context value 用 useMemo 稳定引用：避免 Provider 因父级重渲染时
+  // 生成新对象导致所有 useAuth 消费者无谓重渲染
+  const value = useMemo(
+    () => ({ user, loading, isAdmin, hasUserPerm, refresh, login, register, logout }),
+    [user, loading, isAdmin, hasUserPerm, refresh, login, register, logout],
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used within AuthProvider");
+  return ctx;
+}

@@ -1,0 +1,35 @@
+# MediaMTX 配置（StarLive）
+# 详细文档：https://github.com/bluenviron/mediamtx/blob/main/mediamtx.yml
+
+logLevel: info
+
+# P0 修复：后端用 MEDIAMTX_API(:9997) 查房间状态，原来这里是 no，导致房间状态永远查不到
+api: yes
+apiAddress: :9997
+
+rtmp: yes
+rtmpAddress: :1935
+
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigin: "*"
+
+webrtc: yes
+webrtcAddress: :8889
+# 浏览器从 3000 端口跨域请求 8889 的 WHEP，需要放行来源
+webrtcAllowOrigin: "*"
+webrtcAdditionalHosts: ["127.0.0.1"]
+
+# 动态路径由后端通过外部鉴权钩子控制
+# P0 修复：不声明 all_others 时，MediaMTX 会拒绝所有未预定义的推流路径
+#           报错原文：path 'xxx' is not configured
+# P1：接入鉴权钩子 —— 推流时由后端校验并把房间状态置为 active
+authMethod: http
+authHTTPAddress: http://127.0.0.1:3000/api/stream/hook
+authHTTPExclude:
+  - action: api
+  - action: metrics
+  - action: pprof
+
+paths:
+  all_others:

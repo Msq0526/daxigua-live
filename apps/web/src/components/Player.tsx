@@ -1,0 +1,465 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import type Hls from "hls.js";
+
+type Status = "connecting" | "waiting" | "playing" | "paused";
+
+const RETRY_MS = 4000;
+const AUTO_LEVEL = -1;
+
+// hls.js 模块级单例加载：保持独立 chunk 懒加载，但断流重试/换源
+// 反复调用 start() 时只解析一次动态 import，不重复走模块解析。
+// 加载失败（弱网 chunk 拉取失败）时清空单例，下次重试重新 import，
+// 避免把被拒绝的 Promise 永久缓存导致播放器无法自愈
+let hlsModule: Promise<typeof import("hls.js")> | null = null;
+function loadHls(): Promise<typeof import("hls.js")> {
+  hlsModule ??= import("hls.js").catch((err) => {
+    hlsModule = null;
+    throw err;
+  });
+  return hlsModule;
+}
+
+interface PlayerProps {
+  src: string;
+  /** WebRTC (WHEP) 低延迟地址；为空或失败时自动回落 HLS */
+  whepUrl?: string;
+  /** 弹幕/礼物特效等覆盖层，渲染在播放器内部（全屏时可见） */
+  children?: ReactNode;
+  danmakuOn?: boolean;
+  onToggleDanmaku?: () => void;
+}
+
+/**
+ * B 站风格直播播放器（自绘控制条）：
+ * - MSE 可用时始终走 hls.js（部分 Chromium 谎报原生 HLS 支持导致黑屏），
+ *   原生 <video> HLS 仅作为 iOS Safari 兜底
+ * - 流未就绪 / 中断（Mux 未推流返回 412）自动轮询重连，开播即自动出画面
+ * - 多码率清晰度切换（自动 / 1080P / 720P…）、弹幕开关、网页全屏、全屏
+ */
+export default function Player({
+  src,
+  whepUrl,
+  children,
+  danmakuOn,
+  onToggleDanmaku,
+}: PlayerProps) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const sessionRef = useRef(0);
+  const retryRef = useRef<ReturnType<typeof setTimeout>>();
+  const hideRef = useRef<ReturnType<typeof setTimeout>>();
+
+  const [status, setStatus] = useState<Status>("connecting");
+  const [buffering, setBuffering] = useState(false);
+  const [muted, setMuted] = useState(true);
+  const [volume, setVolume] = useState(1);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [webFull, setWebFull] = useState(false);
+  const [controlsOn, setControlsOn] = useState(true);
+  const [levels, setLevels] = useState<{ index: number; label: string }[]>([]);
+  const [level, setLevel] = useState(AUTO_LEVEL);
+  const [autoLevelNow, setAutoLevelNow] = useState("");
+  const [qualityMenu, setQualityMenu] = useState(false);
+  const [transport, setTransport] = useState<"webrtc" | "hls" | "">("");
+
+  // —— 拉流（hls.js 优先）+ 自动重连 ——
+  // —— WebRTC(WHEP) 低延迟拉流：失败自动回落 HLS ——
+  const startWhep = useCallback(async (sid: number) => {
+    const video = videoRef.current;
+    if (!video || !whepUrl) throw new Error("no whep url");
+
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    pcRef.current = pc;
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+    pc.ontrack = (ev) => {
+      if (sessionRef.current !== sid) return;
+      if (video.srcObject !== ev.streams[0]) video.srcObject = ev.streams[0];
+      void video.play().catch(() => undefined);
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    // WHEP 需要完整 offer（非 trickle）：等 ICE 收集完成，最多等 1.5s
+    await new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === "complete") return resolve();
+      const done = () => {
+        if (pc.iceGatheringState === "complete") {
+          pc.removeEventListener("icegatheringstatechange", done);
+          resolve();
+        }
+      };
+      pc.addEventListener("icegatheringstatechange", done);
+      setTimeout(resolve, 1500);
+    });
+    if (sessionRef.current !== sid) throw new Error("stale session");
+
+    const res = await fetch(whepUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/sdp" },
+      body: pc.localDescription?.sdp ?? offer.sdp,
+    });
+    if (!res.ok) throw new Error(`whep ${res.status}`);
+    const answer = await res.text();
+    await pc.setRemoteDescription({ type: "answer", sdp: answer });
+  }, [whepUrl]);
+
+  const start = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !src) return;
+    const sid = ++sessionRef.current;
+    clearTimeout(retryRef.current);
+    setStatus("connecting");
+    setQualityMenu(false);
+    hlsRef.current?.destroy();
+    hlsRef.current = null;
+    pcRef.current?.close();
+    pcRef.current = null;
+    video.srcObject = null;
+
+    const scheduleRetry = () => {
+      if (sessionRef.current !== sid) return;
+      setStatus("waiting");
+      clearTimeout(retryRef.current);
+      retryRef.current = setTimeout(start, RETRY_MS);
+    };
+
+    // chunk 加载失败（如弱网）时同样进入自动重试，而非停在 connecting
+    const startWithHls = loadHls().then(({ default: HlsCls }) => {
+      if (sessionRef.current !== sid) return;
+
+      if (HlsCls.isSupported()) {
+        const hls = new HlsCls({
+          lowLatencyMode: true,
+          liveDurationInfinity: true,
+          manifestLoadingMaxRetry: 2,
+          fragLoadingMaxRetry: 3,
+        });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+        hls.on(HlsCls.Events.MANIFEST_PARSED, () => {
+          if (sessionRef.current !== sid) return;
+          // 高→低排列的清晰度菜单
+          const ls = hls.levels
+            .map((l, i) => ({ index: i, label: l.height ? `${l.height}P` : `${Math.round(l.bitrate / 1000)}kbps` }))
+            .sort((a, b) => (hls.levels[b.index].height ?? 0) - (hls.levels[a.index].height ?? 0));
+          setLevels(ls);
+        });
+        hls.on(HlsCls.Events.LEVEL_SWITCHED, (_e, data) => {
+          if (sessionRef.current !== sid) return;
+          const h = hls.levels[data.level]?.height;
+          setAutoLevelNow(h ? `${h}P` : "");
+        });
+        hls.on(HlsCls.Events.ERROR, (_e, data) => {
+          if (!data.fatal || sessionRef.current !== sid) return;
+          if (data.type === HlsCls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          } else {
+            // 网络类致命错误：主播未推流（412）或流中断，稍后自动重试
+            hls.destroy();
+            if (hlsRef.current === hls) hlsRef.current = null;
+            scheduleRetry();
+          }
+        });
+        hlsRef.current = hls;
+        video.play().catch(() => undefined);
+        return;
+      }
+
+      // 兜底：真正的原生 HLS（iOS Safari）
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        const onErr = () => {
+          video.removeEventListener("error", onErr);
+          scheduleRetry();
+        };
+        video.addEventListener("error", onErr);
+        video.src = src;
+        video.play().catch(() => undefined);
+        return;
+      }
+
+      scheduleRetry();
+    });
+    const useHls = () => void startWithHls.catch(() => scheduleRetry());
+
+    // 优先 WebRTC（低延迟），失败/不支持立即回落 HLS
+    if (whepUrl && typeof RTCPeerConnection !== "undefined") {
+      startWhep(sid)
+        .then(() => {
+          if (sessionRef.current === sid) {
+            setStatus("playing");
+            setTransport("webrtc");
+          }
+        })
+        .catch(() => {
+          if (sessionRef.current !== sid) return;
+          pcRef.current?.close();
+          pcRef.current = null;
+          setTransport("hls");
+          useHls();
+        });
+    } else {
+      useHls();
+    }
+  }, [src, whepUrl]);
+
+  useEffect(() => {
+    return () => {
+      pcRef.current?.close();
+      pcRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const onPlaying = () => {
+      setStatus("playing");
+      setBuffering(false);
+    };
+    const onWaiting = () => setBuffering(true);
+    const onPause = () => setStatus((s) => (s === "playing" ? "paused" : s));
+    video.addEventListener("playing", onPlaying);
+    video.addEventListener("waiting", onWaiting);
+    video.addEventListener("pause", onPause);
+    start();
+    return () => {
+      sessionRef.current++;
+      clearTimeout(retryRef.current);
+      video.removeEventListener("playing", onPlaying);
+      video.removeEventListener("waiting", onWaiting);
+      video.removeEventListener("pause", onPause);
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+      setLevels([]);
+      setLevel(AUTO_LEVEL);
+    };
+  }, [start]);
+
+  // —— 控制条自动隐藏 ——
+  const poke = useCallback(() => {
+    setControlsOn(true);
+    clearTimeout(hideRef.current);
+    hideRef.current = setTimeout(() => setControlsOn(false), 2800);
+  }, []);
+  useEffect(() => () => clearTimeout(hideRef.current), []);
+
+  useEffect(() => {
+    const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  // Esc 退出网页全屏
+  useEffect(() => {
+    if (!webFull) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWebFull(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = "";
+    };
+  }, [webFull]);
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) void v.play().catch(() => undefined);
+    else v.pause();
+  };
+
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setMuted(v.muted);
+  };
+
+  const changeVolume = (val: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.volume = val;
+    v.muted = val === 0;
+    setVolume(val);
+    setMuted(v.muted);
+  };
+
+  const jumpToLive = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.seekable.length) v.currentTime = v.seekable.end(v.seekable.length - 1);
+    void v.play().catch(() => undefined);
+  };
+
+  const switchLevel = (idx: number) => {
+    setLevel(idx);
+    setQualityMenu(false);
+    if (hlsRef.current) hlsRef.current.currentLevel = idx;
+  };
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void wrapRef.current?.requestFullscreen().catch(() => undefined);
+  };
+
+  const live = status === "playing" || status === "paused";
+  const showSpinner = status === "connecting" || (buffering && status === "playing");
+  const qualityLabel =
+    level === AUTO_LEVEL
+      ? autoLevelNow
+        ? `自动 ${autoLevelNow}`
+        : "自动"
+      : levels.find((l) => l.index === level)?.label ?? "画质";
+
+  return (
+    <div
+      ref={wrapRef}
+      className={`player-wrap vplayer ${controlsOn || !live ? "vp-controls-on" : ""} ${webFull ? "vp-webfull" : ""}`}
+      onMouseMove={poke}
+      onMouseLeave={() => {
+        setControlsOn(false);
+        setQualityMenu(false);
+      }}
+      onTouchStart={poke}
+    >
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        onClick={togglePlay}
+        onDoubleClick={toggleFullscreen}
+      />
+
+      {/* 弹幕 / 礼物特效层（随播放器进入全屏） */}
+      {children}
+
+      {/* 状态遮罩 */}
+      {status === "waiting" && (
+        <div className="vp-overlay">
+          <div className="vp-pulse">📡</div>
+          <p>等待直播信号…</p>
+          <span className="muted small">主播推流后将自动开始播放</span>
+        </div>
+      )}
+      {showSpinner && <div className="vp-spinner" />}
+      {status === "paused" && (
+        <button className="vp-bigplay" onClick={togglePlay} aria-label="播放">
+          ▶
+        </button>
+      )}
+      {live && muted && (
+        <button className="vp-unmute" onClick={toggleMute}>
+          🔇 点击开启声音
+        </button>
+      )}
+
+      {/* 传输方式标识：WebRTC=低延迟，HLS=兼容兜底 */}
+      {live && transport && (
+        <div
+          style={{
+            position: "absolute",
+            top: 10,
+            right: 12,
+            zIndex: 5,
+            fontSize: 11,
+            padding: "2px 8px",
+            borderRadius: 999,
+            background: transport === "webrtc" ? "rgba(34,197,94,.85)" : "rgba(0,0,0,.55)",
+            color: "#fff",
+            pointerEvents: "none",
+          }}
+        >
+          {transport === "webrtc" ? "⚡ 低延迟 WebRTC" : "HLS"}
+        </div>
+      )}
+
+      {/* 控制条 */}
+      <div className="vp-bar">
+        <button className="vp-btn" onClick={togglePlay} aria-label={status === "paused" ? "播放" : "暂停"}>
+          {status === "paused" ? "▶" : "⏸"}
+        </button>
+        <button className="vp-btn" onClick={start} title="刷新拉流" aria-label="刷新">
+          ↻
+        </button>
+
+        <button className={`vp-live ${live ? "on" : ""}`} onClick={jumpToLive} title="跳到最新画面">
+          <i />
+          直播
+        </button>
+
+        <div className="vp-volume">
+          <button className="vp-btn" onClick={toggleMute} aria-label={muted ? "取消静音" : "静音"}>
+            {muted ? "🔇" : volume > 0.5 ? "🔊" : "🔉"}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={muted ? 0 : volume}
+            onChange={(e) => changeVolume(Number(e.target.value))}
+            aria-label="音量"
+          />
+        </div>
+
+        <span className="vp-flex" />
+
+        {onToggleDanmaku && (
+          <button
+            className={`vp-pill ${danmakuOn ? "on" : ""}`}
+            onClick={onToggleDanmaku}
+            title={danmakuOn ? "关闭弹幕" : "开启弹幕"}
+          >
+            弹
+          </button>
+        )}
+
+        {levels.length > 1 && (
+          <div className="vp-quality">
+            <button className="vp-pill" onClick={() => setQualityMenu((v) => !v)}>
+              {qualityLabel}
+            </button>
+            {qualityMenu && (
+              <div className="vp-menu">
+                <button
+                  className={level === AUTO_LEVEL ? "active" : ""}
+                  onClick={() => switchLevel(AUTO_LEVEL)}
+                >
+                  自动
+                </button>
+                {levels.map((l) => (
+                  <button
+                    key={l.index}
+                    className={level === l.index ? "active" : ""}
+                    onClick={() => switchLevel(l.index)}
+                  >
+                    {l.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <button
+          className="vp-btn"
+          onClick={() => setWebFull((v) => !v)}
+          title={webFull ? "退出网页全屏" : "网页全屏"}
+          aria-label="网页全屏"
+        >
+          {webFull ? "🗕" : "🗖"}
+        </button>
+        <button className="vp-btn" onClick={toggleFullscreen} aria-label="全屏">
+          {fullscreen ? "🗗" : "⛶"}
+        </button>
+      </div>
+    </div>
+  );
+}

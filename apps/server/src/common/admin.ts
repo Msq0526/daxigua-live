@@ -1,0 +1,52 @@
+import { config } from "../config/config";
+import { cached, invalidateCache } from "./cache";
+import { q1 } from "./mysql";
+import { DEFAULT_ADMIN_PERMISSIONS } from "./permissions";
+
+export interface AdminContext {
+  isSuperAdmin: boolean;
+  permissions: string[];
+}
+
+/**
+ * 解析管理员上下文（P1：改读 MySQL，Redis 重启不再丢权限）
+ * 优先级：环境变量 ADMIN_USER_IDS > users.is_super_admin / role_id='super_admin' > roles.permissions
+ * 进程内缓存 10s；角色变更调用 invalidateAdminContext() 立即失效。
+ */
+export async function resolveAdmin(userId: string): Promise<AdminContext> {
+  if (config.adminUserIds.includes(userId)) {
+    return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
+  }
+  return cached(`admin:ctx:${userId}`, 10_000, async () => {
+    const user = await q1<{ role_id: string | null; is_super_admin: number }>(
+      "SELECT role_id, is_super_admin FROM users WHERE id = ? LIMIT 1",
+      [userId],
+    );
+    if (!user) return { isSuperAdmin: false, permissions: [] };
+    if (Number(user.is_super_admin) === 1 || user.role_id === "super_admin") {
+      return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
+    }
+    if (!user.role_id) return { isSuperAdmin: false, permissions: [] };
+
+    const role = await q1<{ permissions: unknown }>(
+      "SELECT permissions FROM roles WHERE id = ? LIMIT 1",
+      [user.role_id],
+    );
+    let permissions: string[] = [];
+    if (role?.permissions) {
+      try {
+        const parsed =
+          typeof role.permissions === "string" ? JSON.parse(role.permissions) : role.permissions;
+        if (Array.isArray(parsed)) permissions = parsed as string[];
+      } catch {
+        permissions = [];
+      }
+    }
+    return { isSuperAdmin: false, permissions };
+  });
+}
+
+/** 角色/授权变更后调用：不传 userId 清空全部管理员上下文缓存 */
+export function invalidateAdminContext(userId?: string): void {
+  invalidateCache(userId ? `admin:ctx:${userId}` : "admin:ctx:");
+}

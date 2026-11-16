@@ -1,0 +1,247 @@
+/**
+ * 核心领域类型
+ */
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  username: string;
+  email?: string;
+  avatarUrl?: string;
+  banned: boolean;
+  muted: boolean;
+  isSuperAdmin?: boolean;
+  roleId?: string;
+  permissions?: string[];
+  /** 充值等级激活徽标 emoji（未激活/未登录为空串） */
+  levelBadge?: string;
+}
+
+export type RoomStatus = "idle" | "connected" | "active";
+
+export interface Room {
+  id: string;
+  title: string;
+  announcement?: string;
+  ownerId: string;
+  isPublic: boolean;
+  passwordHash?: string;
+  category?: string;
+  tags?: string[];
+  status: RoomStatus;
+  streamId?: string;
+  streamKey?: string;
+  playbackId?: string;
+  playbackUrl?: string;
+  provider?: string;
+  banned: boolean;
+  createdAt: number;
+  /** 付费直播间开关（观众进房前可见） */
+  isPaid?: boolean;
+  /** 付费房每分钟价格（币） */
+  pricePerMinCoins?: number;
+}
+
+export interface Balance {
+  coins: number;
+  totalRecharged: number;
+  totalWithdrawn: number;
+  frozenCoins: number;
+}
+
+export type TransactionType =
+  | "recharge"
+  | "gift_send"
+  | "gift_receive"
+  | "redpacket_send"
+  | "redpacket_receive"
+  | "withdrawal"
+  | "admin_adjust"
+  | "mic_pay"
+  | "mic_income"
+  | "mic_refund"
+  | "vip_pay"
+  | "room_fee";
+
+export interface Transaction {
+  id: string;
+  userId: string;
+  type: TransactionType;
+  amount: number;
+  balanceAfter: number;
+  meta?: string;
+  ts: number;
+}
+
+export interface GiftDefinition {
+  id: string;
+  name: string;
+  icon?: string;
+  price: number;
+}
+
+export type RedpacketMode = "random" | "equal";
+
+export interface Redpacket {
+  id: string;
+  roomId: string;
+  senderId: string;
+  total: number;
+  count: number;
+  mode: RedpacketMode;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface Lottery {
+  id: string;
+  roomId: string;
+  ownerId: string;
+  title: string;
+  winnerCount: number;
+  startedAt: number;
+  endsAt: number;
+  drawn: boolean;
+}
+
+export type PaymentOrderStatus = "pending" | "paid" | "failed" | "refunded";
+
+export interface PaymentOrder {
+  id: string;
+  userId: string;
+  amount: number;
+  coins: number;
+  provider: string;
+  status: PaymentOrderStatus;
+  createdAt: number;
+}
+
+export type WithdrawalStatus = "pending" | "processing" | "completed" | "rejected";
+
+export interface WithdrawalRequest {
+  id: string;
+  userId: string;
+  amount: number;
+  fee: number;
+  status: WithdrawalStatus;
+  createdAt: number;
+}
+
+/** GET /vip/status 响应数据 */
+export interface VipStatus {
+  /** 会员是否生效中 */
+  active: boolean;
+  /** 生效到期时间戳（ms），未开通/已过期为 0 */
+  expiresAt: number;
+  /** 开通价格（币） */
+  priceCoins: number;
+  /** 每次续费延长时长（小时） */
+  durationHours: number;
+  /** 会员功能总开关 */
+  enabled: boolean;
+  /** 免费房试看时长（秒） */
+  freeTrialSeconds: number;
+}
+
+/**
+ * POST /watch/heartbeat 响应数据。
+ * - owner：房主/admin/场控，不计费
+ * - vip：免费房 + 会员生效，免试看
+ * - trial：免费房试看中
+ * - paid：付费房按分钟计费中
+ */
+export interface WatchHeartbeat {
+  ok: boolean;
+  mode: "owner" | "vip" | "trial" | "paid";
+  /** 仅 trial：本次心跳后的剩余试看秒数 */
+  remainingSeconds?: number;
+}
+
+export interface SystemFeatures {
+  maintenanceEnabled: boolean;
+  maintenanceMessage?: string;
+  registrationEnabled: boolean;
+  recordingEnabled: boolean;
+  transcodingEnabled: boolean;
+  lotteryEnabled: boolean;
+  publicListEnabled: boolean;
+}
+
+/** StreamProvider 抽象 */
+export interface StreamProvider {
+  readonly name: string;
+  createStream(input: { title: string; roomId: string }): Promise<{
+    streamId: string;
+    streamKey: string;
+    playbackId: string;
+    playbackUrl?: string;
+  }>;
+  getStream(streamId: string): Promise<{ status: RoomStatus }>;
+  deleteStream(streamId: string): Promise<void>;
+  listRecordings(streamId: string): Promise<RecordingAsset[]>;
+}
+
+export interface RecordingAsset {
+  id: string;
+  streamId: string;
+  duration?: number;
+  createdAt: number;
+  downloadUrl?: string;
+}
+
+/** PaymentProvider 抽象 */
+export interface PaymentProvider {
+  readonly name: string;
+  createOrder(order: {
+    orderId: string;
+    amount: number;
+    coins: number;
+    subject: string;
+  }): Promise<PayResult>;
+  verifyCallback(payload: unknown): Promise<VerifiedPayment>;
+  queryOrder(orderId: string, providerRef?: string): Promise<PaymentOrderStatus>;
+  refund(orderId: string, providerRef?: string): Promise<void>;
+  /** 网关是否已配置可用；未实现视为恒可用（如 mock） */
+  isConfigured?(): Promise<boolean>;
+}
+
+export interface PayResult {
+  type: "form" | "url" | "qrcode";
+  payload: string;
+  /** 网关侧引用（如 Stripe session id），用于后续查单/退款 */
+  providerRef?: string;
+}
+
+export interface VerifiedPayment {
+  orderId: string;
+  amount: number;
+  providerTradeNo: string;
+}
+
+/* ---------------- 排行榜（GET /rank/*） ---------------- */
+
+export type RankPeriod = "day" | "week" | "all";
+export type RoomRankMetric = "viewers" | "gifts";
+export type UserRankMetric = "coins_spent" | "gifts_received";
+
+/** GET /rank/rooms 行 */
+export interface RoomRankRow {
+  roomId: string;
+  title: string;
+  ownerName: string;
+  metricValue: number;
+}
+
+/** GET /rank/users 行 */
+export interface UserRankRow {
+  userId: string;
+  userName: string;
+  metricValue: number;
+}
+
+/** GET /rank/vip 行 */
+export interface VipRankRow {
+  userId: string;
+  userName: string;
+  expiresAt: number;
+}

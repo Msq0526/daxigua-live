@@ -1,0 +1,1116 @@
+import { useEffect, useRef, useState } from "react";
+import { API_BASE, del, get, post } from "../../lib/api";
+
+interface Features {
+  maintenanceEnabled: boolean;
+  maintenanceMessage?: string;
+  registrationEnabled: boolean;
+  recordingEnabled: boolean;
+  transcodingEnabled: boolean;
+  lotteryEnabled: boolean;
+  publicListEnabled: boolean;
+}
+
+const PAY_PROVIDERS = [
+  { value: "epay", label: "易支付" },
+  { value: "alipay", label: "支付宝" },
+  { value: "wechat", label: "微信支付" },
+  { value: "stripe", label: "Stripe" },
+  { value: "mock", label: "沙箱支付" },
+] as const;
+
+const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
+  epay: { pid: "商户 PID", key: "商户密钥", gateway: "网关地址（https://…）" },
+  alipay: {
+    appId: "AppID",
+    privateKey: "应用私钥（RSA2，可粘贴无头尾 base64）",
+    alipayPublicKey: "支付宝公钥",
+    gateway: "网关（默认 openapi.alipay.com）",
+  },
+  wechat: {
+    appId: "AppID（公众号/服务号）",
+    mchId: "商户号 MchID",
+    apiV3Key: "APIv3 密钥（32 字符）",
+    serialNo: "商户证书序列号",
+    privateKey: "商户 API 私钥（可粘贴无头尾 base64）",
+  },
+  stripe: { secretKey: "Secret Key", webhookSecret: "Webhook Secret", currency: "计费货币（默认 usd）" },
+  // 沙箱无凭据字段，仅启停开关
+  mock: {},
+};
+
+/** 站点与 OAuth 登录：保存于 system:config，优先于环境变量，即时生效 */
+const SITE_FIELDS: { key: string; label: string; placeholder?: string }[] = [
+  { key: "app_base_url", label: "站点对外地址", placeholder: "https://live.example.com（支付回调 / 播放地址基于此生成）" },
+];
+
+const OAUTH_FIELDS: { key: string; label: string; placeholder?: string }[] = [
+  { key: "oauth_provider_name", label: "提供方名称", placeholder: "如 LinuxDO（登录按钮展示名）" },
+  { key: "oauth_client_id", label: "Client ID" },
+  { key: "oauth_client_secret", label: "Client Secret" },
+  { key: "oauth_auth_url", label: "授权地址 Auth URL", placeholder: "https://…/oauth2/authorize" },
+  { key: "oauth_token_url", label: "令牌地址 Token URL", placeholder: "https://…/oauth2/token" },
+  { key: "oauth_userinfo_url", label: "用户信息地址 UserInfo URL", placeholder: "https://…/api/user" },
+  { key: "oauth_redirect_uri", label: "回调地址（留空自动推导）", placeholder: "{站点地址}/api/auth/oauth-callback" },
+];
+
+interface PublicPayConfig {
+  currencyName: string;
+  currencySymbol: string;
+  currencyIcon: string;
+  currencyAppVisible: boolean;
+  coinRatio: number;
+  minWithdrawal: number;
+  withdrawalFee: number;
+  manualQrAlipay: string;
+  manualQrWechat: string;
+  manualPayTip: string;
+}
+
+/** 收款码 / 货币：与后端 system:config 的 snake_case key 一一对应，值统一按字符串提交 */
+const PAY_KEYS = [
+  "manual_pay_tip",
+  "gift_coin_ratio",
+  "currency_name",
+  "currency_symbol",
+  "currency_icon",
+  "currency_app_visible",
+] as const;
+
+/** 付费连麦配置：与后端 system:config 的 snake_case key 一一对应，值统一按字符串提交 */
+const MIC_KEYS = ["mic_enabled", "mic_price_coins", "mic_max_seats"] as const;
+
+/** 会员（VIP）配置：与后端 system:config 的 snake_case key 一一对应，值统一按字符串提交 */
+const VIP_KEYS = [
+  "vip_enabled",
+  "vip_price_coins",
+  "vip_duration_hours",
+  "free_trial_seconds",
+] as const;
+
+/** 付费直播全局开关：关闭后所有房间的 paid-toggle 接口返回 403 */
+const PAID_ROOM_KEYS = ["paid_room_enabled"] as const;
+
+function publicToForm(r: PublicPayConfig): Record<string, string> {
+  return {
+    manual_pay_tip: r.manualPayTip ?? "",
+    gift_coin_ratio: Number.isFinite(r.coinRatio) ? String(r.coinRatio) : "100",
+    currency_name: r.currencyName ?? "",
+    currency_symbol: r.currencySymbol ?? "",
+    currency_icon: r.currencyIcon ?? "",
+    currency_app_visible: r.currencyAppVisible ? "true" : "false",
+  };
+}
+
+/** 图片预览：空地址提示未配置，加载失败提示具体地址（图标与收款码共用） */
+function ImagePreview({ src, alt, width = 140 }: { src: string; alt: string; width?: number }) {
+  const url = src.trim();
+  const [broken, setBroken] = useState(false);
+
+  useEffect(() => {
+    setBroken(false);
+  }, [url]);
+
+  if (!url) return <p className="muted small" style={{ margin: "6px 0 0" }}>未配置</p>;
+
+  return (
+    <div style={{ marginTop: 8 }}>
+      {broken ? (
+        <p className="muted small" style={{ margin: 0 }}>图片无法加载：{url}</p>
+      ) : (
+        <img
+          src={url}
+          alt={alt}
+          width={width}
+          onError={() => setBroken(true)}
+          style={{
+            display: "block",
+            width,
+            borderRadius: width > 40 ? 8 : 0,
+            border: width > 40 ? "1px solid var(--border)" : "none",
+            objectFit: "contain",
+          }}
+        />
+      )}
+      <p className="muted small" style={{ margin: "6px 0 0", wordBreak: "break-all" }}>{url}</p>
+    </div>
+  );
+}
+
+/** 收款码历史图（后台上传的每一张，active=当前使用） */
+interface QrImage {
+  id: string;
+  channel: "alipay" | "wechat";
+  file_path: string;
+  active: number;
+  url: string;
+  created_at: string | number;
+}
+
+/** multipart 上传：api() 默认 JSON 头，这里单独走 fetch（cookie 同源带上） */
+async function uploadQr(channel: "alipay" | "wechat", file: File): Promise<QrImage> {
+  const fd = new FormData();
+  fd.append("channel", channel);
+  fd.append("file", file);
+  const res = await fetch(`${API_BASE}/api/admin/qr/upload`, {
+    method: "POST",
+    credentials: "include",
+    body: fd,
+  });
+  const body = (await res.json()) as { code: number; message: string; data?: QrImage };
+  if (body.code !== 0) throw new Error(body.message || "上传失败");
+  return body.data!;
+}
+
+/** 单个频道收款码卡片：当前图预览 + 上传替换 + 历史记录切换 + 健康检测 */
+function QrCard({
+  channel,
+  title,
+  onChanged,
+}: {
+  channel: "alipay" | "wechat";
+  title: string;
+  onChanged?: (msg: { text: string; ok: boolean }) => void;
+}) {
+  const [current, setCurrent] = useState<string>("");
+  const [history, setHistory] = useState<QrImage[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [localMsg, setLocalMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const show = (m: { text: string; ok: boolean }) => {
+    setLocalMsg(m);
+    onChanged?.(m);
+  };
+
+  const loadList = () => {
+    get<QrImage[]>(`/admin/qr/list?channel=${channel}`)
+      .then((rows) => {
+        setHistory(rows);
+        setCurrent(rows.find((r) => r.active === 1)?.url ?? "");
+      })
+      .catch(() => undefined);
+  };
+
+  useEffect(() => {
+    loadList();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel]);
+
+  const onPick = async (file: File | undefined) => {
+    if (!file) return;
+    setBusy(true);
+    setLocalMsg(null);
+    try {
+      await uploadQr(channel, file);
+      loadList();
+      show({ text: `${title}已上传并启用`, ok: true });
+    } catch (e) {
+      show({ text: `${title}上传失败：${(e as Error).message}`, ok: false });
+    } finally {
+      setBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  const activate = async (id: string) => {
+    setBusy(true);
+    try {
+      await post("/admin/qr/activate", { id });
+      loadList();
+      show({ text: `${title}已切换，充值页立即生效`, ok: true });
+    } catch (e) {
+      show({ text: (e as Error).message, ok: false });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    setBusy(true);
+    try {
+      await del(`/admin/qr/${id}`);
+      loadList();
+    } catch (e) {
+      show({ text: (e as Error).message, ok: false });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const healthCheck = async () => {
+    setBusy(true);
+    try {
+      const r = await post<{ channel: string; healthy: boolean; action: string; detail?: string }>(
+        "/admin/qr/health-check",
+        { channel },
+      );
+      show(
+        r.healthy
+          ? { text: `${title}检测通过：文件、地址、配置均正常`, ok: true }
+          : { text: `${title}异常（${r.action}）：${r.detail ?? "已自动切换到最近健康图"}`, ok: false },
+      );
+      loadList();
+    } catch (e) {
+      show({ text: (e as Error).message, ok: false });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="field">
+      <label>{title}</label>
+      <div style={{ display: "flex", gap: 12, alignItems: "flex-start", marginTop: 4 }}>
+        <div
+          style={{
+            width: 140,
+            height: 140,
+            border: "1px solid var(--border)",
+            borderRadius: 8,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "hidden",
+            background: "var(--bg, transparent)",
+          }}
+        >
+          {current ? (
+            <img
+              key={current}
+              src={current}
+              alt={`${title}当前图片`}
+              width={138}
+              style={{ objectFit: "contain" }}
+              onError={(e) => {
+                (e.target as HTMLImageElement).style.display = "none";
+              }}
+            />
+          ) : (
+            <span className="muted small">未上传</span>
+          )}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            style={{ display: "none" }}
+            onChange={(e) => void onPick(e.target.files?.[0])}
+          />
+          <button className="btn btn-primary" disabled={busy} onClick={() => fileRef.current?.click()}>
+            {busy ? "处理中…" : "上传新图（自动启用）"}
+          </button>
+          <button className="btn" disabled={busy} onClick={() => void healthCheck()}>
+            检测当前收款码
+          </button>
+          <span className="muted small">支持 png / jpeg / webp，≤ 2MB</span>
+        </div>
+      </div>
+      {history.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <p className="muted small" style={{ margin: "0 0 6px" }}>
+            历史记录（点图切换使用；每分钟自动健康巡检，异常时自动切到最近健康图）
+          </p>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {history.slice(0, 5).map((img) => (
+              <div
+                key={img.id}
+                style={{
+                  position: "relative",
+                  border: img.active === 1 ? "2px solid var(--primary, #4f7cff)" : "1px solid var(--border)",
+                  borderRadius: 6,
+                  padding: 2,
+                  cursor: busy ? "wait" : "pointer",
+                }}
+                title={img.active === 1 ? "当前使用中" : "点击切换为使用这张"}
+                onClick={() => img.active !== 1 && void activate(img.id)}
+              >
+                <img src={img.url} alt={`${title}历史图`} width={56} height={56} style={{ objectFit: "contain" }} />
+                {img.active === 1 && (
+                  <span
+                    className="muted"
+                    style={{ position: "absolute", top: -10, right: -4, fontSize: 12 }}
+                    title="当前使用中"
+                  >
+                    ✅
+                  </span>
+                )}
+                {img.active !== 1 && (
+                  <span
+                    style={{ position: "absolute", top: -10, right: -4, fontSize: 12, cursor: "pointer" }}
+                    title="删除这张历史图"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void remove(img.id);
+                    }}
+                  >
+                    🗑️
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {localMsg && (
+        <p className="muted small" style={{ margin: "8px 0 0", color: localMsg.ok ? "inherit" : "var(--danger, #d33)" }}>
+          {localMsg.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export default function AdminSettings() {
+  const [features, setFeatures] = useState<Features | null>(null);
+  const [config, setConfig] = useState<Record<string, string>>({});
+  const [annTitle, setAnnTitle] = useState("");
+  const [annContent, setAnnContent] = useState("");
+  const [msg, setMsg] = useState("");
+  const [payProvider, setPayProvider] = useState<string>("epay");
+  const [payConfig, setPayConfig] = useState<Record<string, string>>({});
+  const [gateways, setGateways] = useState<
+    { provider: string; configured: boolean; enabled: boolean }[]
+  >([]);
+  const [payForm, setPayForm] = useState<Record<string, string>>({});
+  const [payMsg, setPayMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [paySaving, setPaySaving] = useState(false);
+  const [micForm, setMicForm] = useState<Record<string, string>>({});
+  const [micMsg, setMicMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [micSaving, setMicSaving] = useState(false);
+  const [vipForm, setVipForm] = useState<Record<string, string>>({});
+  const [vipMsg, setVipMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [vipSaving, setVipSaving] = useState(false);
+  const [paidRoomForm, setPaidRoomForm] = useState<Record<string, string>>({});
+  const [paidRoomMsg, setPaidRoomMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [paidRoomSaving, setPaidRoomSaving] = useState(false);
+
+  /** 统一从公开配置接口取值，保证表单与实际生效值一致 */
+  const fetchPayConfig = async () => publicToForm(await get<PublicPayConfig>("/system/config"));
+
+  const applyPayConfig = (next: Record<string, string>) => {
+    setPayForm(next);
+    // 与经济配置卡片里的充值比例保持同步
+    setConfig((prev) => ({ ...prev, gift_coin_ratio: next.gift_coin_ratio ?? prev.gift_coin_ratio }));
+  };
+
+  const loadPayConfig = () => {
+    fetchPayConfig()
+      .then(applyPayConfig)
+      .catch(() => undefined);
+  };
+
+  const loadGateways = () => {
+    get<{ provider: string; configured: boolean; enabled: boolean }[]>("/admin/payment-gateways")
+      .then(setGateways)
+      .catch(() => undefined);
+  };
+
+  const load = () => {
+    get<Features>("/admin/features").then(setFeatures).catch(() => undefined);
+    get<Record<string, string>>("/admin/config").then(setConfig).catch(() => undefined);
+    loadGateways();
+    loadPayConfig();
+    loadMicConfig();
+    loadVipConfig();
+    loadPaidRoomConfig();
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  useEffect(() => {
+    get<{ config: Record<string, string> }>(`/admin/payment-config?provider=${payProvider}`)
+      .then((r) => setPayConfig(r.config))
+      .catch(() => setPayConfig({}));
+  }, [payProvider]);
+
+  const savePayConfig = async () => {
+    try {
+      const r = await post<{ config: Record<string, string> }>("/admin/payment-config-update", {
+        provider: payProvider,
+        config: payConfig,
+      });
+      setPayConfig(r.config);
+      loadGateways();
+      setMsg("支付网关配置已保存");
+    } catch (e) {
+      setMsg((e as Error).message);
+    }
+  };
+
+  const toggle = async (key: keyof Features) => {
+    if (!features) return;
+    const next = { ...features, [key]: !features[key] };
+    setFeatures(next);
+    await post("/admin/features-update", { [key]: next[key] });
+  };
+
+  const saveConfig = async () => {
+    await post("/admin/config-update", config);
+    setMsg("配置已保存");
+  };
+
+  const savePaySettings = async () => {
+    setPaySaving(true);
+    setPayMsg(null);
+    const payload: Record<string, string> = {};
+    PAY_KEYS.forEach((k) => {
+      payload[k] = (payForm[k] ?? "").trim();
+    });
+
+    try {
+      await post("/admin/config-update", payload);
+    } catch (e) {
+      setPayMsg({ text: (e as Error).message || "保存失败", ok: false });
+      setPaySaving(false);
+      return;
+    }
+
+    // 保存后回读一次，确认确实落库而不是仅改了本地 state
+    try {
+      const confirmed = await fetchPayConfig();
+      applyPayConfig(confirmed);
+      const diff = PAY_KEYS.filter((k) => (confirmed[k] ?? "") !== payload[k]);
+      setPayMsg(
+        diff.length === 0
+          ? { text: "收款与货币配置已保存，立即生效", ok: true }
+          : {
+              text: `已提交，但以下字段回读与提交值不一致：${diff.join("、")}（可能是数值被后端归一化，请检查）`,
+              ok: false,
+            },
+      );
+    } catch (e) {
+      setPayMsg({
+        text: `已保存，但重新读取配置失败：${(e as Error).message}，请刷新页面确认`,
+        ok: false,
+      });
+    } finally {
+      setPaySaving(false);
+    }
+  };
+
+  const saveAnn = async () => {
+    await post("/admin/announcement", { title: annTitle, content: annContent });
+    setMsg("公告已发布");
+  };
+
+  /** 连麦配置走管理端扁平接口（含 mic_* 键），保存同样提交扁平字符串对象 */
+  const fetchMicConfig = async () =>
+    get<Record<string, string>>("/admin/config").then((r) => {
+      const next: Record<string, string> = {};
+      MIC_KEYS.forEach((k) => {
+        next[k] = r[k] ?? "";
+      });
+      return next;
+    });
+
+  const loadMicConfig = () => {
+    fetchMicConfig()
+      .then(setMicForm)
+      .catch(() => undefined);
+  };
+
+  const saveMicSettings = async () => {
+    setMicSaving(true);
+    setMicMsg(null);
+    const payload: Record<string, string> = {};
+    MIC_KEYS.forEach((k) => {
+      payload[k] = (micForm[k] ?? "").trim();
+    });
+
+    try {
+      await post("/admin/config-update", payload);
+    } catch (e) {
+      setMicMsg({ text: (e as Error).message || "保存失败", ok: false });
+      setMicSaving(false);
+      return;
+    }
+
+    // 保存后回读一次，确认确实落库而不是仅改了本地 state
+    try {
+      const confirmed = await fetchMicConfig();
+      setMicForm(confirmed);
+      const diff = MIC_KEYS.filter((k) => (confirmed[k] ?? "") !== payload[k]);
+      setMicMsg(
+        diff.length === 0
+          ? { text: "连麦设置已保存，立即生效", ok: true }
+          : {
+              text: `已提交，但以下字段回读与提交值不一致：${diff.join("、")}（可能是数值被后端归一化，请检查）`,
+              ok: false,
+            },
+      );
+    } catch (e) {
+      setMicMsg({
+        text: `已保存，但重新读取配置失败：${(e as Error).message}，请刷新页面确认`,
+        ok: false,
+      });
+    } finally {
+      setMicSaving(false);
+    }
+  };
+
+  /** 会员（VIP）配置走管理端扁平接口（含 vip_* / free_trial_* 键），保存同样提交扁平字符串对象 */
+  const fetchVipConfig = async () =>
+    get<Record<string, string>>("/admin/config").then((r) => {
+      const next: Record<string, string> = {};
+      VIP_KEYS.forEach((k) => {
+        next[k] = r[k] ?? "";
+      });
+      return next;
+    });
+
+  const loadVipConfig = () => {
+    fetchVipConfig()
+      .then(setVipForm)
+      .catch(() => undefined);
+  };
+
+  const saveVipSettings = async () => {
+    setVipSaving(true);
+    setVipMsg(null);
+    const payload: Record<string, string> = {};
+    VIP_KEYS.forEach((k) => {
+      payload[k] = (vipForm[k] ?? "").trim();
+    });
+
+    try {
+      await post("/admin/config-update", payload);
+    } catch (e) {
+      setVipMsg({ text: (e as Error).message || "保存失败", ok: false });
+      setVipSaving(false);
+      return;
+    }
+
+    // 保存后回读一次，确认确实落库而不是仅改了本地 state
+    try {
+      const confirmed = await fetchVipConfig();
+      setVipForm(confirmed);
+      const diff = VIP_KEYS.filter((k) => (confirmed[k] ?? "") !== payload[k]);
+      setVipMsg(
+        diff.length === 0
+          ? { text: "会员设置已保存，立即生效", ok: true }
+          : {
+              text: `已提交，但以下字段回读与提交值不一致：${diff.join("、")}（可能是数值被后端归一化，请检查）`,
+              ok: false,
+            },
+      );
+    } catch (e) {
+      setVipMsg({
+        text: `已保存，但重新读取配置失败：${(e as Error).message}，请刷新页面确认`,
+        ok: false,
+      });
+    } finally {
+      setVipSaving(false);
+    }
+  };
+
+  /** 付费直播全局开关走管理端扁平接口（paid_room_enabled 键），保存同样提交扁平字符串对象 */
+  const fetchPaidRoomConfig = async () =>
+    get<Record<string, string>>("/admin/config").then((r) => {
+      const next: Record<string, string> = {};
+      PAID_ROOM_KEYS.forEach((k) => {
+        next[k] = r[k] ?? "";
+      });
+      return next;
+    });
+
+  const loadPaidRoomConfig = () => {
+    fetchPaidRoomConfig()
+      .then(setPaidRoomForm)
+      .catch(() => undefined);
+  };
+
+  const savePaidRoomSettings = async () => {
+    setPaidRoomSaving(true);
+    setPaidRoomMsg(null);
+    const payload: Record<string, string> = {};
+    PAID_ROOM_KEYS.forEach((k) => {
+      payload[k] = (paidRoomForm[k] ?? "").trim();
+    });
+
+    try {
+      await post("/admin/config-update", payload);
+    } catch (e) {
+      setPaidRoomMsg({ text: (e as Error).message || "保存失败", ok: false });
+      setPaidRoomSaving(false);
+      return;
+    }
+
+    // 保存后回读一次，确认确实落库而不是仅改了本地 state
+    try {
+      const confirmed = await fetchPaidRoomConfig();
+      setPaidRoomForm(confirmed);
+      const diff = PAID_ROOM_KEYS.filter((k) => (confirmed[k] ?? "") !== payload[k]);
+      setPaidRoomMsg(
+        diff.length === 0
+          ? { text: "付费直播设置已保存，立即生效", ok: true }
+          : {
+              text: `已提交，但以下字段回读与提交值不一致：${diff.join("、")}（可能是数值被后端归一化，请检查）`,
+              ok: false,
+            },
+      );
+    } catch (e) {
+      setPaidRoomMsg({
+        text: `已保存，但重新读取配置失败：${(e as Error).message}，请刷新页面确认`,
+        ok: false,
+      });
+    } finally {
+      setPaidRoomSaving(false);
+    }
+  };
+
+  return (
+    <div>
+      <h2>系统设置</h2>
+      {msg && <div className="alert alert-success">{msg}</div>}
+      <div className="grid grid-2">
+        <div className="card">
+          <h3>功能开关</h3>
+          {features &&
+            (
+              [
+                ["maintenanceEnabled", "维护模式"],
+                ["registrationEnabled", "开放注册"],
+                ["recordingEnabled", "录播"],
+                ["transcodingEnabled", "转码"],
+                ["lotteryEnabled", "抽奖"],
+                ["publicListEnabled", "直播广场"],
+              ] as const
+            ).map(([key, label]) => (
+              <label className="flex between" key={key} style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+                <span>{label}</span>
+                <input type="checkbox" checked={features[key]} onChange={() => toggle(key)} />
+              </label>
+            ))}
+          <p className="muted small" style={{ margin: "10px 0 12px" }}>
+            切换维护模式会自动强制刷新所有在线页面
+          </p>
+          <button
+            className="btn btn-sm"
+            style={{ width: "100%" }}
+            onClick={async () => {
+              if (!confirm("确认强制刷新所有在线用户的页面？")) return;
+              await post("/admin/broadcast-reload");
+              setMsg("已广播刷新指令，所有在线页面将在 0.5~3.5 秒内刷新");
+            }}
+          >
+            🔄 强制刷新全部在线页面
+          </button>
+        </div>
+        <div className="card">
+          <h3>经济配置</h3>
+          <div className="field">
+            <label>提现手续费（%）</label>
+            <input
+              className="input"
+              value={config.withdrawal_fee ?? ""}
+              onChange={(e) => setConfig({ ...config, withdrawal_fee: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label>最低提现（西瓜币）</label>
+            <input
+              className="input"
+              value={config.min_withdrawal ?? ""}
+              onChange={(e) => setConfig({ ...config, min_withdrawal: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label>充值比例（1 元 = N 西瓜币）</label>
+            <input
+              className="input"
+              value={config.gift_coin_ratio ?? ""}
+              onChange={(e) => setConfig({ ...config, gift_coin_ratio: e.target.value })}
+            />
+          </div>
+          <button className="btn btn-primary" onClick={saveConfig}>
+            保存配置
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>站点与 OAuth 登录</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            保存在数据库并即时生效，优先于环境变量；留空表示回退环境变量默认值。
+            除 REDIS_URL / JWT_SECRET / PORT 等启动必需项外，业务配置均可在此设置。
+          </p>
+          {SITE_FIELDS.map((f) => (
+            <div className="field" key={f.key} style={{ maxWidth: 520 }}>
+              <label>{f.label}</label>
+              <input
+                className="input"
+                value={config[f.key] ?? ""}
+                placeholder={f.placeholder}
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, [f.key]: e.target.value })}
+              />
+            </div>
+          ))}
+          <h4 style={{ margin: "16px 0 8px", fontSize: 14 }}>OAuth 第三方登录</h4>
+          <div className="grid grid-3">
+            {OAUTH_FIELDS.map((f) => (
+              <div className="field" key={f.key}>
+                <label>{f.label}</label>
+                <input
+                  className="input"
+                  value={config[f.key] ?? ""}
+                  placeholder={f.placeholder}
+                  spellCheck={false}
+                  onChange={(e) => setConfig({ ...config, [f.key]: e.target.value })}
+                />
+              </div>
+            ))}
+          </div>
+          <button className="btn btn-primary" onClick={saveConfig}>
+            保存站点与登录配置
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>直播流服务</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            切换只影响<b>新建房间</b>；已有房间沿用创建时的服务，推流/播放不受影响。
+            自建（MediaMTX）走本机 RTMP :1935 + 同源 /hls 播放；Mux 推流到
+            rtmps://global-live.mux.com，播放走 stream.mux.com，需填 Access Token。
+          </p>
+          <div className="grid grid-3">
+            <div className="field">
+              <label>服务提供方</label>
+              <select
+                className="select"
+                value={config.stream_provider ?? ""}
+                onChange={(e) => setConfig({ ...config, stream_provider: e.target.value })}
+              >
+                <option value="">（跟随环境变量，默认自建）</option>
+                <option value="selfhosted">自建 MediaMTX</option>
+                <option value="mux">Mux</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Mux Token ID</label>
+              <input
+                className="input"
+                value={config.mux_token_id ?? ""}
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, mux_token_id: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>Mux Token Secret</label>
+              <input
+                className="input"
+                type="password"
+                value={config.mux_token_secret ?? ""}
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, mux_token_secret: e.target.value })}
+              />
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={saveConfig}>
+            保存直播流配置
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>支付网关</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            各网关相互独立，可同时启用任意多个；配置保存在数据库并即时生效，优先于环境变量；
+            密钥回显为掩码，留空提交表示清除（回退环境变量）。
+          </p>
+          {gateways.length > 0 && (
+            <div className="flex wrap" style={{ gap: 6, marginBottom: 14 }}>
+              {gateways.map((g) => (
+                <span
+                  key={g.provider}
+                  className={`badge ${g.configured && g.enabled ? "badge-ok" : g.configured ? "badge-warn" : ""}`}
+                >
+                  {PAY_PROVIDERS.find((p) => p.value === g.provider)?.label ??
+                    (g.provider === "mock" ? "沙箱" : g.provider)}{" "}
+                  {g.configured && g.enabled ? "启用中" : g.configured ? "已停用" : "未配置"}
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="field" style={{ maxWidth: 260 }}>
+            <label>网关</label>
+            <select
+              className="select"
+              value={payProvider}
+              onChange={(e) => setPayProvider(e.target.value)}
+            >
+              {PAY_PROVIDERS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-3">
+            {Object.entries(PAY_FIELD_LABELS[payProvider] ?? {}).map(([field, label]) => (
+              <div className="field" key={field}>
+                <label>{label}</label>
+                <input
+                  className="input"
+                  value={payConfig[field] ?? ""}
+                  spellCheck={false}
+                  onChange={(e) => setPayConfig({ ...payConfig, [field]: e.target.value })}
+                />
+              </div>
+            ))}
+          </div>
+          <label className="switch" style={{ margin: "4px 0 16px" }}>
+            <input
+              type="checkbox"
+              checked={payConfig.enabled !== "false"}
+              onChange={(e) =>
+                setPayConfig({ ...payConfig, enabled: e.target.checked ? "true" : "false" })
+              }
+            />
+            <span className="track" />
+            启用该网关（停用后不在充值页展示，已有订单的回调/查单不受影响）
+          </label>
+          <button className="btn btn-primary" onClick={savePayConfig}>
+            保存网关配置
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>收款与货币</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            用于「人工转账」充值：用户扫收款码转账并在备注里填写订单备注码，管理员在充值审核中确认到账。
+            收款码在下方直接上传替换，不再手填图片路径；新图自动启用并同步到充值页，立即生效。
+          </p>
+          {payMsg && (
+            <div className={`alert ${payMsg.ok ? "alert-success" : "alert-error"}`}>{payMsg.text}</div>
+          )}
+          <div className="grid grid-2">
+            <QrCard channel="alipay" title="支付宝收款码" />
+            <QrCard channel="wechat" title="微信收款码" />
+          </div>
+          <p className="muted small" style={{ margin: "4px 0 12px" }}>
+            能力提示：个人收款码是否被风控/限额无法从服务端探测（微信/支付宝不提供查询接口），
+            「检测当前收款码」做的是文件与配置健康检查；真正的到账以充值审核为准。建议上传多张备图轮换。
+          </p>
+          <div className="field">
+            <label>转账提示语</label>
+            <textarea
+              className="input"
+              value={payForm.manual_pay_tip ?? ""}
+              placeholder="转账时请在备注里填写订单备注码，到账后由管理员确认。"
+              onChange={(e) => setPayForm({ ...payForm, manual_pay_tip: e.target.value })}
+            />
+          </div>
+          <div className="grid grid-3">
+            <div className="field">
+              <label>充值比例（1 元 = N 币）</label>
+              <input
+                className="input"
+                inputMode="decimal"
+                value={payForm.gift_coin_ratio ?? ""}
+                placeholder="100"
+                onChange={(e) => setPayForm({ ...payForm, gift_coin_ratio: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>货币名称</label>
+              <input
+                className="input"
+                value={payForm.currency_name ?? ""}
+                placeholder="西瓜币"
+                onChange={(e) => setPayForm({ ...payForm, currency_name: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>货币符号</label>
+              <input
+                className="input"
+                value={payForm.currency_symbol ?? ""}
+                placeholder="SC"
+                onChange={(e) => setPayForm({ ...payForm, currency_symbol: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>货币图标地址</label>
+              <input
+                className="input"
+                value={payForm.currency_icon ?? ""}
+                placeholder="/assets/coin.svg"
+                spellCheck={false}
+                onChange={(e) => setPayForm({ ...payForm, currency_icon: e.target.value })}
+              />
+              <ImagePreview src={payForm.currency_icon ?? ""} alt="货币图标预览" width={28} />
+            </div>
+            <div className="field">
+              <label>App 端展示该货币概念</label>
+              <select
+                className="select"
+                value={payForm.currency_app_visible === "true" ? "true" : "false"}
+                onChange={(e) =>
+                  setPayForm({ ...payForm, currency_app_visible: e.target.value })
+                }
+              >
+                <option value="false">不展示（隐藏币名/图标，仅显示元）</option>
+                <option value="true">展示</option>
+              </select>
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={savePaySettings} disabled={paySaving}>
+            {paySaving ? "保存中…" : "保存收款与货币配置"}
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>🎙️ 连麦设置</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            付费连麦：观众支付「连麦价格」后可上麦；每房间最多「最大麦位数」人同时连麦。保存后立即生效。
+          </p>
+          {micMsg && (
+            <div className={`alert ${micMsg.ok ? "alert-success" : "alert-error"}`}>{micMsg.text}</div>
+          )}
+          <div className="grid grid-3">
+            <div className="field">
+              <label>是否开启连麦</label>
+              <select
+                className="select"
+                value={micForm.mic_enabled === "true" ? "true" : "false"}
+                onChange={(e) => setMicForm({ ...micForm, mic_enabled: e.target.value })}
+              >
+                <option value="false">关闭</option>
+                <option value="true">开启</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>连麦价格（币/次）</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                inputMode="numeric"
+                value={micForm.mic_price_coins ?? ""}
+                placeholder="100"
+                onChange={(e) => setMicForm({ ...micForm, mic_price_coins: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>最大麦位数</label>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={6}
+                inputMode="numeric"
+                value={micForm.mic_max_seats ?? ""}
+                placeholder="3"
+                onChange={(e) => setMicForm({ ...micForm, mic_max_seats: e.target.value })}
+              />
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={saveMicSettings} disabled={micSaving}>
+            {micSaving ? "保存中…" : "保存连麦设置"}
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>👑 会员设置</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            会员（VIP）：用户按「会员价格」购买，有效期「会员时长」小时；新用户可先体验「免费试用」秒。保存后立即生效。
+          </p>
+          {vipMsg && (
+            <div className={`alert ${vipMsg.ok ? "alert-success" : "alert-error"}`}>{vipMsg.text}</div>
+          )}
+          <div className="grid grid-2">
+            <div className="field">
+              <label>是否开启会员</label>
+              <select
+                className="select"
+                value={vipForm.vip_enabled === "true" ? "true" : "false"}
+                onChange={(e) => setVipForm({ ...vipForm, vip_enabled: e.target.value })}
+              >
+                <option value="false">关闭</option>
+                <option value="true">开启</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>会员价格（币）</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                inputMode="numeric"
+                value={vipForm.vip_price_coins ?? ""}
+                placeholder="500"
+                onChange={(e) => setVipForm({ ...vipForm, vip_price_coins: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>会员时长（小时）</label>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={vipForm.vip_duration_hours ?? ""}
+                placeholder="720"
+                onChange={(e) => setVipForm({ ...vipForm, vip_duration_hours: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>免费试用（秒）</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                inputMode="numeric"
+                value={vipForm.free_trial_seconds ?? ""}
+                placeholder="60"
+                onChange={(e) => setVipForm({ ...vipForm, free_trial_seconds: e.target.value })}
+              />
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={saveVipSettings} disabled={vipSaving}>
+            {vipSaving ? "保存中…" : "保存会员设置"}
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>💰 付费直播设置</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            付费直播总开关：关闭后主播无法开启房间付费直播（paid-toggle 返回 403），已开启的房间建议同时口头通知关闭。保存后立即生效。
+          </p>
+          {paidRoomMsg && (
+            <div className={`alert ${paidRoomMsg.ok ? "alert-success" : "alert-error"}`}>
+              {paidRoomMsg.text}
+            </div>
+          )}
+          <div className="grid grid-2">
+            <div className="field">
+              <label>是否开放付费直播</label>
+              <select
+                className="select"
+                value={paidRoomForm.paid_room_enabled === "true" ? "true" : "false"}
+                onChange={(e) =>
+                  setPaidRoomForm({ ...paidRoomForm, paid_room_enabled: e.target.value })
+                }
+              >
+                <option value="false">关闭（主播侧不可开启付费直播）</option>
+                <option value="true">开放（主播可在开播设置中开启按分钟计费）</option>
+              </select>
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={savePaidRoomSettings} disabled={paidRoomSaving}>
+            {paidRoomSaving ? "保存中…" : "保存付费直播设置"}
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>系统公告</h3>
+          <div className="field">
+            <label>标题</label>
+            <input className="input" value={annTitle} onChange={(e) => setAnnTitle(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>内容</label>
+            <textarea className="input" value={annContent} onChange={(e) => setAnnContent(e.target.value)} />
+          </div>
+          <button className="btn btn-primary" onClick={saveAnn}>
+            发布公告
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,56 @@
+import { Injectable } from "@nestjs/common";
+import { Keys, type SystemFeatures } from "@starlive/shared";
+import { getBizConfig, setBizConfig } from "../common/config-store";
+import { redis } from "../common/redis";
+import { invalidateRuntimeConfig } from "../common/runtime-config";
+
+const DEFAULT_FEATURES: SystemFeatures = {
+  maintenanceEnabled: false,
+  registrationEnabled: true,
+  recordingEnabled: false,
+  transcodingEnabled: false,
+  lotteryEnabled: true,
+  publicListEnabled: true,
+};
+
+function toBool(v: string | undefined, def: boolean): boolean {
+  if (v === undefined) return def;
+  return v === "true" || v === "1";
+}
+
+@Injectable()
+export class SystemService {
+  /** 功能开关仍放 Redis（高频读、无审计需求） */
+  async getFeatures(): Promise<SystemFeatures> {
+    const r = redis();
+    const raw = await r.hgetall(Keys.systemFeatures);
+    return {
+      maintenanceEnabled: toBool(raw.maintenanceEnabled, DEFAULT_FEATURES.maintenanceEnabled),
+      registrationEnabled: toBool(raw.registrationEnabled, DEFAULT_FEATURES.registrationEnabled),
+      recordingEnabled: toBool(raw.recordingEnabled, DEFAULT_FEATURES.recordingEnabled),
+      transcodingEnabled: toBool(raw.transcodingEnabled, DEFAULT_FEATURES.transcodingEnabled),
+      lotteryEnabled: toBool(raw.lotteryEnabled, DEFAULT_FEATURES.lotteryEnabled),
+      publicListEnabled: toBool(raw.publicListEnabled, DEFAULT_FEATURES.publicListEnabled),
+      maintenanceMessage: raw.maintenanceMessage ?? "",
+    };
+  }
+
+  async setFeature(key: string, value: boolean | string): Promise<void> {
+    await redis().hset(Keys.systemFeatures, key, String(value));
+  }
+
+  /** 业务配置：MySQL system_config 的 k='config'（JSON），缺省自动补默认值 */
+  async getConfig(): Promise<Record<string, string>> {
+    return getBizConfig();
+  }
+
+  async setConfig(partial: Record<string, string>): Promise<void> {
+    await setBizConfig(partial);
+    invalidateRuntimeConfig();
+  }
+
+  async getAnnouncement(): Promise<{ title: string; content: string }> {
+    const cfg = await this.getConfig();
+    return { title: cfg.announcement_title ?? "", content: cfg.announcement ?? "" };
+  }
+}
