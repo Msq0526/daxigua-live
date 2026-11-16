@@ -1,198 +1,148 @@
 <div align="center">
 
-# StarLive 星播
+# 大西瓜直播 🍉
 
-**可自部署的直播互动平台** · Self-hosted live-streaming & interaction platform
+**自托管直播平台 · Web + Android 全端** · Self-hosted live-streaming platform
 
-推流自托管 **MediaMTX** / 云端 **Mux** 可切换，实时互动走 **Socket.IO**，数据存 **Redis**，内置 **星币（StarCoin）虚拟货币经济**。
-Streams via self-hosted **MediaMTX** or cloud **Mux** (switchable), real-time via **Socket.IO**, data in **Redis**, with a built-in **StarCoin virtual-currency economy**.
+西瓜币经济 · 付费连麦 · VIP 会员 · 充值等级 · 邮箱验证注册 · 管理员审批开播
+Currency economy · Paid mic · VIP membership · Recharge levels · Email-verified signup · Approval-based broadcasting
 
-[功能 Features](#功能-features) · [架构 Architecture](#架构-architecture) · [快速开始 Quick Start](#快速开始-quick-start) · [配置 Configuration](#配置-configuration) · [文档 Docs](#文档-docs) · [许可证 License](#许可证-license)
-
-[![CI](https://github.com/SMNETSTUDIO/StarLive/actions/workflows/ci.yml/badge.svg)](https://github.com/SMNETSTUDIO/StarLive/actions/workflows/ci.yml) [![Docker](https://github.com/SMNETSTUDIO/StarLive/actions/workflows/docker.yml/badge.svg)](https://github.com/SMNETSTUDIO/StarLive/actions/workflows/docker.yml) [![community](https://github.com/user-attachments/assets/653f2b6b-ee32-4f0f-abe0-1ba96e4bb473)](https://linux.do/) [![Telegram Group](https://img.shields.io/badge/Telegram-Group-blue?logo=telegram&style=flat)](https://t.me/smnet_group/107110)
+[功能](#-功能总览) · [架构](#-架构) · [快速开始](#-快速开始) · [配置](#-配置) · [文档](#-文档)
 
 </div>
 
 ---
 
-> 项目为 LDLive 旧版（Netlify Serverless）的重构升级版，从「无状态函数 + HTTP 轮询」迁移为「独立 NestJS 后端 + Socket.IO 实时长连接」。
-> A rewrite of the legacy LDLive (Netlify Serverless), migrating from "stateless functions + HTTP polling" to "standalone NestJS backend + Socket.IO persistent connections".
+## 📦 功能总览
 
-## 功能 Features
-
-| 中文 | English |
-|------|---------|
-| 直播：MediaMTX 自托管推流/播放（RTMP 入 + HLS 出）；Mux 云端 Provider 后台一键切换（RTMPS 推流 + 自动录制回放），存量房间沿用原 Provider | Streaming: self-hosted MediaMTX (RTMP in + HLS out); Mux cloud provider switchable in admin (RTMPS ingest + auto-recorded VOD), existing rooms keep their provider |
-| 实时互动：Socket.IO 全房广播 —— 弹幕、礼物特效、红包、抽奖、在线人数 | Real-time: Socket.IO room broadcast — danmaku, gift effects, red packets, lottery, presence |
-| 经济系统：星币充值（多支付网关）、提现（手续费 + 资金冻结）、交易流水 | Economy: StarCoin top-up (multi-gateway), withdrawal (fees + fund freezing), transaction ledger |
-| 互动玩法：弹幕、礼物、红包（随机/均分）、抽奖、在线心跳 | Interactions: danmaku, gifts, red packets (random/equal split), lottery, viewer heartbeat |
-| 治理：房管任命/禁言/操作日志、禁言实时反馈、敏感词过滤（即时生效）、举报、审计日志 | Governance: moderators/mute/action log, live mute feedback, sensitive-word filter (instant), reports, audit log |
-| 社交：关注主播、公开用户主页（`/user/:id`，粉丝数 + 直播间列表） | Social: follow streamers, public profiles (`/user/:id` with followers + rooms) |
-| 界面：深色/浅色主题、骨架屏、移动端自适应、管理后台分页 | UI: dark/light theme, skeleton loading, responsive layout, paginated admin |
-| 安全：登录/注册/下单速率限制、私密房间 WS 层密码校验 | Security: rate limits on auth/orders, password-gated private rooms at WS layer |
-| 管理后台：数据概览（14 天趋势）、用户/房间/提现/订单管理（CSV 导出）、RBAC、审计、内容治理、系统设置 | Admin: overview (14-day trends), users/rooms/withdrawals/orders (CSV export), RBAC, audit, moderation, settings |
-| 开箱即用：前后端一体化单端口部署，首访网页向导创建管理员 | Out-of-the-box: single-port unified deploy, first-visit setup wizard creates the admin |
-| 录播：独立 Worker（FFmpeg）转码/落盘，默认关闭可开关 | Recording: standalone FFmpeg worker for transcode/persist, off by default |
-
-## 技术栈 Tech Stack
-
-| 层 Layer | 技术 Technology |
+### 直播核心
+| 功能 | 说明 |
 |---|---|
-| 后端 Backend | Node 20 · NestJS 10 · TypeScript |
-| 实时通信 Real-time | Socket.IO 4 |
-| 数据库 Database | Redis（ioredis，自托管或 Upstash / self-hosted or Upstash） |
-| 推流/分发 Streaming | MediaMTX（自托管首选 self-hosted, preferred）/ Mux（云端 Provider，零 SDK 直连 REST / cloud provider, zero-SDK REST）；推流鉴权钩子兼容 SRS（auth hook SRS-compatible） |
-| 转码/录播 Transcode | FFmpeg（独立 Worker，可开关 / standalone worker, toggleable） |
-| 前端 Frontend | React 18 · Vite 5 · TailwindCSS · React Router · hls.js |
-| 认证 Auth | JWT（jose，HS256）+ bcrypt |
-| 支付 Payments | PaymentProvider 多网关适配器（易支付/支付宝/微信 APIv3 Native/Stripe/mock）multi-gateway adapters |
-| 构建 Build | pnpm workspaces（monorepo） |
+| 低延迟播放 | WHEP（WebRTC 秒开）优先，LL-HLS 兜底，弱网自适应 |
+| 推流 | 主播端浏览器 WHIP 直推（无需 OBS）/ Android App 摄像头推流 / RTMP 入 |
+| 外部直播源 | 管理员可填第三方流地址（含防盗链 FLV，实测可播），观众侧不泄漏源参数 |
+| 房间状态对账 | 15s 轮询 MediaMTX paths，推流中断自动复位房间状态 |
+| 连麦 | 付费连麦（申请即扣费、拒绝/取消全额退款、已上麦不退）、独立推流位、观众多画面 |
 
-## 架构 Architecture
+### 经济系统（西瓜币 XG，1 元 = 1 币，汇率可配）
+| 功能 | 说明 |
+|---|---|
+| 充值 | 收款码（人工核账）+ 易支付 / 支付宝 / 微信 Native 网关（回调验签、幂等入账、自动到账） |
+| 充值等级 VIP1~10 | 按累计充值定级（每级 ×10），自然月保持制，免费连麦次数逐级递增，专属徽章 🍉🍊🍇🍓🍑🍍🥭🍈🍋👑 |
+| VIP 会员 | 500 币 / 24h，付费分区畅看 |
+| 付费直播间 | 房主自定价（1~1000 币/分钟），双边结算，3 分钟试看（MySQL 粘性防重置） |
+| 礼物 / 提现 | 礼物打赏、提现申请 + 后台审核，全链路交易流水 |
+
+### 账号与治理
+| 功能 | 说明 |
+|---|---|
+| 注册 | **邮箱验证码必验**（防烂注册）：hash 存储、错 5 次作废、60s 限发、IP 限流；SMTP 可配 |
+| 开播权限 | **管理员审批制**：申请 → 审批 → 发权限，未审批不能开播（Web/App 双端一致） |
+| 管理后台 | 11 个管理页：用户/权限 RBAC/开播审批/订单/提现/房间/录播/审计/公告/收款码/系统设置 |
+| 收款码管理 | 后台上传多张收款码、健康检查、故障自动切换 |
+| 分区 / 排行 / 搜索 | 娱乐直播 / 免费直播两分区（config 驱动）、三榜排行（房间/用户/VIP）、实时搜索 |
+
+### 多端
+| 端 | 说明 |
+|---|---|
+| Web | 28 页（React + Vite），暗色玻璃拟态主题，🍉 品牌 |
+| Android | RN 裸工程：WHIP 摄像头推流、**免费美颜**（原生 GL 着色器管线，无商业 SDK）、网关充值（跳转/扫码）、开播权限门禁、个人资料页 |
+| App 下载页 | Web 端 `/app` 推广页：APK 直接下载 + 扫码安装引导 |
+
+## 🏗 架构
 
 ```
-自托管 Self-hosted（默认 default）:
-OBS ──RTMP──► MediaMTX(:1935/{streamKey})
-                ├─► HLS (fMP4) ──► 前端 hls.js 播放 / played by hls.js in browser
-                ├─► WebRTC(可选 optional) ──► 超低延迟 ultra-low latency
-                └─► Worker(FFmpeg) ──► 转码/落盘录制 transcode/record ──► 对象存储 object storage
-
-云端 Cloud（后台一键切换 switch in admin）:
-OBS ──RTMPS──► Mux ──► Mux HLS ──► 前端 hls.js 播放
-                 └─► 自动录制 auto-recorded VOD ──► 录播页回放 playback
-
-浏览器 ──► 一体化服务 :3000（网页 + /api + /socket.io + /hls 同源）──► Redis
-Browser ──► unified service :3000 (web + /api + /socket.io + /hls same-origin) ──► Redis
+┌──────────┐  WHIP/RTMP   ┌───────────┐  HLS/WHEP  ┌─────────┐
+│  主播端   │ ───────────▶ │ MediaMTX  │ ─────────▶ │ 观众端   │
+│ Web/App  │              │ (流媒体)   │            │ Web/App │
+└──────────┘              └─────┬─────┘            └────┬────┘
+                                │ auth hook              │
+                         ┌──────▼────────────────────────▼──────┐
+                         │         NestJS API (:3000)           │
+                         │ 房间/连麦/钱包/会员/等级/权限/管理       │
+                         └───┬──────────┬──────────┬───────────┘
+                             │          │          │
+                       ┌─────▼──┐  ┌────▼───┐  ┌───▼─────┐
+                       │ MySQL  │  │ Redis  │  │ SMTP /  │
+                       │资金/身份│  │实时/缓存│  │ 支付网关 │
+                       └────────┘  └────────┘  └─────────┘
 ```
 
-REST 负责写操作，后端落库后经 `RealtimeGateway` 向 `room:{roomId}` 广播事件（`danmaku` / `gift` / `redpacket.*` / `lottery.*` / `presence` / `room.status` / `mute`）。REST 与 WS 共用同一 JWT 鉴权。
-REST handles writes; after persisting, the backend broadcasts events to `room:{roomId}` via `RealtimeGateway`. REST and WS share the same JWT auth.
+- **MySQL**：资金、身份、订单、权限（唯一事实源；DB 写失败宁可 500 不放行）
+- **Redis**：弹幕、在线心跳、排行 zset、限流计数
+- **MediaMTX**：RTMP 入 / WHEP + HLS 出，auth hook 联动房间状态
+- **支付**：provider 模式（manual / epay / alipay / wechat 可插拔），回调验签 + 幂等入账 + 关闭单守卫
+- **实时**：REST 写库后经 WebSocket 向全房广播（弹幕 / 礼物特效 / 房间状态 / 禁言），REST 与 WS 共用同一 JWT 鉴权
 
-## 快速开始 Quick Start
+## 🚀 快速开始
 
-### Docker 一键部署 One-Click Deploy
+### 本地开发
 
 ```bash
-# 准备环境变量 Configure env
-cp .env.example .env
-
-# 基本启动（server + redis + mediamtx）Basic stack
-docker compose up -d
-
-# 开启录播 Worker（FFmpeg）Enable recording worker
-docker compose --profile recording up -d
-```
-
-也可直接使用 GHCR 预构建镜像 / Or use the prebuilt GHCR image:
-
-```bash
-docker run -d -p 3000:3000 \
-  -e REDIS_URL=rediss://default:TOKEN@xxx.upstash.io:6379 \
-  -e JWT_SECRET=$(openssl rand -hex 32) \
-  ghcr.io/smnetstudio/starlive:main
-```
-
-前后端一体化，对外只暴露 **3000 端口**；Redis 数据持久化在卷 `redis-data`，录播落盘在卷 `recordings-data`。首次访问 `http://<host>:3000` 进入初始化向导创建管理员。
-Unified frontend + backend on a single **port 3000**. Redis persists in volume `redis-data`, recordings in `recordings-data`. First visit launches the setup wizard to create the admin.
-
-### 本地运行 Local Development
-
-```bash
+# 依赖：Node 22 · pnpm 10 · MySQL 8 · Redis · MediaMTX（infra/ 有配置）
 pnpm install
-pnpm build        # 构建前端 + 后端 build web + server
-pnpm start        # 一体化服务 unified service: http://localhost:3000
+pnpm -r build
+
+# 初始化数据库
+mysql -uroot < apps/server/db/schema.sql
+
+# 一体化启动（Web + API 同源 :3000）
+pnpm start
 ```
 
-开发调试（前端热更新）/ Dev mode with HMR:
+开发调试（前端热更新）：
 
 ```bash
-pnpm dev:server   # NestJS 后端 backend (:3000)
-pnpm dev:web      # Vite 前端 frontend (:5173, /api proxied to :3000)
-pnpm dev:worker   # 录播 Worker recording worker
+pnpm dev:server   # NestJS 后端 (:3000)
+pnpm dev:web      # Vite 前端 (:5173, /api 代理到 :3000)
 ```
 
-需要本地 Redis（或 `REDIS_URL` 指向 Upstash）与 MediaMTX（可 `docker compose up -d redis mediamtx` 单独起依赖）。
-Requires local Redis (or point `REDIS_URL` at Upstash) and MediaMTX (`docker compose up -d redis mediamtx` for deps only).
-
-页面 / Pages：
-
-| 路径 Path | 说明 Description |
-|-----------|------------------|
-| `/` | 首页 + 我的直播间 Home + my room |
-| `/live-list` | 直播广场 Live square |
-| `/room/:roomId` | 直播间（弹幕/礼物/红包/抽奖）Room (danmaku/gifts/red packets/lottery) |
-| `/dashboard` | 主播工作台（收益统计）Streamer dashboard (earnings) |
-| `/recharge` · `/withdrawal` | 充值 / 提现 Top-up / withdrawal |
-| `/user/:id` | 公开用户主页 Public profile |
-| `/admin` | 管理后台 Admin dashboard |
-
-## 配置 Configuration
-
-**环境变量只需两个必填项**（见 `.env.example`）/ **Only two required env vars** (see `.env.example`):
-
-- `REDIS_URL` — Redis 连接串（自托管 `redis://:password@localhost:6379`，Upstash 用 `rediss://` TLS）
-- `JWT_SECRET` — JWT 签名密钥（`openssl rand -hex 32` 生成 / generate with `openssl rand -hex 32`）
-
-部署拓扑相关变量（`PORT`/`HOST`、`MEDIAMTX_*`、`FFMPEG_PATH`、Cookie 策略等）有合理默认值。
-Infra vars (`PORT`/`HOST`, `MEDIAMTX_*`, `FFMPEG_PATH`, cookie policy, …) have sensible defaults.
-
-**其余业务配置在管理后台设置**（`/admin` → 系统设置，存 Redis、即时生效、优先于环境变量）：
-**Everything else is configured in the admin panel** (`/admin` → Settings; stored in Redis, takes effect instantly, overrides env):
-
-- 站点对外地址（支付回调 / HLS 地址生成基准）Site base URL (payment callbacks / HLS URLs)
-- OAuth 第三方登录 OAuth login (provider name, client ID/secret, endpoints)
-- 支付网关 Payment gateways（易支付 / 支付宝 / 微信 APIv3 / Stripe，密钥掩码回显，可独立启停）
-- 功能开关、经济参数、系统公告 Feature flags, economy params, announcements
-
-同名环境变量仍作为「后台未设置时的兜底值」被读取，适合 CI/IaC 管密钥的场景；凭据不提交仓库。
-Same-named env vars still act as fallbacks when unset in the panel — good for CI/IaC-managed secrets; never commit credentials.
-
-## 文档 Docs
-
-| 文档 Doc | 内容 Content |
-|----------|-------------|
-| [docs/architecture.md](docs/architecture.md) | 系统架构与功能规划：模块清单、Redis Key 约定、支付网关抽象、分阶段实施 Architecture & roadmap: modules, Redis key conventions, payment abstraction, phases |
-
-## 仓库结构 Repository Structure
-
-```
-StarLive/
-├── apps/
-│   ├── server/     # NestJS 后端（REST + Socket.IO 网关）backend (REST + Socket.IO gateway)
-│   ├── web/        # React 前端 frontend
-│   └── worker/     # 录播/转码 Worker（FFmpeg）recording/transcode worker
-├── packages/
-│   └── shared/     # 共享 TS 类型 / DTO / WS 事件 / Redis key / 错误码 shared types & contracts
-├── infra/
-│   ├── docker-compose.yml
-│   └── mediamtx.yml
-└── docs/
-    └── architecture.md
-```
-
-## 测试 Testing
+### Android App
 
 ```bash
-pnpm build        # 全部包类型检查 + 构建 type-check & build all packages
-pnpm test         # 单元测试（Vitest）unit tests
+cd mobile && npm install
+cd android && ./gradlew assembleRelease
+# 产物：mobile/android/app/build/outputs/apk/release/app-release.apk
 ```
 
-## 许可证 License
+### 首次初始化
 
-[Apache-2.0](LICENSE)
+启动后访问 `http://localhost:3000` 进入初始化向导创建管理员；登录后台 `/admin` 完成收款码、支付网关、分区、SMTP 等配置。
 
-**允许商用**：可自由使用、修改、分发及用于商业产品，需保留版权与许可声明。详见 [LICENSE](LICENSE)。
+## ⚙️ 配置
 
-**Commercial use allowed**: free to use, modify, distribute, and build commercial products on top, provided copyright and license notices are retained. See [LICENSE](LICENSE).
+所有敏感配置走环境变量（`.env.example` 有全量注释），**永不提交仓库**：
 
----
+| 变量 | 说明 |
+|---|---|
+| `SMTP_HOST / PORT / USER / PASS / FROM` | 发件邮箱（QQ/163 授权码即可），邮箱验证码用 |
+| `EMAIL_VERIFY_REQUIRED` | 默认 `true`（注册必验邮箱） |
+| `EMAIL_VERIFY_DEV_BYPASS` | 开发旁路（验证码直显页面），**生产必须 false** |
+| `EPAY_PID / EPAY_KEY / EPAY_GATEWAY` | 易支付商户三件套（个人可用） |
+| `ALIPAY_APP_ID / ALIPAY_PRIVATE_KEY / ALIPAY_PUBLIC_KEY` | 支付宝官方（需营业执照） |
+| `WECHAT_APP_ID / WECHAT_MCH_ID / WECHAT_API_V3_KEY ...` | 微信支付 APIv3 |
+| `JWT_SECRET` | 登录态签名密钥，务必修改 |
+| `REDIS_URL` | Redis 连接串 |
 
-## 项目增长 Project Growth
+支付网关也可在管理后台「系统设置」在线配置（Redis 优先，热生效，无需重启）；同名环境变量作为兜底。
 
-<p align="center">
-  <a href="https://github.com/MacRimi/repo-growth">
-    <img src="assets/repo-growth.svg" alt="Project growth" width="900">
-  </a>
-</p>
+## 📚 文档
 
-*由 [repo-growth](https://github.com/MacRimi/repo-growth) 每日自动更新 / Updated daily by repo-growth.*
+| 文档 | 内容 |
+|---|---|
+| [docs/DEPLOY.md](docs/DEPLOY.md) | 生产部署（nginx MIME、APK 分发、MediaMTX 安装） |
+| [docs/API.md](docs/API.md) | 全量接口（16 controllers / 130+ routes） |
+| [docs/支付网关架构.md](docs/支付网关架构.md) | 支付回调验签 / 幂等入账 / 异常场景时序 |
+| [docs/容量规划与扩容方案.md](docs/容量规划与扩容方案.md) | 单机 500~1000 人 → CDN 扩容阶梯（1w~10w） |
+| [docs/P1-进度记录.md](docs/P1-进度记录.md) | 开发过程全记录 |
+
+## 🧪 测试
+
+```bash
+cd apps/server && npx vitest run
+# 17 文件 / 142 例全绿（支付验签、幂等入账、邮箱验证、权限、连麦结算、房间状态）
+```
+
+## 📄 许可证
+
+基于 [StarLive](https://github.com/SMNETSTUDIO/StarLive)（Apache-2.0）二次开发，遵循原许可证。
