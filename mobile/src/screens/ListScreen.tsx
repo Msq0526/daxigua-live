@@ -10,16 +10,26 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { roomApi, systemApi, type RoomListItem } from "../api/client";
+import { roomApi, systemApi, vodApi, type RoomListItem } from "../api/client";
 
 interface Props {
   onOpenRoom: (roomId: string) => void;
+  onOpenVod: (vodId: string) => void;
 }
 
-/** 后端 categories 未就绪时的默认六分区 */
-const DEFAULT_CATEGORIES = ["全部", "娱乐直播", "免费直播"];
+/** 后端 categories 未就绪时的默认分区 */
+const DEFAULT_CATEGORIES = ["全部", "娱乐直播", "热门影视"];
 
-export default function ListScreen({ onOpenRoom }: Props) {
+/** 热门影视影片卡片（/vod/hot，无 url 字段） */
+interface VodHotCard {
+  id: string;
+  name: string;
+  cover?: string | null;
+  category: string;
+  playCount?: number;
+}
+
+export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
   const [rooms, setRooms] = useState<RoomListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -28,6 +38,8 @@ export default function ListScreen({ onOpenRoom }: Props) {
   const [category, setCategory] = useState(""); // "" = 全部
   const [query, setQuery] = useState("");
   const [searchText, setSearchText] = useState("");
+  const [hotVods, setHotVods] = useState<VodHotCard[]>([]);
+  const [needLogin, setNeedLogin] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 分区：读 /system/config 的 categories，失败用默认六分区
@@ -47,6 +59,26 @@ export default function ListScreen({ onOpenRoom }: Props) {
 
   const load = useCallback(async () => {
     setError("");
+    // 「热门影视」分区：拉影片播放量 top100（不请求房间列表）
+    if (category === "热门影视") {
+      try {
+        const hot = await vodApi.hot();
+        setHotVods(hot ?? []);
+        setNeedLogin(false);
+        setError("");
+      } catch (e) {
+        const msg = (e as Error).message ?? "";
+        if (msg.includes("401") || msg.includes("认证") || msg.includes("登录")) {
+          setNeedLogin(true);
+          setHotVods([]);
+        } else {
+          setError(msg || "热门影视加载失败");
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     try {
       const all = await roomApi.list({
         q: query || undefined,
@@ -153,6 +185,56 @@ export default function ListScreen({ onOpenRoom }: Props) {
       </View>
 
       {error ? <Text style={styles.error}>{error}</Text> : null}
+      {category === "热门影视" ? (
+        needLogin ? (
+          <Text style={styles.empty}>
+            登录后可浏览热门影视（会员专享内容）
+          </Text>
+        ) : (
+          <FlatList
+            data={hotVods}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={{ padding: 12, paddingBottom: 40 }}
+            refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor="#60a5fa" />}
+            ListEmptyComponent={
+              !loading ? <Text style={styles.empty}>暂无影视内容，敬请期待</Text> : undefined
+            }
+            renderItem={({ item, index }) => (
+              <Pressable style={styles.card} onPress={() => onOpenVod(item.id)}>
+                <View style={styles.thumbBox}>
+                  {item.cover ? (
+                    <Image
+                      source={{ uri: item.cover }}
+                      style={{ width: "100%", height: 110, borderRadius: 10 }}
+                      resizeMode="cover"
+                    />
+                  ) : (
+                    <View style={[styles.thumbPlaceholder, { height: 110 }]}>
+                      <Text style={styles.thumbText}>🎬</Text>
+                    </View>
+                  )}
+                  {index < 3 ? (
+                    <View style={[styles.badgeLive, { backgroundColor: "#b45309" }]}>
+                      <Text style={styles.badgeLiveText}>🔥 No.{index + 1}</Text>
+                    </View>
+                  ) : null}
+                  <View style={styles.badgePaid}>
+                    <Text style={styles.badgePaidText}>👑</Text>
+                  </View>
+                </View>
+                <View style={styles.info}>
+                  <Text style={styles.title} numberOfLines={1}>
+                    {item.name}
+                  </Text>
+                  <Text style={styles.meta}>
+                    {item.category} · ▶️ {item.playCount ?? 0} 次播放 · 会员专享
+                  </Text>
+                </View>
+              </Pressable>
+            )}
+          />
+        )
+      ) : (
       <FlatList
         data={data}
         keyExtractor={(item) => item.id}
@@ -201,6 +283,7 @@ export default function ListScreen({ onOpenRoom }: Props) {
           </Pressable>
         )}
       />
+      )}
     </View>
   );
 }

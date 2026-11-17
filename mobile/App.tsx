@@ -10,8 +10,9 @@ import LoginScreen from "./src/screens/LoginScreen";
 import MeScreen from "./src/screens/MeScreen";
 import RankScreen from "./src/screens/RankScreen";
 import RoomScreen from "./src/screens/RoomScreen";
+import VodScreen from "./src/screens/VodScreen";
 
-type Tab = "list" | "rank" | "me";
+type Tab = "list" | "rank" | "vod" | "me";
 
 function Shell() {
   const { ready, user, permReady } = useAuth();
@@ -58,9 +59,14 @@ function Shell() {
       ) : roomId ? (
         <RoomScreen roomId={roomId} onBack={() => setRoomId(null)} />
       ) : tab === "list" ? (
-        <ListScreen onOpenRoom={setRoomId} />
+        <ListScreen
+          onOpenRoom={setRoomId}
+          onOpenVod={() => setTab("vod")}
+        />
       ) : tab === "rank" ? (
         <RankScreen onOpenRoom={setRoomId} />
+      ) : tab === "vod" ? (
+        <VodScreen onGoMe={() => setTab("me")} />
       ) : (
         <MeScreen />
       )}
@@ -72,6 +78,9 @@ function Shell() {
           </Pressable>
           <Pressable style={styles.tab} onPress={() => setTab("rank")}>
             <Text style={[styles.tabText, tab === "rank" && styles.tabActive]}>排行</Text>
+          </Pressable>
+          <Pressable style={styles.tab} onPress={() => setTab("vod")}>
+            <Text style={[styles.tabText, tab === "vod" && styles.tabActive]}>影视</Text>
           </Pressable>
           <Pressable style={styles.tabCenter} onPress={onBroadcastPress}>
             <View style={styles.tabCenterBtn}>

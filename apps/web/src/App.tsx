@@ -24,9 +24,11 @@ const Recharge = lazy(() => import("./pages/Recharge"));
 const UserProfile = lazy(() => import("./pages/UserProfile"));
 const Withdrawal = lazy(() => import("./pages/Withdrawal"));
 const ExternalSources = lazy(() => import("./pages/ExternalSources"));
+const Vod = lazy(() => import("./pages/Vod"));
 const Rankings = lazy(() => import("./pages/Rankings"));
 const Levels = lazy(() => import("./pages/Levels"));
 const AppDownload = lazy(() => import("./pages/AppDownload"));
+const TvChannels = lazy(() => import("./pages/TvChannels"));
 const AdminLayout = lazy(() => import("./pages/admin/AdminLayout"));
 const AdminOverview = lazy(() => import("./pages/admin/AdminOverview"));
 const AdminUsers = lazy(() => import("./pages/admin/AdminUsers"));
@@ -41,6 +43,7 @@ const AdminModeration = lazy(
   () => import("./pages/admin/AdminAudit").then((m) => ({ default: m.AdminModeration })),
 );
 const AdminSettings = lazy(() => import("./pages/admin/AdminSettings"));
+const AdminVod = lazy(() => import("./pages/admin/AdminVod"));
 
 function Loading() {
   return <div className="empty container">加载中…</div>;
@@ -111,6 +114,7 @@ function Shell() {
           <Route path="/rankings" element={<Rankings />} />
           <Route path="/levels" element={<Levels />} />
           <Route path="/app" element={<AppDownload />} />
+          <Route path="/tv" element={<TvChannels />} />
           <Route path="/room/:roomId" element={<Room />} />
           <Route path="/room/:roomId/recordings" element={<Recordings />} />
           <Route path="/room/:roomId/danmaku-popout" element={<DanmakuPopout />} />
@@ -118,6 +122,7 @@ function Shell() {
           <Route path="/recharge" element={<Recharge />} />
           <Route path="/withdrawal" element={<Withdrawal />} />
           <Route path="/external" element={<ExternalSources />} />
+          <Route path="/vod" element={<Vod />} />
           <Route path="/banned" element={<Banned />} />
           <Route path="/maintenance" element={<Maintenance />} />
           <Route path="/admin" element={<AdminLayout />}>
@@ -132,6 +137,7 @@ function Shell() {
             <Route path="moderation" element={<AdminModeration />} />
             <Route path="audit" element={<AdminAudit />} />
             <Route path="settings" element={<AdminSettings />} />
+            <Route path="vod" element={<AdminVod />} />
           </Route>
           <Route path="*" element={<NotFound />} />
         </Routes>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import LiveThumb from "../components/LiveThumb";
 import CategoryTabs from "../components/CategoryTabs";
 import SearchBox from "../components/SearchBox";
@@ -19,12 +19,97 @@ interface RoomItem {
   pricePerMinCoins?: number;
 }
 
+/** 热门影视卡片数据（/vod/hot，无 url 字段——播放时按需校验会员） */
+interface VodHotItem {
+  id: string;
+  name: string;
+  cover: string | null;
+  category: string;
+  sort: number;
+  playCount: number;
+}
+
+/** 热门影视卡片：播放走会员校验，未登录/非会员跳转处理 */
+function VodCardItem({ vod, rank }: { vod: VodHotItem; rank: number }) {
+  const nav = useNavigate();
+  const onClick = () => {
+    // 播放入口统一走 /vod 页的播放器逻辑（会员校验在页内处理）
+    nav(`/vod?play=${vod.id}`);
+  };
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="card card-hover"
+      style={{ color: "inherit", textAlign: "left", padding: 0, cursor: "pointer", border: "none", background: "var(--card)" }}
+    >
+      <div style={{ position: "relative" }}>
+        {vod.cover ? (
+          <img
+            src={vod.cover}
+            alt={vod.name}
+            style={{ width: "100%", height: 140, objectFit: "cover", display: "block", borderRadius: "12px 12px 0 0" }}
+          />
+        ) : (
+          <div
+            style={{
+              width: "100%",
+              height: 140,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 44,
+              background: "var(--glass, rgba(255,255,255,0.04))",
+              borderRadius: "12px 12px 0 0",
+            }}
+          >
+            🎬
+          </div>
+        )}
+        <span
+          className="badge"
+          style={{
+            position: "absolute",
+            top: 8,
+            left: 8,
+            background: rank <= 3 ? "linear-gradient(90deg,#f59e0b,#ef4444)" : undefined,
+          }}
+        >
+          🔥 No.{rank}
+        </span>
+        <span className="badge badge-warn" style={{ position: "absolute", top: 8, right: 8 }}>
+          👑 会员专享
+        </span>
+      </div>
+      <div style={{ padding: "12px 14px 14px" }}>
+        <h3 style={{ margin: "0 0 4px", fontSize: 15 }}>{vod.name}</h3>
+        <p className="muted small" style={{ margin: 0 }}>
+          {vod.category} · ▶️ {vod.playCount} 次播放
+        </p>
+      </div>
+    </button>
+  );
+}
+
 export default function LiveList() {
   const [rooms, setRooms] = useState<RoomItem[]>([]);
   const [category, setCategory] = useState("");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [hotVods, setHotVods] = useState<VodHotItem[]>([]);
   const queryRef = useRef("");
+
+  // 「热门影视」分区数据：/vod/hot 播放量 top100（需登录；未登录时静默为空）
+  useEffect(() => {
+    if (category !== "热门影视") return;
+    let alive = true;
+    get<VodHotItem[]>("/vod/hot")
+      .then((r) => alive && setHotVods(Array.isArray(r) ? r : []))
+      .catch(() => alive && setHotVods([]));
+    return () => {
+      alive = false;
+    };
+  }, [category]);
 
   useEffect(() => {
     let alive = true;
@@ -81,7 +166,20 @@ export default function LiveList() {
         <CategoryTabs value={category} onChange={setCategory} />
       </div>
 
-      {loading && rooms.length === 0 ? (
+      {category === "热门影视" ? (
+        hotVods.length === 0 ? (
+          <div className="empty" style={{ padding: "80px 0" }}>
+            <div style={{ fontSize: 44, marginBottom: 12 }}>🎬</div>
+            <p style={{ margin: "0 0 18px" }}>暂无影视内容，敬请期待</p>
+          </div>
+        ) : (
+          <div className="grid grid-3">
+            {hotVods.map((v, i) => (
+              <VodCardItem key={v.id} vod={v} rank={i + 1} />
+            ))}
+          </div>
+        )
+      ) : loading && rooms.length === 0 ? (
         <div className="grid grid-3" aria-hidden>
           {[0, 1, 2].map((i) => (
             <div className="card" key={i}>

@@ -17,10 +17,12 @@ import { RankModule } from "./rank/rank.module";
 import { RealtimeModule } from "./realtime/realtime.module";
 import { RecordingModule } from "./recording/recording.module";
 import { UploadModule } from "./upload/upload.module";
+import { VodModule } from "./vod/vod.module";
 import { RedpacketModule } from "./redpacket/redpacket.module";
 import { RoomsModule } from "./rooms/rooms.module";
 import { StreamModule } from "./stream/stream.module";
 import { SystemModule } from "./system/system.module";
+import { TvboxModule } from "./tvbox/tvbox.module";
 import { VipModule } from "./vip/vip.module";
 import { WalletModule } from "./wallet/wallet.module";
 
@@ -40,6 +42,7 @@ import { WalletModule } from "./wallet/wallet.module";
     LotteryModule,
     RecordingModule,
     UploadModule,
+    VodModule,
     ModerationModule,
     MicModule,
     MixModule,
@@ -49,6 +52,7 @@ import { WalletModule } from "./wallet/wallet.module";
     BroadcastModule,
     AdminModule,
     RealtimeModule,
+    TvboxModule,
   ],
   providers: [SeedService],
 })

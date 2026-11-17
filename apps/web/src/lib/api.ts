@@ -57,3 +57,10 @@ export function del<T = unknown>(path: string, data?: unknown): Promise<T> {
     body: JSON.stringify(data ?? {}),
   });
 }
+
+export function put<T = unknown>(path: string, data?: unknown): Promise<T> {
+  return api<T>(path, {
+    method: "PUT",
+    body: JSON.stringify(data ?? {}),
+  });
+}

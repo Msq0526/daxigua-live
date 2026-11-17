@@ -670,6 +670,54 @@
 
 ---
 
+## 14.5 TVBox 直播源 `/api/tvbox`
+
+TVBox/OK影视/影视仓等壳 App 的直播源接口（**会员专享，token 化地址**）。
+完整机制、接入步骤与局域网演示注意事项见 `docs/TVBox接入.md`。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/tvbox/live.txt?token=` | TVBox token | TXT 格式（`大西瓜直播,#genre#` + `名称,HLS地址`） |
+| GET | `/api/tvbox/m3u?token=` | TVBox token | `#EXTM3U` 格式 |
+| GET | `/api/tvbox/config.json?token=` | TVBox token | 配置壳（live+epg，vod 暂空） |
+| GET | `/api/tvbox/my-url` | 登录 | 下发个人专属三个订阅地址（token 30 天） |
+
+- 频道 = active + 公开 + 无密码 + 有推流 key 的房间；名称含逗号转义为 `·`；
+  播放地址走 `APP_BASE_URL/hls/<streamKey>/index.m3u8`（server 内置反代）。
+- 前三个接口：无 token / token 无效 / 会员过期 → `403` 纯文本 `会员无效`
+  （壳上表现为订阅失败）。token 在 `/tv` 页登录后复制（`my-url` 下发）。
+- 响应头 `Content-Type: text/plain; charset=utf-8` +
+  `Access-Control-Allow-Origin: *`。
+
+---
+
+## 14.6 影视点播 `/api/vod`（TVBox-lite 直连版，会员专享）
+
+管理员维护直连影视源（m3u8/mp4），用户浏览卡片、点击播放。
+无爬虫解析引擎（TVBox 那种 JSON/MAC 配置解析不在本期范围）。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/vod/list` | 登录 | 影视卡片列表（按 `sort` 升序）。**只回 `id/name/cover/category/sort`，绝不返回 url** |
+| GET | `/api/vod/:id/play` | 登录 + **会员** | 播放地址下发 `{playUrl}`；非会员 `403 {"code":403,"message":"开通会员后可观看"}` |
+| GET | `/api/admin/vod/list` | 管理员 | 全量列表（含 url） |
+| POST | `/api/admin/vod/create` | 管理员 | 新增 `{name, url, cover?, category?, sort?}`；url 须 http(s)/rtmp(s) 开头 ≤512 |
+| PUT | `/api/admin/vod/update` | 管理员 | 更新 `{id, ...同上（均可选，未传保持原值）}` |
+| DELETE | `/api/admin/vod/delete` | 管理员 | 删除 `{id}` |
+
+- 表 `vod_sources`（迁移 `apps/server/db/migrations/011_vod.sql`）：
+  `id VARCHAR(32) PK / name / url / cover 可空 / category 默认'电视剧' / sort 默认0 / created_at BIGINT`，预置 3 条公开测试流
+- 安全约定：列表接口永不带地址字段；url 仅在 play 接口按需下发且校验会员
+  （`memberships.expires_at > now`，与 `/vip/status` 同一判定）
+- 前台：Web `/vod`（卡片墙+分类 chips+👑会员专享角标，点卡片拿 playUrl 播放，
+  非会员弹 VipDialog）；Android 底部「🎬 影视」tab（VodScreen，同套会员 gate，
+  非会员引导去「我的」页开会员）
+- 管理后台：`/admin/vod`（侧栏「🎬 影视源」），列表+新增/编辑/删除表单
+- 单测：`apps/server/src/vod/vod.controller.spec.ts`（列表排序与无 url 断言、
+  未登录 401 由 AuthGuard 保证、会员/非会员 play、admin CRUD 校验与 NOT_FOUND）
+
+---
+
 ## 15. Socket.IO
 
 - 地址：`http://<host>:3000/socket.io`（默认命名空间 `/`，与页面同源）

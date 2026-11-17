@@ -341,6 +341,27 @@ export const vipApi = {
   purchase: () => api.post<{ expiresAt?: number | string }>("/vip/purchase"),
 };
 
+/* ---------------- 影视点播（TVBox-lite 直连版；会员专享） ---------------- */
+
+/** 影视卡片（后端契约：列表绝不返回 url，地址只在 /vod/:id/play 按需下发） */
+export interface VodCard {
+  id: string;
+  name: string;
+  cover?: string | null;
+  category: string;
+  sort?: number;
+  playCount?: number;
+}
+
+export const vodApi = {
+  /** 影视列表（需登录；卡片无地址字段） */
+  list: () => api.get<VodCard[]>("/vod/list", true),
+  /** 热门影视：播放量 top100（登录可见卡片，无地址字段） */
+  hot: () => api.get<VodCard[]>("/vod/hot", true),
+  /** 播放地址（需登录 + 会员；非会员 403「开通会员后可观看」由 ApiError 抛出） */
+  play: (id: string) => api.get<{ playUrl: string }>(`/vod/${id}/play`, true),
+};
+
 export type WatchMode = "owner" | "vip" | "trial" | "paid";
 export type WatchDenyReason = "trial_expired" | "insufficient_balance";
 

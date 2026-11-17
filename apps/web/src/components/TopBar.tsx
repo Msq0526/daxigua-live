@@ -76,6 +76,7 @@ export default function TopBar() {
             首页
           </NavLink>
           <NavLink to="/live-list">直播广场</NavLink>
+          <NavLink to="/vod">🎬 影视</NavLink>
           {user && <NavLink to="/dashboard">我的房间</NavLink>}
           {/* 免费直播入口：仅管理员或持有 external_source 权限者可见 */}
           {user && (isAdmin || hasUserPerm("external_source")) && (
@@ -84,6 +85,7 @@ export default function TopBar() {
           <NavLink to="/recharge">充值</NavLink>
           <NavLink to="/levels">充值等级</NavLink>
           <NavLink to="/app">📱 下载 App</NavLink>
+          <NavLink to="/tv">📺 电视频道</NavLink>
           <NavLink to="/withdrawal">提现</NavLink>
           {isAdmin && <NavLink to="/admin">管理后台</NavLink>}
         </nav>
