@@ -1,0 +1,72 @@
+import { describe, expect, it } from "vitest";
+import { auditActionLabel, formatAuditDetail } from "./audit-labels";
+import { PERMISSION_OPTIONS, permissionLabel, roleLabel } from "./permission-labels";
+
+/**
+ * 管理后台中文化映射回归（纯函数，无 IO）：
+ * 1) action 码 -> 中文（未知 action 显示原文）
+ * 2) detail JSON -> 「字段: 值」中文片段（布尔转 开启/关闭，数组顿号连接，超长截断）
+ * 3) RBAC 权限点 / 角色 -> 中文（未知回退原文，前缀通配回退）
+ */
+describe("audit-labels", () => {
+  it("已知 action 码全部映射为中文", () => {
+    expect(auditActionLabel("config_update")).toBe("修改系统配置");
+    expect(auditActionLabel("admin_room_record")).toBe("设置房间录播");
+    expect(auditActionLabel("admin_room_force_stop")).toBe("强制下播");
+    expect(auditActionLabel("vod.create")).toBe("新增影视源");
+    expect(auditActionLabel("user_banned_true")).toBe("封禁用户");
+    expect(auditActionLabel("user_muted_false")).toBe("解除禁言");
+    expect(auditActionLabel("withdrawal_approve")).toBe("提现审核通过");
+    expect(auditActionLabel("qr_upload")).toBe("更换收款码");
+    expect(auditActionLabel("qr_auto_failover")).toContain("自动切换");
+    expect(auditActionLabel("report_resolve")).toBe("举报处理通过");
+    expect(auditActionLabel("admin_balance_adjust")).toBe("调整用户余额");
+    expect(auditActionLabel("cs_qr_upload")).toBe("上传客服二维码");
+  });
+
+  it("未知 action 显示原文（不译不猜）", () => {
+    expect(auditActionLabel("future_action_xyz")).toBe("future_action_xyz");
+    expect(auditActionLabel("")).toBe("");
+  });
+
+  it("detail -> 中文片段：字段翻译 + 布尔中文化", () => {
+    expect(formatAuditDetail({ roomId: "r1", enable: true })).toEqual(["房间ID: r1", "录播开关: 开启"]);
+    expect(formatAuditDetail({ enable: false })).toEqual(["录播开关: 关闭"]);
+    expect(formatAuditDetail({ delta: 100, reason: "补偿" })).toEqual(["余额变动: +100", "原因: 补偿"]);
+    expect(formatAuditDetail({ delta: -50 })).toEqual(["余额变动: -50"]);
+  });
+
+  it("detail -> 数组顿号连接、对象压缩、空/null 兜底", () => {
+    expect(formatAuditDetail({ problems: ["a", "b"] })).toEqual(["异常原因: a、b"]);
+    expect(formatAuditDetail({ problems: [] })).toEqual(["异常原因: 无"]);
+    expect(formatAuditDetail({ nested: { x: 1 } })[0]).toContain("nested: ");
+    expect(formatAuditDetail(undefined)).toEqual([]);
+    expect(formatAuditDetail(null)).toEqual([]);
+    expect(formatAuditDetail("plain")).toEqual(["plain"]);
+  });
+
+  it("超长值截断到 120 字符内", () => {
+    const long = "x".repeat(300);
+    const out = formatAuditDetail({ reason: long });
+    expect(out[0].length).toBeLessThanOrEqual(126);
+    expect(out[0].endsWith("…")).toBe(true);
+  });
+});
+
+describe("permission-labels", () => {
+  it("清单覆盖后端 DEFAULT_ADMIN_PERMISSIONS 全部 9 项", () => {
+    expect(PERMISSION_OPTIONS).toHaveLength(9);
+    expect(PERMISSION_OPTIONS).toContain("system.*");
+    expect(PERMISSION_OPTIONS).toContain("audit.read");
+  });
+
+  it("权限点与角色中文化；未知回退原文；前缀通配回退", () => {
+    expect(permissionLabel("system.*")).toBe("系统配置");
+    expect(permissionLabel("users.*")).toBe("用户管理");
+    expect(permissionLabel("moderation.*")).toBe("内容治理（封禁/禁言）");
+    expect(permissionLabel("rooms.ban")).toBe("直播间管理");
+    expect(permissionLabel("unknown.perm")).toBe("unknown.perm");
+    expect(roleLabel("super_admin")).toBe("超级管理员");
+    expect(roleLabel("custom_role")).toBe("custom_role");
+  });
+});

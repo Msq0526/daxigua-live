@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  Head,
   Param,
   Post,
   Query,
@@ -80,5 +81,32 @@ export class QrController {
   async healthCheck(@Body("channel") channel: string): Promise<unknown> {
     if (!isChannel(channel)) throw new BadRequestException("channel 必须是 alipay 或 wechat");
     return this.qr.healthCheck(channel, `http://127.0.0.1:${config.port}`);
+  }
+
+  /** 公开：客服悬浮窗取自定义二维码图（302 -> 静态图；未上传回 204，前端回退 QQ 生成） */
+  @Get("cs/qr")
+  async csQr(@Res() res: Response): Promise<void> {
+    await this.qr.sendCsQr(res);
+  }
+
+  /** 管理端：上传/替换客服二维码（multipart field=file），存 uploads/qr/cs_qr.png */
+  @Post("admin/cs-qr/upload")
+  @UseGuards(RequireAdminGuard)
+  @UseInterceptors(FileInterceptor("file", { limits: MULTER_LIMITS }))
+  uploadCsQr(
+    @UploadedFile() file: { mimetype: string; size: number; buffer: Buffer } | undefined,
+    @Req() req: AuthedRequest,
+  ): Promise<unknown> {
+    return this.qr.uploadCsQr(file, req.user!.sub);
+  }
+
+  /** 管理端：客服二维码是否已上传（前端当前图预览用） */
+  @Head("cs/qr")
+  csQrHead(@Res() res: Response): void {
+    if (this.qr.csQrExists()) {
+      res.status(200).end();
+    } else {
+      res.status(204).end();
+    }
   }
 }

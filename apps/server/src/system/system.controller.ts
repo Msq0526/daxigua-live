@@ -55,6 +55,7 @@ export class SystemController {
         cfg.free_trial_seconds === undefined ? 180 : Number(cfg.free_trial_seconds) || 0,
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",
       customerServiceQq: cfg.customer_service_qq ?? "",
+      customerServiceHours: cfg.customer_service_hours ?? "9:00-24:00",
       categories: parseCategories(cfg.categories),
     };
   }

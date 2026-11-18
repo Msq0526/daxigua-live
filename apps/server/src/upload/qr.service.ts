@@ -43,7 +43,7 @@ export interface QrImageRow {
 }
 
 /** 校验 multer 内存缓冲：MIME 白名单 + 大小 + PNG/JPEG/WebP 魔数 */
-function validateBuffer(file: { mimetype?: string; size?: number; buffer?: Buffer }): string {
+export function validateBuffer(file: { mimetype?: string; size?: number; buffer?: Buffer }): string {
   const mimetype = file?.mimetype ?? "";
   const ext = ALLOWED[mimetype];
   if (!ext) throw new BadRequestException("仅支持 png/jpeg/webp 图片");
@@ -266,5 +266,53 @@ export class QrService {
     );
     res.type("image/png");
     res.send(png);
+  }
+
+  // ---------- 客服二维码（独立于收款码：无历史轮换，单文件替换） ----------
+
+  /** 客服二维码文件名（固定单文件，上传即替换） */
+  CS_FILE_PREFIX = "cs_qr";
+
+  private csFilePath(): string {
+    return path.join(QR_DIR, `${this.CS_FILE_PREFIX}.png`);
+  }
+
+  /** 客服二维码是否存在（供 HEAD /cs/qr 判断） */
+  csQrExists(): boolean {
+    try {
+      return fs.statSync(this.csFilePath()).size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 上传/替换客服二维码：MIME+魔数校验后覆盖写 uploads/qr/cs_qr.png，
+   * 并把 URL 写进 system_config（customer_service_qr），悬浮窗公开配置直接跟随。
+   */
+  async uploadCsQr(
+    file: { mimetype?: string; size?: number; buffer?: Buffer } | undefined,
+    adminId: string,
+  ): Promise<{ url: string }> {
+    const ext = validateBuffer(file ?? {});
+    this.ensureDir();
+    const target = this.csFilePath();
+    if (ext !== "png") {
+      // 统一固定为 .png 文件名：非 png 一律拒绝，避免扩展名与内容不一致
+      throw new BadRequestException("客服二维码仅支持 png 图片");
+    }
+    fs.writeFileSync(target, file!.buffer!);
+    await setBizConfig({ customer_service_qr: "/uploads-qr/cs_qr.png" });
+    await writeAdminAuditLog("cs_qr_upload", adminId, { file: path.basename(target) });
+    return { url: "/api/cs/qr" };
+  }
+
+  /** GET /cs/qr：302 到静态图；未上传回 204（前端回退用 QQ 号生成二维码） */
+  async sendCsQr(res: Response): Promise<void> {
+    if (!this.csQrExists()) {
+      res.status(204).end();
+      return;
+    }
+    res.redirect(302, `/uploads-qr/${path.basename(this.csFilePath())}`);
   }
 }

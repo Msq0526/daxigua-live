@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { get, post } from "../../lib/api";
+import { auditActionLabel, formatAuditDetail } from "./audit-labels";
 
 interface AuditEntry {
   action: string;
@@ -28,14 +29,39 @@ export default function AdminAudit() {
           </tr>
         </thead>
         <tbody>
-          {entries.map((e, i) => (
-            <tr key={i}>
-              <td>{new Date(e.ts).toLocaleString()}</td>
-              <td>{e.adminId}</td>
-              <td>{e.action}</td>
-              <td className="small muted">{JSON.stringify(e.detail ?? "")}</td>
-            </tr>
-          ))}
+          {entries.map((e, i) => {
+            const parts = formatAuditDetail(e.detail);
+            return (
+              <tr key={i}>
+                <td>{new Date(e.ts).toLocaleString()}</td>
+                <td>{e.adminId}</td>
+                <td>
+                  {auditActionLabel(e.action)}
+                  <br />
+                  <span className="muted" style={{ fontSize: 11 }}>{e.action}</span>
+                </td>
+                <td className="small muted" style={{ maxWidth: 360, wordBreak: "break-all" }}>
+                  {parts.length === 0 ? (
+                    "—"
+                  ) : (
+                    <>
+                      {parts.slice(0, 4).map((s, j) => (
+                        <div key={j}>{s}</div>
+                      ))}
+                      {parts.length > 4 && (
+                        <details>
+                          <summary style={{ cursor: "pointer" }}>展开全部 {parts.length} 项</summary>
+                          {parts.slice(4).map((s, j) => (
+                            <div key={j}>{s}</div>
+                          ))}
+                        </details>
+                      )}
+                    </>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>

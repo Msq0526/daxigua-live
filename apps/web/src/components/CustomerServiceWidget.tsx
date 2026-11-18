@@ -3,6 +3,7 @@ import { get } from "../lib/api";
 
 interface PublicConfig {
   customerServiceQq?: string;
+  customerServiceHours?: string;
 }
 
 const CLOSED_KEY = "cs_widget_closed";
@@ -30,29 +31,38 @@ function wasClosedThisSession(): boolean {
   }
 }
 
-/** 全站客服悬浮窗：右下角悬浮球 + QQ 二维码弹窗（公开 /system/config 下发客服 QQ） */
+/** 全站客服悬浮窗：右下角悬浮球 + 客服二维码弹窗（公开 /system/config 下发 QQ/工时，自定义二维码优先） */
 export default function CustomerServiceWidget() {
   const isMobile = useIsMobile();
   const [qq, setQq] = useState("");
+  const [hours, setHours] = useState("9:00-24:00");
+  const [csQrUrl, setCsQrUrl] = useState("");
   const [open, setOpen] = useState(() => !wasClosedThisSession());
   const [qrDataUrl, setQrDataUrl] = useState("");
   const qrBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     get<PublicConfig>("/system/config")
-      .then((r) => setQq((r.customerServiceQq ?? "").trim()))
+      .then((r) => {
+        setQq((r.customerServiceQq ?? "").trim());
+        setHours((r.customerServiceHours ?? "").trim() || "9:00-24:00");
+      })
       .catch(() => undefined);
+    // 后台上传的自定义客服二维码（302 -> 静态图；204 = 未上传，回退 QQ 生成）
+    fetch("/api/cs/qr", { method: "HEAD" })
+      .then((r) => setCsQrUrl(r.ok && r.status !== 204 ? "/api/cs/qr" : ""))
+      .catch(() => setCsQrUrl(""));
   }, []);
 
-  // QQ 加好友链接生成二维码（复用项目 qrcode 依赖，同 AppDownload）
+  // QQ 加好友链接生成二维码（复用项目 qrcode 依赖，同 AppDownload）；有自定义二维码图时跳过
   useEffect(() => {
-    if (!open || !qq) return;
+    if (!open || !qq || csQrUrl) return;
     const url = `http://wpa.qq.com/msgrd?v=3&uin=${encodeURIComponent(qq)}&site=qq&menu=yes`;
     import("qrcode")
       .then((QR) => QR.toDataURL(url, { width: QR_SIZE, margin: 1 }))
       .then((dataUrl) => setQrDataUrl(dataUrl))
       .catch(() => setQrDataUrl(""));
-  }, [open, qq]);
+  }, [open, qq, csQrUrl]);
 
   const close = () => {
     setOpen(false);
@@ -142,7 +152,7 @@ export default function CustomerServiceWidget() {
               ✕
             </button>
           </div>
-          {qq ? (
+          {qq || csQrUrl ? (
             <>
               <div style={{ display: "flex", justifyContent: "center" }}>
                 <div
@@ -156,7 +166,16 @@ export default function CustomerServiceWidget() {
                     justifyContent: "center",
                   }}
                 >
-                  {qrDataUrl ? (
+                  {csQrUrl ? (
+                    <img
+                      key={csQrUrl}
+                      src={csQrUrl}
+                      alt="客服二维码"
+                      width={QR_SIZE}
+                      height={QR_SIZE}
+                      style={{ display: "block", objectFit: "contain" }}
+                    />
+                  ) : qrDataUrl ? (
                     <img
                       src={qrDataUrl}
                       alt="客服 QQ 二维码"
@@ -177,20 +196,22 @@ export default function CustomerServiceWidget() {
                   color: "var(--text)",
                 }}
               >
-                扫码添加客服 QQ
+                {csQrUrl ? "扫码联系客服" : "扫码添加客服 QQ"}
               </p>
-              <p
-                style={{
-                  margin: 0,
-                  textAlign: "center",
-                  fontSize: 14,
-                  fontWeight: 600,
-                  color: "var(--accent)",
-                  letterSpacing: 1,
-                }}
-              >
-                QQ：{qq}
-              </p>
+              {!csQrUrl && qq && (
+                <p
+                  style={{
+                    margin: 0,
+                    textAlign: "center",
+                    fontSize: 14,
+                    fontWeight: 600,
+                    color: "var(--accent)",
+                    letterSpacing: 1,
+                  }}
+                >
+                  QQ：{qq}
+                </p>
+              )}
             </>
           ) : (
             <div
@@ -219,7 +240,7 @@ export default function CustomerServiceWidget() {
               paddingTop: 10,
             }}
           >
-            工作时间 9:00-24:00
+            工作时间 {hours}
           </p>
         </div>
       )}

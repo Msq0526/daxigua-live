@@ -91,8 +91,8 @@ const VIP_KEYS = [
 /** 付费直播全局开关：关闭后所有房间的 paid-toggle 接口返回 403 */
 const PAID_ROOM_KEYS = ["paid_room_enabled"] as const;
 
-/** 客服设置：全站客服悬浮窗展示的 QQ 号 */
-const CS_KEYS = ["customer_service_qq"] as const;
+/** 客服设置：QQ 号 + 工作时间（悬浮窗同款展示） */
+const CS_KEYS = ["customer_service_qq", "customer_service_hours"] as const;
 
 function publicToForm(r: PublicPayConfig): Record<string, string> {
   return {
@@ -364,6 +364,20 @@ function QrCard({
   );
 }
 
+/** 客服二维码上传（独立于收款码：存 uploads/qr/cs_*.png，公开 GET /api/cs/qr 取图） */
+async function uploadCsQr(file: File): Promise<{ url: string }> {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await fetch(`${API_BASE}/api/admin/cs-qr/upload`, {
+    method: "POST",
+    credentials: "include",
+    body: fd,
+  });
+  const body = (await res.json()) as { code: number; message: string; data?: { url: string } };
+  if (body.code !== 0) throw new Error(body.message || "上传失败");
+  return body.data!;
+}
+
 export default function AdminSettings() {
   const [features, setFeatures] = useState<Features | null>(null);
   const [config, setConfig] = useState<Record<string, string>>({});
@@ -390,6 +404,9 @@ export default function AdminSettings() {
   const [csForm, setCsForm] = useState<Record<string, string>>({});
   const [csMsg, setCsMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [csSaving, setCsSaving] = useState(false);
+  const [csQrUrl, setCsQrUrl] = useState("");
+  const [csQrBusy, setCsQrBusy] = useState(false);
+  const csQrFileRef = useRef<HTMLInputElement>(null);
 
   /** 统一从公开配置接口取值，保证表单与实际生效值一致 */
   const fetchPayConfig = async () => publicToForm(await get<PublicPayConfig>("/system/config"));
@@ -421,6 +438,7 @@ export default function AdminSettings() {
     loadVipConfig();
     loadPaidRoomConfig();
     loadCsConfig();
+    loadCsQr();
   };
 
   useEffect(() => {
@@ -668,7 +686,7 @@ export default function AdminSettings() {
     }
   };
 
-  /** 客服设置走管理端扁平接口（customer_service_qq 键），保存同样提交扁平字符串对象 */
+  /** 客服设置走管理端扁平接口（customer_service_qq / customer_service_hours 键），保存同样提交扁平字符串对象 */
   const fetchCsConfig = async () =>
     get<Record<string, string>>("/admin/config").then((r) => {
       const next: Record<string, string> = {};
@@ -720,6 +738,29 @@ export default function AdminSettings() {
       });
     } finally {
       setCsSaving(false);
+    }
+  };
+
+  /** 客服二维码当前图（/api/cs/qr 302 到静态图；204 = 未上传） */
+  const loadCsQr = () => {
+    fetch(`${API_BASE}/api/cs/qr`, { method: "HEAD" })
+      .then((r) => setCsQrUrl(r.ok && r.status !== 204 ? `${API_BASE}/api/cs/qr?t=${Date.now()}` : ""))
+      .catch(() => setCsQrUrl(""));
+  };
+
+  const onPickCsQr = async (file: File | undefined) => {
+    if (!file) return;
+    setCsQrBusy(true);
+    setCsMsg(null);
+    try {
+      await uploadCsQr(file);
+      loadCsQr();
+      setCsMsg({ text: "客服二维码已上传并启用", ok: true });
+    } catch (e) {
+      setCsMsg({ text: `客服二维码上传失败：${(e as Error).message}`, ok: false });
+    } finally {
+      setCsQrBusy(false);
+      if (csQrFileRef.current) csQrFileRef.current.value = "";
     }
   };
 
@@ -779,14 +820,9 @@ export default function AdminSettings() {
               onChange={(e) => setConfig({ ...config, min_withdrawal: e.target.value })}
             />
           </div>
-          <div className="field">
-            <label>充值比例（1 元 = N 西瓜币）</label>
-            <input
-              className="input"
-              value={config.gift_coin_ratio ?? ""}
-              onChange={(e) => setConfig({ ...config, gift_coin_ratio: e.target.value })}
-            />
-          </div>
+          <p className="muted small" style={{ margin: "4px 0 12px" }}>
+            充值比例与货币名称/符号/图标已在下方「收款与货币」卡统一配置，此处不再重复展示。
+          </p>
           <button className="btn btn-primary" onClick={saveConfig}>
             保存配置
           </button>
@@ -1161,21 +1197,81 @@ export default function AdminSettings() {
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <h3>💬 客服设置</h3>
           <p className="muted small" style={{ margin: "0 0 12px" }}>
-            全站右下角客服悬浮窗展示的 QQ 号；留空表示客服未上线（悬浮窗显示占位提示）。保存后立即生效。
+            全站右下角客服悬浮窗展示的 QQ 号、工作时间与客服二维码。保存后立即生效。
           </p>
           {csMsg && (
             <div className={`alert ${csMsg.ok ? "alert-success" : "alert-error"}`}>{csMsg.text}</div>
           )}
           <div className="grid grid-2">
+            <div>
+              <div className="field">
+                <label>客服 QQ 号</label>
+                <input
+                  className="input"
+                  value={csForm.customer_service_qq ?? ""}
+                  placeholder="如 88888888"
+                  inputMode="numeric"
+                  onChange={(e) => setCsForm({ ...csForm, customer_service_qq: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>工作时间</label>
+                <input
+                  className="input"
+                  value={csForm.customer_service_hours ?? ""}
+                  placeholder="9:00-24:00"
+                  onChange={(e) => setCsForm({ ...csForm, customer_service_hours: e.target.value })}
+                />
+              </div>
+            </div>
             <div className="field">
-              <label>客服 QQ 号</label>
-              <input
-                className="input"
-                value={csForm.customer_service_qq ?? ""}
-                placeholder="如 88888888"
-                inputMode="numeric"
-                onChange={(e) => setCsForm({ ...csForm, customer_service_qq: e.target.value })}
-              />
+              <label>客服二维码（可选；不上传则用 QQ 号自动生成）</label>
+              <div style={{ display: "flex", gap: 12, alignItems: "flex-start", marginTop: 4 }}>
+                <div
+                  style={{
+                    width: 120,
+                    height: 120,
+                    border: "1px solid var(--border)",
+                    borderRadius: 8,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    overflow: "hidden",
+                  }}
+                >
+                  {csQrUrl ? (
+                    <img
+                      key={csQrUrl}
+                      src={csQrUrl}
+                      alt="客服二维码当前图片"
+                      width={118}
+                      style={{ objectFit: "contain" }}
+                      onError={(e) => {
+                        (e.target as HTMLImageElement).style.display = "none";
+                      }}
+                    />
+                  ) : (
+                    <span className="muted small">未上传<br />（用 QQ 生成）</span>
+                  )}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <input
+                    ref={csQrFileRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    style={{ display: "none" }}
+                    onChange={(e) => void onPickCsQr(e.target.files?.[0])}
+                  />
+                  <button
+                    className="btn btn-primary"
+                    disabled={csQrBusy}
+                    onClick={() => csQrFileRef.current?.click()}
+                  >
+                    {csQrBusy ? "上传中…" : "上传/替换客服二维码"}
+                  </button>
+                  <span className="muted small">支持 png / jpeg / webp，≤ 2MB</span>
+                </div>
+              </div>
             </div>
           </div>
           <button className="btn btn-primary" onClick={saveCsSettings} disabled={csSaving}>

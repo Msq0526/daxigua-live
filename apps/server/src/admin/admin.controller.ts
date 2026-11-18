@@ -219,6 +219,13 @@ export class AdminController {
     return this.admin.listUserRoles();
   }
 
+  /** RBAC 页「已有分配」用：user_id -> 展示名（昵称/用户名） */
+  @Get("user-roles-detail")
+  @UseGuards(SuperAdminGuard)
+  userRolesDetail() {
+    return this.admin.listUserRoleUsers();
+  }
+
   @Post("user-role-set")
   @UseGuards(SuperAdminGuard)
   userRoleSet(@Body() body: { userId: string; roleId: string | null }) {

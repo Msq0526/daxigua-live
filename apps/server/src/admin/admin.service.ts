@@ -637,12 +637,22 @@ export class AdminService {
     return { ok: true };
   }
 
-  async listUserRoles() {
+  async listUserRoles(): Promise<Record<string, string>> {
     const rows = await q<{ id: string; role_id: string | null }>(
       "SELECT id, role_id FROM users WHERE role_id IS NOT NULL",
     );
     const out: Record<string, string> = {};
     for (const r of rows) if (r.role_id) out[r.id] = r.role_id;
+    return out;
+  }
+
+  /** RBAC「已有分配」列表用：user_id -> 展示名（昵称优先，回退用户名/ID） */
+  async listUserRoleUsers(): Promise<Record<string, string>> {
+    const rows = await q<{ id: string; name: string | null; username: string | null }>(
+      "SELECT id, name, username FROM users WHERE role_id IS NOT NULL",
+    );
+    const out: Record<string, string> = {};
+    for (const r of rows) out[r.id] = r.name || r.username || r.id;
     return out;
   }
 

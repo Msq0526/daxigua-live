@@ -22,6 +22,7 @@ const DEFAULT_CONFIG: Record<string, string> = {
   vip_duration_hours: "24",
   free_trial_seconds: "180",
   paid_room_enabled: "true",
+  customer_service_hours: "9:00-24:00",
 };
 
 /** 预定义直播间分区（写进 system_config k='config' 的 categories 键） */
