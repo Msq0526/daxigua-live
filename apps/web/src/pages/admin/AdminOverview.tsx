@@ -45,7 +45,9 @@ interface GiftStat {
   userId: string;
   name: string;
   giftCount: number;
-  coins: number;
+  /** server 字段名 totalCoins（旧实现里曾是 coins，兼容两者） */
+  totalCoins?: number;
+  coins?: number;
 }
 
 /** 公开配置只读投影（/system/config，与 App 端看到的一致） */
@@ -126,8 +128,9 @@ function fmtTime(ts?: number): string {
   ).padStart(2, "0")}`;
 }
 
-function fmtCoins(n: number): string {
-  return n.toLocaleString("zh-CN");
+function fmtCoins(n: number | undefined): string {
+  // 数据面偶发缺字段（如并发加载/旧缓存），undefined 调 toLocaleString 会白屏整页
+  return (Number(n) || 0).toLocaleString("zh-CN");
 }
 
 export default function AdminOverview() {
@@ -346,7 +349,7 @@ export default function AdminOverview() {
                     <td>{g.rank <= 3 ? ["🥇", "🥈", "🥉"][g.rank - 1] : `#${g.rank}`}</td>
                     <td>{g.name}</td>
                     <td>{g.giftCount}</td>
-                    <td style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmtCoins(g.coins)}</td>
+                    <td style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmtCoins(g.totalCoins ?? g.coins)}</td>
                   </tr>
                 ))}
               </tbody>

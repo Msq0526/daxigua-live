@@ -61,12 +61,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(async (account: string, password: string) => {
     const r = await post<{ user: User }>("/auth/login", { account, password });
     setUser(r.user);
+    // login 响应的 user 不含 isSuperAdmin/permissions（仅 /auth/me 合并下发）——立即补拉，
+    // 否则 admin 登录后首屏看不到「管理后台」入口，需刷新页面才出现
+    try {
+      const me = await get<{ user: User | null }>("/auth/me");
+      if (me.user) setUser(me.user);
+    } catch {
+      /* 补拉失败不阻断登录，refresh 兜底 */
+    }
   }, []);
 
   const register = useCallback(
     async (username: string, password: string, email?: string, emailCode?: string) => {
       const r = await post<{ user: User }>("/auth/register", { username, password, email, emailCode });
       setUser(r.user);
+      // 同 login：注册响应缺 isSuperAdmin/permissions，补拉一次
+      try {
+        const me = await get<{ user: User | null }>("/auth/me");
+        if (me.user) setUser(me.user);
+      } catch {
+        /* 忽略，refresh 兜底 */
+      }
     },
     [],
   );
