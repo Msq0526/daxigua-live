@@ -36,7 +36,7 @@ export function browserHeaders(): Record<string, string> {
 export async function fetchSubscriptionText(subUrl: string): Promise<string> {
   const res = await fetch(subUrl, {
     headers: browserHeaders(),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(60_000),
     redirect: "follow",
   });
   if (!res.ok) {
