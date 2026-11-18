@@ -161,9 +161,9 @@ export default function LiveList() {
               setQuery(v);
             }}
           />
-          {/* 免费直播（外部源）入口并入广场：仅管理员/持权限者可见 */}
+          {/* 免费直播源管理已并入后台「内容源管理」：入口指向 /admin/content（旧 /external 路由重定向兜底） */}
           {(isAdmin || hasUserPerm("external_source")) && (
-            <Link className="btn btn-sm" to="/external">
+            <Link className="btn btn-sm" to="/admin/content">
               免费直播源管理
             </Link>
           )}

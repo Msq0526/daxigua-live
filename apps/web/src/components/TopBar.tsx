@@ -126,7 +126,7 @@ export default function TopBar() {
                   {/* 主播类入口：超管是纯管理角色，不开播不房主；持权限的主播保留 */}
                   {!isSuperAdmin && <NavLink to="/dashboard" onClick={() => setMenuOpen(false)}>我的房间</NavLink>}
                   {!isSuperAdmin && hasUserPerm("external_source") && (
-                    <NavLink to="/external" onClick={() => setMenuOpen(false)}>免费直播源管理</NavLink>
+                    <NavLink to="/admin/content" onClick={() => setMenuOpen(false)}>免费直播源管理</NavLink>
                   )}
                   {/* 充值/提现/等级：从主导航瘦身移到用户下拉，路由保留 */}
                   <NavLink to="/recharge" onClick={() => setMenuOpen(false)}>充值</NavLink>

@@ -1,5 +1,6 @@
+import type React from "react";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes } from "react-router-dom";
 import AnnouncementModal from "./components/AnnouncementModal";
 import CustomerServiceWidget from "./components/CustomerServiceWidget";
 import Footer from "./components/Footer";
@@ -44,10 +45,27 @@ const AdminModeration = lazy(
   () => import("./pages/admin/AdminAudit").then((m) => ({ default: m.AdminModeration })),
 );
 const AdminSettings = lazy(() => import("./pages/admin/AdminSettings"));
-const AdminVod = lazy(() => import("./pages/admin/AdminVod"));
+const AdminContentSources = lazy(() => import("./pages/admin/AdminContentSources"));
 
 function Loading() {
   return <div className="empty container">加载中…</div>;
+}
+
+/**
+ * /external 重定向守卫：免费直播源管理已并入 /admin/content。
+ * 未登录 → 登录页（带回跳）；已登录但无 external_source 权限 → 保留原 403 页（ExternalSources 组件自渲染），
+ * 避免把无权限用户也重定向进后台。
+ */
+function ExternalRouteGuard({ children }: { children: React.ReactElement }) {
+  const { user, loading, hasUserPerm, isAdmin } = useAuth();
+  if (loading) return <Loading />;
+  if (!user) {
+    return <Navigate to="/login?redirect=%2Fadmin%2Fcontent" replace />;
+  }
+  if (!isAdmin && !hasUserPerm("external_source")) {
+    return <ExternalSources />;
+  }
+  return children;
 }
 
 interface Features {
@@ -128,7 +146,14 @@ function Shell() {
           <Route path="/user/:userId" element={<UserProfile />} />
           <Route path="/recharge" element={<Recharge />} />
           <Route path="/withdrawal" element={<Withdrawal />} />
-          <Route path="/external" element={<ExternalSources />} />
+          <Route
+            path="/external"
+            element={
+              <ExternalRouteGuard>
+                <Navigate to="/admin/content" replace />
+              </ExternalRouteGuard>
+            }
+          />
           <Route path="/vod" element={<Vod />} />
           <Route path="/banned" element={<Banned />} />
           <Route path="/maintenance" element={<Maintenance />} />
@@ -144,7 +169,9 @@ function Shell() {
             <Route path="moderation" element={<AdminModeration />} />
             <Route path="audit" element={<AdminAudit />} />
             <Route path="settings" element={<AdminSettings />} />
-            <Route path="vod" element={<AdminVod />} />
+            <Route path="content" element={<AdminContentSources />} />
+            {/* 旧链接兼容：/admin/vod 并入内容源管理页（重定向避免死链） */}
+            <Route path="vod" element={<Navigate to="/admin/content" replace />} />
           </Route>
           <Route path="*" element={<NotFound />} />
         </Routes>

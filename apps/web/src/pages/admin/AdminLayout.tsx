@@ -8,7 +8,7 @@ const LINKS = [
   { to: "/admin/withdrawals", label: "💸 提现管理" },
   { to: "/admin/orders", label: "🧾 订单管理" },
   { to: "/admin/recordings", label: "🎞️ 录播管理" },
-  { to: "/admin/vod", label: "🎬 影视源" },
+  { to: "/admin/content", label: "📦 内容源管理" },
   { to: "/admin/rbac", label: "🔐 权限管理" },
   { to: "/admin/broadcast-apps", label: "📋 开播申请" },
   { to: "/admin/moderation", label: "🛡️ 内容治理" },

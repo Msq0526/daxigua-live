@@ -752,7 +752,9 @@ TVBox/OK影视/影视仓等壳 App 的直播源接口（**会员专享，token �
 - 前台：Web `/vod`（卡片墙+分类 chips+👑会员专享角标，点卡片拿 playUrl 播放，
   非会员弹 VipDialog）；Android 底部「🎬 影视」tab（VodScreen，同套会员 gate，
   非会员引导去「我的」页开会员）
-- 管理后台：`/admin/vod`（侧栏「🎬 影视源」），列表+新增/编辑/删除表单
+- 管理后台：并入「📦 内容源管理」合并页 `/admin/content`（侧栏「📦 内容源管理」，三 tab：
+  🎬 影视点播 / 📺 外部直播源 / 🤖 TVBox 订阅）；旧路由 `/admin/vod`、`/external`（有权限态）
+  均重定向到 `/admin/content` 避免死链
 - 单测：`apps/server/src/vod/vod.controller.spec.ts`（列表排序与无 url 断言、
   未登录 401 由 AuthGuard 保证、会员/非会员 play、admin CRUD 校验与 NOT_FOUND）
 
