@@ -1,8 +1,28 @@
 import { Injectable } from "@nestjs/common";
+import { ErrorCode } from "@starlive/shared";
+import { genId } from "../common/audit";
+import { BizException } from "../common/errors";
 import { signJwt, verifyJwt } from "../common/jwt";
 import { q, q1 } from "../common/mysql";
 import { config } from "../config/config";
+import {
+  createRedirectRoom,
+  deleteRoomsBatch,
+  getRoom,
+  setRoomStatus,
+} from "../common/room-store";
 import { MixService } from "../mix/mix.service";
+import {
+  bindSubRooms,
+  createTvboxSub,
+  deleteSubRooms,
+  deleteTvboxSub,
+  getTvboxSub,
+  listSubRoomIds,
+  listTvboxSubs,
+  type TvboxSub,
+} from "./tvbox-sub-store";
+import { fetchSubscriptionText, parseSubscription } from "./tvbox-sub-parser";
 
 /** 平台名（直播源分组名，三个接口共用） */
 export const TVBOX_GROUP = "大西瓜直播";
@@ -162,5 +182,107 @@ export class TvboxService {
       m3uUrl: `${base}/api/tvbox/m3u?${qs}`,
       configUrl: `${base}/api/tvbox/config.json?${qs}`,
     };
+  }
+
+  /* ---------------- TVBox 订阅源摄入（admin 内容源管理第三 tab） ---------------- */
+
+  /** 订阅频道房间归类分区（用户拍板：归影视类） */
+  static readonly SUB_CATEGORY = "热门影视";
+
+  /**
+   * 摄入订阅源：拉取 → 解析（TXT/M3U/config.json 自动探测，单条失败跳过）→
+   * 每条频道批量创建 room_type=redirect 房间（归热门影视区）→ 登记订阅与映射。
+   */
+  async ingestSub(
+    userId: string,
+    input: { name: string; subUrl: string },
+  ): Promise<TvboxSub & { rooms: { id: string; title: string; status: string }[] }> {
+    const name = (input.name ?? "").trim();
+    if (!name || name.length > 128) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "请填写订阅名称（≤128 字）");
+    }
+    const subUrl = (input.subUrl ?? "").trim();
+    if (!/^https?:\/\//i.test(subUrl) || subUrl.length > 512) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "订阅地址必须以 http(s):// 开头且 ≤512 字");
+    }
+
+    const text = await fetchSubscriptionText(subUrl).catch((e: unknown) => {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `订阅拉取失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    });
+    const { format, channels } = parseSubscription(text);
+    if (channels.length === 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "订阅内容解析不出任何频道（支持 TXT/M3U/config.json）");
+    }
+
+    // 每条频道一个 redirect 观看房（归热门影视区）；单条失败跳过不阻断
+    const createdRooms: { id: string; title: string; status: string }[] = [];
+    const roomIds: string[] = [];
+    for (const ch of channels.slice(0, 500)) {
+      // 频道名兜底清洗（解析层已清洗，防御性再过一遍）
+      const title = (ch.name || "未命名频道").slice(0, 120);
+      if (!ch.url) continue;
+      const roomId = genId("room_");
+      try {
+        await createRedirectRoom({
+          id: roomId,
+          title,
+          ownerId: userId,
+          category: TvboxService.SUB_CATEGORY,
+          status: "idle",
+          playbackUrl: ch.url,
+        });
+        roomIds.push(roomId);
+        createdRooms.push({ id: roomId, title, status: "idle" });
+      } catch {
+        // 单条失败（如 id 撞车）跳过，不阻断整体摄入
+        continue;
+      }
+    }
+    if (roomIds.length === 0) {
+      throw new BizException(ErrorCode.INTERNAL, "订阅频道全部创建失败");
+    }
+
+    const sub = await createTvboxSub({
+      id: genId("sub_"),
+      name,
+      subUrl,
+      channelCount: roomIds.length,
+      createdBy: userId,
+    });
+    await bindSubRooms(sub.id, roomIds);
+    return { ...sub, rooms: createdRooms };
+  }
+
+  /** 订阅列表 */
+  async listSubs(): Promise<TvboxSub[]> {
+    return listTvboxSubs();
+  }
+
+  /** 删除订阅：连同其生成的 redirect 房间一起删 */
+  async deleteSub(id: string): Promise<{ ok: true; removedRooms: number }> {
+    const sub = await getTvboxSub(id);
+    if (!sub) throw new BizException(ErrorCode.NOT_FOUND, "订阅不存在");
+    const roomIds = await listSubRoomIds(id);
+    // 先删映射再删房最后删订阅（任一步失败重试即可，无半态危害）
+    await deleteSubRooms(id);
+    await deleteRoomsBatch(roomIds);
+    await deleteTvboxSub(id);
+    return { ok: true, removedRooms: roomIds.length };
+  }
+
+  /** 把订阅生成的房间批量置为 live（源可达时手动/定时刷新用）；当前摄入默认 idle，观看时由播放器直连源 */
+  async setSubRoomsStatus(subId: string, status: "idle" | "active"): Promise<number> {
+    const roomIds = await listSubRoomIds(subId);
+    let n = 0;
+    for (const roomId of roomIds) {
+      const room = await getRoom(roomId).catch(() => null);
+      if (!room) continue;
+      await setRoomStatus(roomId, status).catch(() => undefined);
+      n += 1;
+    }
+    return n;
   }
 }

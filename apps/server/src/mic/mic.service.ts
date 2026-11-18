@@ -16,6 +16,7 @@ import {
   usedSeatNos,
   type MicApplication,
 } from "../common/mic-store";
+import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { getBalance, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
@@ -101,6 +102,10 @@ export class MicService {
 
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    // 引流观看房全局封锁：仅可观看，连麦申请 403
+    if (isRedirectRoom(room)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "该直播间仅可观看", 403);
+    }
     if (room.ownerId === userId) throw new BizException(ErrorCode.FORBIDDEN, "主播不能申请自己的麦位");
     if (room.status !== "active") throw new BizException(ErrorCode.FORBIDDEN, "主播未开播");
 

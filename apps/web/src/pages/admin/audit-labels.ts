@@ -20,6 +20,10 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   admin_room_force_stop: "强制下播",
   admin_recording_delete: "删除录播",
 
+  // 内容源管理
+  tvbox_sub_ingest: "TVBox 订阅源摄入",
+  tvbox_sub_delete: "TVBox 订阅源删除",
+
   // 用户管理
   admin_user_update: "编辑用户资料",
   admin_user_password_reset: "重置用户密码",

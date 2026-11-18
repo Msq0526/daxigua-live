@@ -44,6 +44,8 @@ interface RoomData {
   /** 付费房（可选字段，后端契约渐进上线，不存在时不渲染角标） */
   isPaid?: boolean;
   pricePerMinCoins?: number;
+  /** 内容源观看房：仅观看（隐藏弹幕输入/礼物/连麦入口） */
+  roomType?: "normal" | "redirect";
 }
 
 /** /system/config 的 VIP 相关可选字段（camelCase） */
@@ -128,6 +130,8 @@ export default function Room() {
 
   const isOwner = user?.id === room?.ownerId;
   const canModerate = isOwner || (!!user && moderatorIds.includes(user.id));
+  /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦等互动入口 */
+  const viewOnly = room?.roomType === "redirect";
   // 推流地址：Mux 房间用官方 RTMPS 入口；自建按当前访问域名（MediaMTX :1935）
   const rtmpUrl =
     room?.provider === "mux"
@@ -1014,19 +1018,21 @@ export default function Room() {
             </div>
           )}
 
-          {/* 互动面板：填充播放器下方区域 */}
+          {/* 互动面板：填充播放器下方区域（观看房仅观看：隐藏礼物/连麦） */}
           <div className="room-widgets">
-            <GiftPanel gifts={gifts} onSend={onSendGift} />
-            <MicPanel
-              mic={mic}
-              isLoggedIn={!!user}
-              busy={micBusy}
-              freeMicLeft={freeMicLeft}
-              onApply={() => micAction("/mic/apply", { roomId })}
-              onApprove={(id) => micAction("/mic/approve", { applicationId: id })}
-              onReject={(id) => micAction("/mic/reject", { applicationId: id })}
-              onEnd={(id) => micAction("/mic/end", { applicationId: id })}
-            />
+            {!viewOnly && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {!viewOnly && (
+              <MicPanel
+                mic={mic}
+                isLoggedIn={!!user}
+                busy={micBusy}
+                freeMicLeft={freeMicLeft}
+                onApply={() => micAction("/mic/apply", { roomId })}
+                onApprove={(id) => micAction("/mic/approve", { applicationId: id })}
+                onReject={(id) => micAction("/mic/reject", { applicationId: id })}
+                onEnd={(id) => micAction("/mic/end", { applicationId: id })}
+              />
+            )}
             <RankPanel rewards={rewards} />
             <RedpacketPanel
               redpackets={redpackets}
@@ -1045,11 +1051,12 @@ export default function Room() {
           </div>
         </div>
 
-        {/* 聊天：sticky 定高，列表内部滚动 */}
+        {/* 聊天：sticky 定高，列表内部滚动（观看房隐藏输入，仅看弹幕流） */}
         <div className="room-side">
           <ChatPanel
             messages={messages}
             onSend={onSendDanmaku}
+            readOnly={viewOnly}
             canModerate={canModerate}
             onMute={(m) => {
               // 不能禁言自己与房主

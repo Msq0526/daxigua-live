@@ -5,6 +5,7 @@ import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
 import { q, q1, tx } from "../common/mysql";
 import { redis } from "../common/redis";
+import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { getBalance, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
@@ -237,6 +238,10 @@ export class VipService {
 
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    // 引流观看房不参与付费房体系：不允许开关付费
+    if (isRedirectRoom(room)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "该直播间不支持付费观看设置", 403);
+    }
     const { resolveAdmin } = await import("../common/admin");
     const a = await resolveAdmin(userId);
     const isAdmin = a.isSuperAdmin || a.permissions.includes("*");
@@ -271,6 +276,11 @@ export class VipService {
 
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+
+    // 引流观看房：不试看不计费，恒放行（仅观看体验）
+    if (isRedirectRoom(room)) {
+      return { ok: true, mode: "owner" };
+    }
 
     // admin 观看豁免：付费房免票、免费房免试看（巡查不产生计费与试看记录）
     const { resolveAdmin } = await import("../common/admin");

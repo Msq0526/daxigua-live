@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import Modal from "../../components/Modal";
 import { ApiError, del, get, post, put } from "../../lib/api";
 
@@ -384,14 +383,7 @@ function VodPanel() {
   );
 }
 
-/* ---------------- tab b) 外部直播源 ---------------- */
-
-interface AdminRoom {
-  id: string;
-  title: string;
-  status: string;
-  banned: number;
-}
+/* ---------------- tab b) 外部直播源（自动建房） ---------------- */
 
 interface ExternalSource {
   id: string;
@@ -401,6 +393,8 @@ interface ExternalSource {
   createdAt: number;
   playbackUrl: string;
   whepUrl?: string;
+  roomTitle?: string;
+  roomStatus?: string;
 }
 
 const EXT_STATUS_TEXT: Record<ExternalSource["status"], string> = {
@@ -410,24 +404,22 @@ const EXT_STATUS_TEXT: Record<ExternalSource["status"], string> = {
 };
 
 function ExternalPanel() {
-  const [rooms, setRooms] = useState<AdminRoom[]>([]);
-  const [roomId, setRoomId] = useState("");
   const [sources, setSources] = useState<ExternalSource[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
   const [modalOpen, setModalOpen] = useState(false);
-  const [formRoomId, setFormRoomId] = useState("");
+  const [name, setName] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
   const [consent, setConsent] = useState(false);
   const [formErr, setFormErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    get<AdminRoom[]>("/admin/rooms")
-      .then((list) => {
-        setRooms(list);
-        if (list.length > 0) setRoomId((cur) => cur || list[0].id);
+  const reload = useCallback(() => {
+    get<ExternalSource[]>("/external/sources")
+      .then((r) => {
+        setSources(r);
+        setErr("");
         setLoading(false);
       })
       .catch((e: unknown) => {
@@ -436,25 +428,12 @@ function ExternalPanel() {
       });
   }, []);
 
-  const loadSources = useCallback((rid: string) => {
-    if (!rid) {
-      setSources([]);
-      return;
-    }
-    get<ExternalSource[]>(`/external/sources?roomId=${encodeURIComponent(rid)}`)
-      .then((r) => {
-        setSources(r);
-        setErr("");
-      })
-      .catch((e: unknown) => setErr(friendlyError(e)));
-  }, []);
-
   useEffect(() => {
-    loadSources(roomId);
-  }, [roomId, loadSources]);
+    reload();
+  }, [reload]);
 
   const openCreate = () => {
-    setFormRoomId(roomId || rooms[0]?.id || "");
+    setName("");
     setSourceUrl("");
     setConsent(false);
     setFormErr("");
@@ -463,8 +442,8 @@ function ExternalPanel() {
 
   const submit = async () => {
     if (submitting) return;
-    if (!formRoomId) {
-      setFormErr("请选择要绑定直播流的房间");
+    if (!name.trim()) {
+      setFormErr("请填写源名称（将作为直播间标题）");
       return;
     }
     if (!/^(https?|rtmps?):\/\//i.test(sourceUrl.trim())) {
@@ -478,11 +457,10 @@ function ExternalPanel() {
     setSubmitting(true);
     setFormErr("");
     try {
-      await post("/external/sources", { roomId: formRoomId, sourceUrl: sourceUrl.trim(), consent: true });
-      flash("已开始拉流，观众稍后可在直播广场看到该房间");
+      await post("/external/sources", { name: name.trim(), sourceUrl: sourceUrl.trim(), consent: true });
+      flash("已添加并开始拉流，直播间已同步出现在直播广场");
       setModalOpen(false);
-      setRoomId(formRoomId);
-      loadSources(formRoomId);
+      reload();
     } catch (e) {
       setFormErr(friendlyError(e));
     } finally {
@@ -493,8 +471,8 @@ function ExternalPanel() {
   const stop = async (id: string) => {
     try {
       await post("/external/sources/stop", { id });
-      flash("已停止拉流");
-      loadSources(roomId);
+      flash("已停止拉流，对应直播间已下线");
+      reload();
     } catch (e) {
       setErr(friendlyError(e));
     }
@@ -521,30 +499,14 @@ function ExternalPanel() {
       >
         <span style={{ fontSize: 18 }}>📺</span>
         <span className="small">
-          填第三方直播流地址（RTMP / FLV / HLS）绑定到房间，平台自动拉流——观众在<strong>直播广场</strong>
-          直接看到该直播间。
+          填源名称与第三方直播流地址（RTMP / FLV / HLS），平台<strong>自动创建对应直播间</strong>并拉流——
+          观众在<strong>直播广场</strong>直接看到该直播间；停止拉流即下线。
         </span>
       </div>
 
-      <div className="flex between" style={{ marginBottom: 14, alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <div className="flex" style={{ gap: 10, alignItems: "center" }}>
-          <span className="small" style={{ color: "var(--text-dim)" }}>查看房间</span>
-          <select
-            className="input"
-            style={{ width: 280 }}
-            value={roomId}
-            onChange={(e) => setRoomId(e.target.value)}
-          >
-            {rooms.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.title}
-                {r.banned ? "（已封禁）" : r.status === "active" ? "（直播中）" : ""}
-              </option>
-            ))}
-            {rooms.length === 0 ? <option value="">（暂无房间）</option> : null}
-          </select>
-        </div>
-        <button className="btn btn-primary" onClick={openCreate} disabled={rooms.length === 0}>
+      <div className="flex between" style={{ marginBottom: 14, alignItems: "center" }}>
+        <span className="badge">{loading ? "加载中…" : `${sources.length} 个直播源`}</span>
+        <button className="btn btn-primary" onClick={openCreate}>
           ＋ 添加直播源
         </button>
       </div>
@@ -554,13 +516,9 @@ function ExternalPanel() {
 
       {loading ? (
         <div className="empty">加载中…</div>
-      ) : rooms.length === 0 ? (
-        <div className="empty" style={{ padding: "40px 0" }}>
-          平台还没有任何房间，无法绑定外部直播源
-        </div>
       ) : sources.length === 0 ? (
         <div className="empty" style={{ padding: "40px 0" }}>
-          该房间还没有绑定直播源，点「添加直播源」试试
+          还没有直播源，点「添加直播源」创建第一个直播间
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
@@ -571,7 +529,7 @@ function ExternalPanel() {
                 style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}
               >
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6 }}>
+                  <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
                     {s.status === "pulling" ? (
                       <span className="badge badge-live">LIVE · {EXT_STATUS_TEXT[s.status]}</span>
                     ) : (
@@ -579,6 +537,10 @@ function ExternalPanel() {
                         {EXT_STATUS_TEXT[s.status]}
                       </span>
                     )}
+                    <b style={{ fontSize: 14 }}>{s.roomTitle || "（房间已删除）"}</b>
+                    <span className="muted small">
+                      {s.roomStatus === "active" ? "直播中" : s.roomStatus === "connected" ? "连接中" : "未开播"}
+                    </span>
                   </div>
                   <div className="small" style={{ wordBreak: "break-all" }}>
                     源地址：{s.sourceUrl}
@@ -605,22 +567,17 @@ function ExternalPanel() {
       )}
 
       {modalOpen && (
-        <Modal title="添加外部直播源" onClose={() => setModalOpen(false)} width={480}>
+        <Modal title="添加直播源（自动创建直播间）" onClose={() => setModalOpen(false)} width={480}>
           {formErr && <div className="alert alert-error">{formErr}</div>}
           <div className="field">
-            <label>绑定房间 *</label>
-            <select
+            <label>源名称 *（将作为直播间标题）</label>
+            <input
               className="input"
-              value={formRoomId}
-              onChange={(e) => setFormRoomId(e.target.value)}
-            >
-              {rooms.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.title}
-                  {r.banned ? "（已封禁）" : ""}
-                </option>
-              ))}
-            </select>
+              value={name}
+              maxLength={120}
+              placeholder="例如：星空体育台"
+              onChange={(e) => setName(e.target.value)}
+            />
           </div>
           <div className="field">
             <label>源地址 *（http(s):// 或 rtmp(s):// 的直播流）</label>
@@ -649,7 +606,7 @@ function ExternalPanel() {
               disabled={submitting}
               onClick={() => void submit()}
             >
-              {submitting ? "提交中…" : "开始拉流"}
+              {submitting ? "提交中…" : "添加并开始拉流"}
             </button>
             <button className="btn" onClick={() => setModalOpen(false)}>
               取消
@@ -661,72 +618,92 @@ function ExternalPanel() {
   );
 }
 
-/* ---------------- tab c) TVBox 订阅 ---------------- */
+/* ---------------- tab c) TVBox 订阅源 ---------------- */
 
-interface TvboxMyUrl {
-  token: string;
-  expiresAt: number;
-  txtUrl: string;
-  m3uUrl: string;
-  configUrl: string;
-  member: boolean;
-}
-
-interface ConfigEntry {
-  key: string;
-  url: string;
-  desc: string;
+interface TvboxSubRow {
+  id: string;
+  name: string;
+  subUrl: string;
+  channelCount: number;
+  createdBy: string | null;
+  createdAt: number;
 }
 
 function TvboxPanel() {
-  const [myUrl, setMyUrl] = useState<TvboxMyUrl | null>(null);
+  const [subs, setSubs] = useState<TvboxSubRow[]>([]);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
-  const [qrs, setQrs] = useState<string[]>(["", "", ""]);
-  const [copied, setCopied] = useState("");
   const [flashMsg, flash] = useFlash();
+  const [modalOpen, setModalOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [subUrl, setSubUrl] = useState("");
+  const [formErr, setFormErr] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    get<TvboxMyUrl>("/tvbox/my-url")
+  const reload = useCallback(() => {
+    get<TvboxSubRow[]>("/tvbox/subs")
       .then((r) => {
-        setMyUrl(r);
+        setSubs(r);
         setErr("");
+        setLoading(false);
       })
-      .catch((e: unknown) => setErr(friendlyError(e)));
+      .catch((e: unknown) => {
+        setErr(friendlyError(e));
+        setLoading(false);
+      });
   }, []);
 
-  // 三个配置地址各生成一枚二维码（白底，手机/电视扫码直接填源）
   useEffect(() => {
-    if (!myUrl) return;
-    let alive = true;
-    const urls = [myUrl.txtUrl, myUrl.m3uUrl, myUrl.configUrl];
-    void Promise.all(
-      urls.map((u) =>
-        import("qrcode")
-          .then((QR) => QR.toDataURL(u, { width: 220, margin: 1 }))
-          .catch(() => ""),
-      ),
-    ).then((list) => {
-      if (alive) setQrs(list);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [myUrl]);
+    reload();
+  }, [reload]);
 
-  const entries: ConfigEntry[] = myUrl
-    ? [
-        { key: "live.txt", url: myUrl.txtUrl, desc: "TVBox 直播源 txt 格式，兼容大多数壳" },
-        { key: "live.m3u", url: myUrl.m3uUrl, desc: "M3U 格式，OK影视 / 影视仓通用" },
-        { key: "config.json", url: myUrl.configUrl, desc: "TVBox 完整配置（填一个地址全配好）" },
-      ]
-    : [];
+  const openCreate = () => {
+    setName("");
+    setSubUrl("");
+    setFormErr("");
+    setModalOpen(true);
+  };
 
-  const onCopy = async (key: string, url: string) => {
-    const ok = await copyText(url);
-    if (ok) {
-      setCopied(key);
-      flash("已复制订阅地址");
-      window.setTimeout(() => setCopied(""), 1500);
+  const submit = async () => {
+    if (submitting) return;
+    if (!name.trim()) {
+      setFormErr("请填写订阅名称");
+      return;
+    }
+    if (!/^https?:\/\//i.test(subUrl.trim())) {
+      setFormErr("订阅地址需以 http(s):// 开头");
+      return;
+    }
+    setSubmitting(true);
+    setFormErr("");
+    try {
+      const r = await post<{ channelCount: number }>("/tvbox/subs", {
+        name: name.trim(),
+        subUrl: subUrl.trim(),
+      });
+      flash(`订阅成功：已导入 ${r.channelCount} 个频道到影视区`);
+      setModalOpen(false);
+      reload();
+    } catch (e) {
+      setFormErr(friendlyError(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const remove = async (s: TvboxSubRow) => {
+    if (
+      !window.confirm(
+        `确认删除订阅「${s.name}」？其导入的 ${s.channelCount} 个频道直播间将一并删除。`,
+      )
+    )
+      return;
+    try {
+      const r = await del<{ removedRooms: number }>("/tvbox/subs", { id: s.id });
+      flash(`已删除订阅，连带移除 ${r.removedRooms} 个直播间`);
+      reload();
+    } catch (e) {
+      setErr(friendlyError(e));
     }
   };
 
@@ -746,93 +723,97 @@ function TvboxPanel() {
       >
         <span style={{ fontSize: 18 }}>🤖</span>
         <span className="small">
-          TVBox 订阅<strong>无需添加任何内容</strong>：房间开播即自动成为频道，下播自动消失；
-          会员用个人专属订阅地址在 TVBox / OK影视 壳上观看全部在播频道。
+          填 TVBox 订阅地址，服务端自动拉取解析（TXT / M3U / config.json 自动识别），
+          每条频道<strong>自动创建一个直播间</strong>归入影视区；删除订阅时其生成的直播间一并删除。
         </span>
+      </div>
+
+      <div className="flex between" style={{ marginBottom: 14, alignItems: "center" }}>
+        <span className="badge">{loading ? "加载中…" : `${subs.length} 个订阅源`}</span>
+        <button className="btn btn-primary" onClick={openCreate}>
+          ＋ 添加订阅源
+        </button>
       </div>
 
       {err && <div className="alert alert-error">{err}</div>}
       {flashMsg && <div className="alert alert-success">{flashMsg}</div>}
 
-      {!myUrl && !err ? <div className="empty">正在获取订阅地址…</div> : null}
-
-      {myUrl && !myUrl.member ? (
-        <div className="alert alert-warn">
-          当前账号会员未生效——TVBox 订阅地址需会员才可拉取（壳上会提示「订阅失败」）。
-          会员说明见「电视频道」页（<Link to="/tv">/tv</Link>）。
+      {loading ? (
+        <div className="empty">加载中…</div>
+      ) : subs.length === 0 ? (
+        <div className="empty" style={{ padding: "40px 0" }}>
+          还没有订阅源，点「添加订阅源」导入第一批频道
         </div>
-      ) : null}
-
-      {myUrl && myUrl.member ? (
-        <>
-          <p className="muted small" style={{ margin: "0 0 14px" }}>
-            以下三个地址任选其一填入 TVBox 壳即可，扫码免手输。地址含个人会员 token（30 天有效，到期
-            {myUrl.expiresAt
-              ? new Date(myUrl.expiresAt).toLocaleString("zh-CN", { hour12: false })
-              : "—"}
-            ），请勿外传；过期后回到本页重新复制即可（自动续期）。
-          </p>
-          <div className="grid grid-3">
-            {entries.map((entry, i) => (
-              <div className="card" key={entry.key} style={{ padding: 18 }}>
-                <div className="flex between" style={{ alignItems: "center" }}>
-                  <span className="badge badge-live">{entry.key}</span>
-                  <button className="btn btn-sm" onClick={() => void onCopy(entry.key, entry.url)}>
-                    {copied === entry.key ? "✅ 已复制" : "复制"}
-                  </button>
+      ) : (
+        <div style={{ display: "grid", gap: 12 }}>
+          {subs.map((s) => (
+            <div key={s.id} className="card">
+              <div
+                className="flex between"
+                style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
+                    <b style={{ fontSize: 14 }}>{s.name}</b>
+                    <span className="badge badge-live">{s.channelCount} 个频道</span>
+                    <span className="muted small">
+                      {s.createdAt ? new Date(s.createdAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
+                    </span>
+                  </div>
+                  <div className="small muted" style={{ wordBreak: "break-all" }}>
+                    {s.subUrl}
+                  </div>
                 </div>
-                <p
-                  className="small"
-                  style={{ margin: "12px 0", wordBreak: "break-all", userSelect: "all" }}
-                >
-                  {entry.url}
-                </p>
-                <p className="muted small" style={{ margin: "0 0 14px" }}>
-                  {entry.desc}
-                </p>
-                <div
-                  style={{
-                    background: "#fff",
-                    borderRadius: 10,
-                    padding: 10,
-                    width: 200,
-                    height: 200,
-                    margin: "0 auto",
-                  }}
-                >
-                  {qrs[i] ? (
-                    <img
-                      src={qrs[i]}
-                      alt={`${entry.key} 二维码`}
-                      width={180}
-                      height={180}
-                      style={{ display: "block" }}
-                    />
-                  ) : (
-                    <div
-                      style={{
-                        width: 180,
-                        height: 180,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        color: "#999",
-                        fontSize: 13,
-                      }}
-                    >
-                      生成中…
-                    </div>
-                  )}
-                </div>
+                <button className="btn btn-sm btn-danger" onClick={() => void remove(s)}>
+                  删除
+                </button>
               </div>
-            ))}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {modalOpen && (
+        <Modal title="添加 TVBox 订阅源" onClose={() => setModalOpen(false)} width={480}>
+          {formErr && <div className="alert alert-error">{formErr}</div>}
+          <div className="field">
+            <label>订阅名称 *</label>
+            <input
+              className="input"
+              value={name}
+              maxLength={128}
+              placeholder="例如：综合频道包"
+              onChange={(e) => setName(e.target.value)}
+            />
           </div>
-          <p className="muted small" style={{ margin: "14px 0 0" }}>
-            频道 = 当前在播的公开房间（密码房/私密房不进订阅）。手机/电视端接入步骤见
-            <Link to="/tv">「电视频道」页</Link>的接入指南。
+          <div className="field">
+            <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
+            <input
+              className="input"
+              value={subUrl}
+              maxLength={512}
+              placeholder="例如 https://example.com/live.txt"
+              onChange={(e) => setSubUrl(e.target.value)}
+            />
+          </div>
+          <p className="muted small" style={{ margin: "0 0 14px" }}>
+            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别，
+            解析失败的行自动跳过；导入的频道将出现在直播广场影视区。
           </p>
-        </>
-      ) : null}
+          <div className="flex" style={{ gap: 10 }}>
+            <button
+              className="btn btn-primary"
+              disabled={submitting}
+              onClick={() => void submit()}
+            >
+              {submitting ? "拉取解析中…" : "添加订阅"}
+            </button>
+            <button className="btn" onClick={() => setModalOpen(false)}>
+              取消
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -858,8 +839,8 @@ export default function AdminContentSources() {
       <div className="card" style={{ marginBottom: 18, padding: "14px 18px" }}>
         <p className="small" style={{ margin: 0, lineHeight: 1.9 }}>
           <strong>🎬 影视点播</strong>：管理员录入影片直连地址（m3u8/mp4），用户在「影视」页点播，会员专享，播放量计入热门榜；
-          <strong>📺 外部直播源</strong>：填第三方直播流地址（RTMP/FLV/HLS）绑定到房间自动拉流，成为一个直播间，出现在直播广场；
-          <strong>🤖 TVBox 订阅</strong>：无需添加——开播的房间自动生成电视频道，会员凭个人订阅地址在 TVBox 壳观看。
+          <strong>📺 外部直播源</strong>：填源名称与直播流地址（RTMP/FLV/HLS），平台自动创建直播间并拉流，出现在直播广场；
+          <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（TXT/M3U/config.json），删除订阅时直播间一并删除。
         </p>
       </div>
 

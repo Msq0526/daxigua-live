@@ -10,6 +10,9 @@ import {
 } from "@nestjs/common";
 import type { Request, Response } from "express";
 import { config } from "../config/config";
+import { resolveAdmin } from "../common/admin";
+import { BizException } from "../common/errors";
+import { ErrorCode } from "@starlive/shared";
 import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guards";
 import { assertRateLimit, clientIp } from "../common/rate-limit";
 import { AuthService } from "./auth.service";
@@ -83,6 +86,13 @@ export class AuthController {
   ) {
     await assertRateLimit(`login:${clientIp(req)}`, 10, 60, "登录尝试太频繁，请稍后再试");
     const { user, token } = await this.auth.login(body);
+    // 维护门禁：维护期间仅超管可登录（isSuperAdmin 来自 resolveAdmin 的 DB 角色判定）
+    const adminCtx = await resolveAdmin(user.id);
+    if (await this.auth.maintenanceEnabled()) {
+      if (!adminCtx.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "系统维护中，暂停登录", 403);
+      }
+    }
     setSessionCookie(res, token);
     return { user, token };
   }

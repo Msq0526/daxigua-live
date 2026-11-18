@@ -6,6 +6,7 @@ import { cached, invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
 import {
   bindStreamKey,
+  countNormalRoomsByOwner,
   countViewers,
   countViewersBatch,
   createRoom,
@@ -79,6 +80,15 @@ export class RoomsService {
   ) {
     const title = (input.title ?? "").trim();
     if (!title) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入房间标题");
+
+    // 一账号一房间（normal 房口径）：已有普通直播间则拒绝（超管豁免）
+    const superAdmin = await this.isSuperAdmin(userId);
+    if (!superAdmin) {
+      const owned = await countNormalRoomsByOwner(userId);
+      if (owned >= 1) {
+        throw new BizException(ErrorCode.FORBIDDEN, "每个账号仅能创建一个直播间", 403);
+      }
+    }
 
     let roomId = input.customRoomId ? slugify(input.customRoomId) : genId("room_");
     if (!roomId) roomId = genId("room_");
@@ -377,6 +387,13 @@ export class RoomsService {
     const { resolveAdmin } = await import("../common/admin");
     const a = await resolveAdmin(userId);
     return a.isSuperAdmin || a.permissions.includes("rooms.*") || a.permissions.includes("*");
+  }
+
+  /** 超管判定（走 resolveAdmin，不硬编码用户名） */
+  private async isSuperAdmin(userId: string): Promise<boolean> {
+    const { resolveAdmin } = await import("../common/admin");
+    const a = await resolveAdmin(userId).catch(() => null);
+    return Boolean(a?.isSuperAdmin);
   }
 
   private sanitize(room: Record<string, string>) {

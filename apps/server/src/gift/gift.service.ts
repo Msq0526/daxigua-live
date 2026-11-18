@@ -6,6 +6,7 @@ import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
 import { redis, redisPipeline } from "../common/redis";
+import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom, listRooms } from "../common/room-store";
 import { getBalance, transferCoins } from "../common/wallet-store";
 
@@ -49,6 +50,10 @@ export class GiftService {
     const total = price * count;
 
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    // 引流观看房全局封锁：仅可观看，礼物 403
+    if (isRedirectRoom(room)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "该直播间仅可观看", 403);
+    }
     const toUserId = room.ownerId;
 
     const release = await acquireLock(`balance:${input.userId}`, 15000);

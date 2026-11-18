@@ -197,6 +197,8 @@ export interface RoomListItem {
   /** 付费房间（可选字段，后端未就绪时不崩） */
   isPaid?: boolean;
   pricePerMinCoins?: number;
+  /** 内容源观看房：仅观看（隐藏弹幕输入/礼物/连麦入口） */
+  roomType?: "normal" | "redirect";
 }
 
 export const roomApi = {

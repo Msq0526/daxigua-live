@@ -37,6 +37,12 @@ export class AuthService {
     return true;
   }
 
+  /** 维护模式开关（Redis system:features，管理后台即时生效） */
+  async maintenanceEnabled(): Promise<boolean> {
+    const v = await redis().hget(Keys.systemFeatures, "maintenanceEnabled");
+    return v === "true" || v === "1";
+  }
+
   /** 首次部署：创建超级管理员账号并登录 */
   async setupAdmin(input: {
     username: string;
@@ -124,6 +130,11 @@ export class AuthService {
     email?: string;
     emailCode?: string;
   }): Promise<{ id: string; username: string }> {
+    // 维护门禁：维护期间暂停注册（防绕过登录门禁新建账号）
+    const maintenance = await redis().hget(Keys.systemFeatures, "maintenanceEnabled");
+    if (maintenance === "true" || maintenance === "1") {
+      throw new BizException(ErrorCode.FORBIDDEN, "系统维护中，暂停注册", 403);
+    }
     // 系统开关：管理后台可关闭开放注册（默认开启）
     const regFlag = await redis().hget(Keys.systemFeatures, "registrationEnabled");
     if (regFlag === "false" || regFlag === "0") {

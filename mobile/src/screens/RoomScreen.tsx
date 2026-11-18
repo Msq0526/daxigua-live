@@ -376,6 +376,9 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     );
   }
 
+  /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦入口（与 Web 端一致） */
+  const viewOnly = room.roomType === "redirect";
+
   return (
     <KeyboardAvoidingView
       style={styles.wrap}
@@ -478,8 +481,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           )}
         </View>
 
-        {/* 付费连麦：麦位 + 申请/下麦 */}
-        {mic?.enabled ? (
+        {/* 付费连麦：麦位 + 申请/下麦（观看房隐藏） */}
+        {!viewOnly && mic?.enabled ? (
           <View style={styles.micCard}>
             <Text style={styles.micTitle}>🎙️ 连麦 · {mic.priceCoins} 币 / 次</Text>
             <View style={styles.micSeats}>
@@ -532,8 +535,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           </View>
         ) : null}
 
-        {/* 礼物区 */}
-        {gifts.length > 0 ? (
+        {/* 礼物区（观看房隐藏） */}
+        {!viewOnly && gifts.length > 0 ? (
           <View style={styles.giftRow}>
             {gifts.map((g) => (
               <Pressable key={g.id} style={styles.gift} onPress={() => sendGift(g)}>
@@ -578,21 +581,23 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         </Animated.View>
       ) : null}
 
-      {/* 输入栏 */}
-      <View style={styles.bar}>
-        <TextInput
-          style={styles.input}
-          placeholder="发条弹幕…"
-          placeholderTextColor="#6b7280"
-          value={text}
-          onChangeText={setText}
-          onSubmitEditing={() => void sendDanmaku()}
-          returnKeyType="send"
-        />
-        <Pressable style={styles.sendBtn} onPress={() => void sendDanmaku()}>
-          <Text style={styles.sendText}>发送</Text>
-        </Pressable>
-      </View>
+      {/* 输入栏（观看房隐藏输入，仅观看） */}
+      {!viewOnly ? (
+        <View style={styles.bar}>
+          <TextInput
+            style={styles.input}
+            placeholder="发条弹幕…"
+            placeholderTextColor="#6b7280"
+            value={text}
+            onChangeText={setText}
+            onSubmitEditing={() => void sendDanmaku()}
+            returnKeyType="send"
+          />
+          <Pressable style={styles.sendBtn} onPress={() => void sendDanmaku()}>
+            <Text style={styles.sendText}>发送</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </KeyboardAvoidingView>
   );
 }

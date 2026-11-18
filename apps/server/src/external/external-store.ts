@@ -65,6 +65,14 @@ export async function listExternalSources(roomId: string): Promise<ExternalSourc
   return rows.map(toSource);
 }
 
+/** 全量列表（admin 内容源管理页）：按创建时间倒序 */
+export async function listAllExternalSources(): Promise<ExternalSource[]> {
+  const rows = await q<Row>(
+    `SELECT ${COLS} FROM external_sources ORDER BY created_at DESC LIMIT 500`,
+  );
+  return rows.map(toSource);
+}
+
 export async function setExternalSourceStatus(
   id: string,
   status: ExternalSourceStatus,
@@ -72,7 +80,13 @@ export async function setExternalSourceStatus(
   await exec(`UPDATE external_sources SET status = ? WHERE id = ?`, [status, id]);
 }
 
-/** 重启后内存里的 ffmpeg pid 已丢失：把 DB 里的 pulling 全部诚实地标为 stopped */
-export async function resetPullingToStopped(): Promise<void> {
-  await exec(`UPDATE external_sources SET status = 'stopped' WHERE status = 'pulling'`);
+/** 重启后内存里的 ffmpeg pid 已丢失：把 DB 里的 pulling 全部诚实地标为 stopped；返回被复位行的 roomId 供房间状态同步 */
+export async function resetPullingToStopped(): Promise<string[]> {
+  const rows = await q<Row>(`SELECT ${COLS} FROM external_sources WHERE status = 'pulling'`);
+  if (rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const ph = ids.map(() => "?").join(",");
+    await exec(`UPDATE external_sources SET status = 'stopped' WHERE id IN (${ph})`, ids);
+  }
+  return rows.map((r) => r.room_id);
 }

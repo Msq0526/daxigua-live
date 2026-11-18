@@ -27,6 +27,7 @@ interface RoomRow {
   playback_id: string | null;
   playback_url: string | null;
   provider: string | null;
+  room_type?: "normal" | "redirect";
   banned: number;
   record_enabled?: number;
   created_at: string | number;
@@ -60,6 +61,7 @@ function rowToRoom(r: RoomRow): Room {
     playbackId: r.playback_id ?? undefined,
     playbackUrl: r.playback_url ?? undefined,
     provider: r.provider ?? undefined,
+    roomType: r.room_type ?? "normal",
     banned: Boolean(r.banned),
     recordEnabled: Boolean(r.record_enabled),
     createdAt: Number(r.created_at ?? 0),
@@ -73,7 +75,7 @@ export async function getRoom(roomId: string): Promise<Room | null> {
   return row ? rowToRoom(row) : null;
 }
 
-/** 新建房间（流信息一并写入） */
+/** 新建房间（流信息一并写入；redirect 内容源房不带推流 key） */
 export async function createRoom(input: {
   id: string;
   title: string;
@@ -89,14 +91,15 @@ export async function createRoom(input: {
   playbackId?: string;
   playbackUrl?: string;
   provider?: string;
+  roomType?: "normal" | "redirect";
   createdAt?: number;
 }): Promise<void> {
   const now = input.createdAt ?? Date.now();
   await exec(
     `INSERT INTO rooms (id, title, announcement, owner_id, is_public, password_hash, category, tags,
-                        status, stream_id, stream_key, playback_id, playback_url, provider, banned,
+                        status, stream_id, stream_key, playback_id, playback_url, provider, room_type, banned,
                         created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
     [
       input.id,
       input.title,
@@ -112,6 +115,7 @@ export async function createRoom(input: {
       input.playbackId ?? null,
       input.playbackUrl ?? null,
       input.provider ?? "selfhosted",
+      input.roomType ?? "normal",
       now,
       now,
     ],
@@ -218,6 +222,7 @@ export interface RoomListRow {
   playbackUrl?: string;
   banned: boolean;
   recordEnabled?: boolean;
+  roomType?: "normal" | "redirect";
   createdAt: number;
   streamId?: string;
   streamKey?: string;
@@ -257,7 +262,7 @@ export async function listRooms(opts: {
   if (opts.publicOnly) where.push("(r.is_public = 1 OR r.status = 'active')");
 
   const sql = `SELECT r.id, r.title, r.owner_id, r.is_public, r.category, r.status, r.announcement, r.playback_url,
-                      r.banned, r.record_enabled, r.created_at, r.stream_id, r.stream_key, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
+                      r.banned, r.record_enabled, r.room_type, r.created_at, r.stream_id, r.stream_key, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
                  FROM rooms r
                  LEFT JOIN users u ON u.id = r.owner_id
                 ${where.length ? "WHERE " + where.join(" AND ") : ""}
@@ -276,6 +281,7 @@ export async function listRooms(opts: {
     playback_url: string | null;
     banned: number;
     record_enabled: number;
+    room_type?: "normal" | "redirect";
     created_at: string | number;
     stream_id: string | null;
     stream_key: string | null;
@@ -296,6 +302,7 @@ export async function listRooms(opts: {
     playbackUrl: r.playback_url ?? undefined,
     banned: Boolean(r.banned),
     recordEnabled: Boolean(r.record_enabled),
+    roomType: r.room_type ?? "normal",
     createdAt: Number(r.created_at ?? 0),
     streamId: r.stream_id ?? undefined,
     streamKey: r.stream_key ?? undefined,
@@ -312,6 +319,47 @@ export async function mapStreamKeyToRoomId(streamKey: string): Promise<string | 
     streamKey,
   ]);
   return row?.id ?? null;
+}
+
+/** 一账号一房间（normal 房口径）：该用户名下普通直播间数量（含封禁房，防重复注册小号绕过） */
+export async function countNormalRoomsByOwner(ownerId: string): Promise<number> {
+  const row = await q1<{ n: string | number }>(
+    "SELECT COUNT(*) AS n FROM rooms WHERE owner_id = ? AND room_type = 'normal'",
+    [ownerId],
+  );
+  return Number(row?.n ?? 0);
+}
+
+/** 内容源观看房（redirect）：无推流 key，播放地址/状态由内容源模块维护 */
+export async function createRedirectRoom(input: {
+  id: string;
+  title: string;
+  ownerId: string;
+  category?: string;
+  status?: RoomStatus;
+  playbackUrl?: string;
+  createdAt?: number;
+}): Promise<void> {
+  await createRoom({
+    id: input.id,
+    title: input.title,
+    ownerId: input.ownerId,
+    isPublic: true,
+    category: input.category,
+    status: input.status ?? "idle",
+    playbackUrl: input.playbackUrl,
+    provider: "redirect",
+    roomType: "redirect",
+    createdAt: input.createdAt,
+  });
+}
+
+/** 批量删除房间（tvbox 订阅删除时连同其生成的 redirect 房间一起删） */
+export async function deleteRoomsBatch(roomIds: string[]): Promise<void> {
+  if (roomIds.length === 0) return;
+  const ph = roomIds.map(() => "?").join(",");
+  await exec(`DELETE FROM rooms WHERE id IN (${ph})`, roomIds);
+  invalidateCache("rooms:list:");
 }
 
 /** 绑定推流 key：房间已存在则更新 stream_key */

@@ -5,6 +5,7 @@ import { cached } from "../common/cache";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { redis } from "../common/redis";
+import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { runtimeConfig } from "../common/runtime-config";
 import { getUserById } from "../common/user-store";
@@ -55,6 +56,10 @@ export class DanmakuService {
 
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
     if (room.banned) throw new BizException(ErrorCode.ROOM_BANNED, "房间已被封禁", 403);
+    // 引流观看房全局封锁：仅可观看，弹幕直接拒绝（前端输入框也隐藏，这里是服务端强制）
+    if (isRedirectRoom(room)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "该直播间仅可观看", 403);
+    }
     if (globalMute === "true") throw new BizException(ErrorCode.MUTED, "全站禁言中");
     if (user?.banned === "true") throw new BizException(ErrorCode.BANNED, "账号已被封禁", 403);
     if (user?.muted === "true") throw new BizException(ErrorCode.MUTED, "你已被禁言");

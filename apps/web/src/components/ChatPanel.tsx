@@ -38,12 +38,15 @@ function MutedBanner({ mutedUntil }: { mutedUntil: number }) {
 export default function ChatPanel({
   messages,
   onSend,
+  readOnly = false,
   canModerate = false,
   onMute,
   mutedUntil = 0,
 }: {
   messages: DanmakuMessage[];
   onSend: (content: string) => void;
+  /** 仅观看房：隐藏输入区（服务端也会拒绝，这里只是体验层） */
+  readOnly?: boolean;
   /** 房主/房管：在消息上展示禁言按钮 */
   canModerate?: boolean;
   onMute?: (m: DanmakuMessage) => void;
@@ -122,7 +125,11 @@ export default function ChatPanel({
           ))}
         </div>
       )}
-      {isMuted ? (
+      {readOnly ? (
+        <div className="alert" style={{ margin: 0, textAlign: "center", fontSize: 12 }}>
+          当前直播间暂未开放互动，请尽情观看
+        </div>
+      ) : isMuted ? (
         <MutedBanner mutedUntil={mutedUntil} />
       ) : (
         <div className="flex" style={{ gap: 8 }}>

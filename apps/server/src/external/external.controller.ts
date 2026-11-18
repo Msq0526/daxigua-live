@@ -5,16 +5,25 @@ import { BizException } from "../common/errors";
 import { assertRateLimit } from "../common/rate-limit";
 import { ExternalService } from "./external.service";
 
+/** 管理员判定（走 resolveAdmin，不硬编码用户名） */
+async function requireSuperAdmin(userId: string): Promise<void> {
+  const { resolveAdmin } = await import("../common/admin");
+  const admin = await resolveAdmin(userId).catch(() => null);
+  if (!admin) {
+    throw new BizException(ErrorCode.FORBIDDEN, "仅管理员可执行该操作", 403);
+  }
+}
+
 @Controller("external")
 export class ExternalController {
   constructor(private readonly external: ExternalService) {}
 
-  /** 添加外部直播源（房主本人 + 自愿勾选）；需 external_source 权限（管理员恒可） */
+  /** 添加免费直播源（需 external_source 权限，管理员恒可）：服务端自动创建观看房间并拉流 */
   @Post("sources")
   @UseGuards(AuthGuard)
   async create(
     @Req() req: AuthedRequest,
-    @Body() body: { roomId: string; sourceUrl: string; consent?: boolean },
+    @Body() body: { name: string; sourceUrl: string; consent?: boolean },
   ) {
     await assertRateLimit(`ext-create:${req.user!.sub}`, 10, 60, "操作太频繁，请稍后再试");
     // 权限收口：无 external_source 权限禁止添加免费直播源
@@ -25,14 +34,22 @@ export class ExternalController {
     return this.external.create(req.user!.sub, body);
   }
 
-  /** 房间已添加的外部源列表 */
+  /** 全量源列表（admin 内容源管理页）：附对应房间与状态 */
   @Get("sources")
   @UseGuards(AuthGuard)
-  list(@Query("roomId") roomId: string) {
-    return this.external.list(roomId);
+  async listAll(@Req() req: AuthedRequest) {
+    await requireSuperAdmin(req.user!.sub);
+    return this.external.listAll();
   }
 
-  /** 停止拉流（仅创建者或管理员） */
+  /** 房间已添加的外部源列表（兼容旧调用方） */
+  @Get("sources/by-room")
+  @UseGuards(AuthGuard)
+  listByRoom(@Query("roomId") roomId: string) {
+    return this.external.list(roomId ?? "");
+  }
+
+  /** 停止拉流（仅创建者或管理员）：房间同步置 idle */
   @Post("sources/stop")
   @UseGuards(AuthGuard)
   async stop(@Req() req: AuthedRequest, @Body() body: { id: string }) {

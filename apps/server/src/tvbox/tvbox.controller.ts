@@ -1,6 +1,9 @@
-import { Controller, Get, Query, Req, Res, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Post, Query, Req, Res, UseGuards } from "@nestjs/common";
 import type { Request, Response } from "express";
-import { AuthGuard, type AuthedRequest } from "../common/guards";
+import { ErrorCode } from "@starlive/shared";
+import { writeAdminAuditLog } from "../common/audit";
+import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { BizException } from "../common/errors";
 import { config } from "../config/config";
 import {
   buildM3u,
@@ -104,5 +107,47 @@ export class TvboxController {
     const urls = await this.tvbox.issueMyUrls(req.user!.sub);
     const member = await this.tvbox.isMember(req.user!.sub);
     return { ...urls, member };
+  }
+
+  /* ---------------- TVBox 订阅源管理（admin 内容源第三 tab） ---------------- */
+
+  /** 摄入订阅源：服务端拉取解析（TXT/M3U/config.json 自动探测）→ 每条频道建 redirect 房 */
+  @Post("subs")
+  @UseGuards(RequireAdminGuard)
+  async ingestSub(
+    @Req() req: AuthedRequest,
+    @Body() body: { name: string; subUrl: string },
+  ) {
+    const result = await this.tvbox.ingestSub(req.user!.sub, {
+      name: body.name,
+      subUrl: body.subUrl,
+    });
+    await writeAdminAuditLog("tvbox.sub_ingest", req.user!.sub, {
+      id: result.id,
+      name: result.name,
+      channels: result.channelCount,
+    });
+    return result;
+  }
+
+  /** 订阅列表 */
+  @Get("subs")
+  @UseGuards(RequireAdminGuard)
+  listSubs() {
+    return this.tvbox.listSubs();
+  }
+
+  /** 删除订阅：连同其生成的 redirect 房间一起删 */
+  @Delete("subs")
+  @UseGuards(RequireAdminGuard)
+  async deleteSub(@Req() req: AuthedRequest, @Body() body: { id: string }) {
+    const id = (body?.id ?? "").trim();
+    if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
+    const r = await this.tvbox.deleteSub(id);
+    await writeAdminAuditLog("tvbox.sub_delete", req.user!.sub, {
+      id,
+      removedRooms: r.removedRooms,
+    });
+    return r;
   }
 }

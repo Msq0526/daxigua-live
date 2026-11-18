@@ -42,6 +42,8 @@ export interface Room {
   isPaid?: boolean;
   /** 付费房每分钟价格（币） */
   pricePerMinCoins?: number;
+  /** 房间类型：normal=普通直播间；redirect=内容源自动创建的观看房（仅可观看） */
+  roomType?: "normal" | "redirect";
 }
 
 export interface Balance {
