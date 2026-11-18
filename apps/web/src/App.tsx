@@ -56,7 +56,7 @@ interface Features {
 }
 
 function Shell() {
-  const { user, loading, isAdmin } = useAuth();
+  const { user, loading, isAdmin, isSuperAdmin } = useAuth();
   const [features, setFeatures] = useState<Features | null>(null);
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
 
@@ -96,7 +96,12 @@ function Shell() {
     return <Banned />;
   }
 
-  if (features?.maintenanceEnabled && !isAdmin) {
+  // 维护模式豁免：admin（isSuperAdmin）不受限；且 /login /register /admin 始终放行——
+  // 否则管理员自己也会被困在维护页，无法登录去关掉维护开关
+  const isAuthFreePath = ["/login", "/register", "/admin"].some((p) =>
+    location.pathname === p || location.pathname.startsWith(p + "/"),
+  );
+  if (features?.maintenanceEnabled && !isAdmin && !isSuperAdmin && !isAuthFreePath) {
     return <Maintenance message={features.maintenanceMessage} />;
   }
 
