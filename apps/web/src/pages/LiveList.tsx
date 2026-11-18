@@ -18,6 +18,8 @@ interface RoomItem {
   /** 付费房（可选字段，后端未返回时不渲染角标） */
   isPaid?: boolean;
   pricePerMinCoins?: number;
+  /** 引流频道房（TVBox 订阅/外部直链，恒 idle 但可点播） */
+  roomType?: "normal" | "redirect";
 }
 
 /** 热门影视卡片数据（/vod/hot，无 url 字段——播放时按需校验会员） */
@@ -125,7 +127,9 @@ export default function LiveList() {
       get<RoomItem[]>(`/room/list${qs ? `?${qs}` : ""}`)
         .then((r) => {
           if (!alive) return;
-          setRooms(r.filter((x) => x.status === "active"));
+          // 引流频道房（TVBox 订阅/外部直链）无推流会话，恒 idle 但可点播——放行；
+          // normal 房仍只显示真实开播中
+          setRooms(r.filter((x) => x.status === "active" || x.roomType === "redirect"));
           setLoading(false);
         })
         .catch(() => alive && setLoading(false));
