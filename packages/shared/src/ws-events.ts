@@ -11,6 +11,8 @@ export const WS_EVENTS = {
   // 服务端 → 客户端
   DANMAKU: "danmaku",
   GIFT: "gift",
+  /** 用户进入直播间（带等级/进场特效档位） */
+  ROOM_ENTRY: "room.entry",
   REDPACKET_CREATED: "redpacket.created",
   REDPACKET_CLAIMED: "redpacket.claimed",
   LOTTERY_STARTED: "lottery.started",
@@ -135,4 +137,27 @@ export interface LotteryDrawnMessage {
 export interface JoinRoomPayload {
   roomId: string;
   password?: string;
+}
+
+/** 进场特效档位（由服务端按用户充值等级映射） */
+export type EntryEffectTier = 0 | 1 | 2 | 3;
+
+/**
+ * 用户进入直播间广播（room.entry）：
+ * level/effectTier 由服务端在 join 时注入，前端按档位渲染进场特效。
+ *   tier 0 = 普通进场（VIP1~2 / 游客）
+ *   tier 1 = 银色字幕条（VIP3~5）
+ *   tier 2 = 金色字幕条 + 动画（VIP6~8）
+ *   tier 3 = 全屏横幅 + 专属动画（VIP9~10，admin 恒为 3）
+ */
+export interface RoomEntryMessage {
+  roomId: string;
+  userId?: string;
+  guestId?: string;
+  name: string;
+  avatar?: string;
+  level: number;
+  levelBadge: string;
+  effectTier: EntryEffectTier;
+  ts: number;
 }

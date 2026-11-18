@@ -172,6 +172,8 @@ function QrMatrix({ text, size }: { text: string; size: number }) {
 
 export default function MeScreen() {
   const { user, logout, refresh } = useAuth();
+  /** admin（超管）App 端只读：隐藏充值/提现，展示只读配置卡 */
+  const isAdmin = user?.isSuperAdmin === true;
   const [showProfile, setShowProfile] = useState(false);
   const [coins, setCoins] = useState<number | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
@@ -195,6 +197,16 @@ export default function MeScreen() {
   const [vipBusy, setVipBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [vipMsg, setVipMsg] = useState("");
+  /** admin 只读：公开系统配置（/system/config + /system/features） */
+  const [adminCfg, setAdminCfg] = useState<{
+    currencyName: string;
+    coinRatio: number;
+    vipPriceCoins?: number;
+    vipDurationHours?: number;
+    paidRoomEnabled?: boolean;
+    categories?: string[];
+    registrationEnabled?: boolean;
+  } | null>(null);
   const syncingRef = useRef(false);
 
   const load = useCallback(async () => {
@@ -211,9 +223,35 @@ export default function MeScreen() {
     return w;
   }, []);
 
+  /** admin 只读配置：单独拉公开配置 + 功能开关，失败置 null 显示加载失败 */
+  const loadAdminCfg = useCallback(async () => {
+    if (!isAdmin) return;
+    const [cfg, feats] = await Promise.all([
+      systemApi.config().catch(() => null),
+      systemApi.features().catch(() => null),
+    ]);
+    setAdminCfg(
+      cfg
+        ? {
+            currencyName: cfg.currencyName,
+            coinRatio: cfg.coinRatio,
+            vipPriceCoins: cfg.vipPriceCoins,
+            vipDurationHours: cfg.vipDurationHours,
+            paidRoomEnabled: cfg.paidRoomEnabled,
+            categories: cfg.categories,
+            registrationEnabled: feats?.registrationEnabled,
+          }
+        : null,
+    );
+  }, [isAdmin]);
+
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    void loadAdminCfg();
+  }, [loadAdminCfg]);
 
   /** 下单：网关渠道（epay/alipay/wechat）→ 解析 payResult 进入等待支付；manual → 走原收款码流程 */
   const createOrder = async () => {
@@ -396,10 +434,13 @@ export default function MeScreen() {
         </View>
         <View style={{ flex: 1 }}>
           <Text style={styles.name}>{user?.name}</Text>
-          <Text style={styles.sub}>
-            {user?.username}
-            {user?.isSuperAdmin ? " · 管理员" : ""}
-          </Text>
+          <View style={styles.nameRow}>
+            <Text style={styles.sub}>
+              {user?.username}
+              {user?.isSuperAdmin ? " · 管理员" : ""}
+            </Text>
+            {isAdmin ? <View style={styles.adminBadge}><Text style={styles.adminBadgeText}>管理员模式（只读）</Text></View> : null}
+          </View>
         </View>
         <Pressable
           hitSlop={8}
@@ -422,7 +463,60 @@ export default function MeScreen() {
         </Text>
       </View>
 
-      {/* VIP 会员卡片 */}
+      {/* admin 只读：当前系统配置卡（公开配置展示，不做任何修改；修改请在 Web 管理后台操作） */}
+      {isAdmin ? (
+        <View style={styles.adminCard}>
+          <Text style={styles.adminCardTitle}>📋 当前系统配置（只读）</Text>
+          {adminCfg ? (
+            <>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>货币名称</Text>
+                <Text style={styles.adminVal}>{adminCfg.currencyName || "--"}</Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>充值汇率</Text>
+                <Text style={styles.adminVal}>1 元 = {adminCfg.coinRatio} 币</Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>VIP 价格</Text>
+                <Text style={styles.adminVal}>
+                  {adminCfg.vipPriceCoins !== undefined ? adminCfg.vipPriceCoins + " 币" : "--"}
+                </Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>VIP 时长</Text>
+                <Text style={styles.adminVal}>
+                  {adminCfg.vipDurationHours !== undefined ? adminCfg.vipDurationHours + " 小时" : "--"}
+                </Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>广场分区</Text>
+                <Text style={[styles.adminVal, { flex: 1, textAlign: "right" }]}>
+                  {(adminCfg.categories && adminCfg.categories.length > 0 ? adminCfg.categories.join(" / ") : "--")}
+                </Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>开放注册</Text>
+                <Text style={styles.adminVal}>
+                  {adminCfg.registrationEnabled === undefined ? "--" : adminCfg.registrationEnabled ? "开启" : "关闭"}
+                </Text>
+              </View>
+              <View style={styles.adminRow}>
+                <Text style={styles.adminKey}>付费房功能</Text>
+                <Text style={styles.adminVal}>
+                  {adminCfg.paidRoomEnabled === undefined ? "--" : adminCfg.paidRoomEnabled ? "开启" : "关闭"}
+                </Text>
+              </View>
+            </>
+          ) : (
+            <Text style={styles.adminHint}>配置加载失败，下拉刷新或稍后再试</Text>
+          )}
+          <Text style={styles.adminHint}>修改请在 Web 管理后台操作</Text>
+        </View>
+      ) : null}
+
+      {/* VIP 会员卡片（admin 不参与消费：不展示） */}
+      {!isAdmin ? (
       <View style={styles.vipCard}>
         <View style={styles.vipRow}>
           <Text style={styles.vipTitle}>
@@ -444,6 +538,7 @@ export default function MeScreen() {
           <Text style={styles.vipBtnText}>{vipBusy ? "处理中…" : vipActive ? "续费" : "开通会员"}</Text>
         </Pressable>
       </View>
+      ) : null}
 
       {confirming ? (
         <View style={styles.vipModalMask}>
@@ -470,7 +565,9 @@ export default function MeScreen() {
 
       {msg ? <Text style={msgWarn ? styles.msgWarn : styles.msg}>{msg}</Text> : null}
 
-      {/* 充值 */}
+      {/* 充值（admin 只读账号不参与消费：不展示充值区） */}
+      {!isAdmin ? (
+      <>
       <Text style={styles.section}>充值</Text>
       <View style={styles.channelRow}>
         {CHANNELS.map((c) => (
@@ -561,6 +658,8 @@ export default function MeScreen() {
           <Text style={styles.sub}>后台还未配置收款码</Text>
         )
       ) : null}
+      </>
+      ) : null}
 
       {/* 待转账订单：manual 渠道走收款码核账，网关渠道提供查单按钮 */}
       {pending.length > 0 ? (
@@ -575,9 +674,11 @@ export default function MeScreen() {
                 <Text style={styles.sub}>备注码 {o.remarkCode}</Text>
               </View>
               {o.provider === "manual" ? (
-                <Pressable style={styles.btnSmall} onPress={() => void claim(o.orderId)}>
-                  <Text style={styles.btnText}>我已转账</Text>
-                </Pressable>
+                !isAdmin ? (
+                  <Pressable style={styles.btnSmall} onPress={() => void claim(o.orderId)}>
+                    <Text style={styles.btnText}>我已转账</Text>
+                  </Pressable>
+                ) : null
               ) : (
                 <Pressable
                   style={[styles.btnSmall, syncingOrderId === o.orderId && { opacity: 0.6 }]}
@@ -765,4 +866,35 @@ const styles = StyleSheet.create({
   },
   orderTitle: { color: "#e2e8f0", fontSize: 14 },
   status: { color: "#fbbf24", fontSize: 12 },
+  /* admin 只读徽章 + 配置卡 */
+  nameRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2, flexWrap: "wrap" },
+  adminBadge: {
+    backgroundColor: "rgba(96,165,250,.15)",
+    borderWidth: 1,
+    borderColor: "#60a5fa",
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  adminBadgeText: { color: "#60a5fa", fontSize: 11, fontWeight: "600" },
+  adminCard: {
+    backgroundColor: "#101a2e",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#31405c",
+    padding: 14,
+    marginBottom: 16,
+  },
+  adminCardTitle: { color: "#93c5fd", fontSize: 14, fontWeight: "700", marginBottom: 10 },
+  adminRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 7,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(49,64,92,.55)",
+  },
+  adminKey: { color: "#8b97a8", fontSize: 13 },
+  adminVal: { color: "#e2e8f0", fontSize: 13, fontWeight: "600" },
+  adminHint: { color: "#64748b", fontSize: 11, marginTop: 10 },
 });

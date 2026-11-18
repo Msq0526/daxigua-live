@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { DanmakuMessage } from "@starlive/shared";
+import EntryMessage, { entryOf } from "./EntryMessage";
 
 const EMOJIS = [
   "😀", "😂", "🤣", "😍", "😎", "🥳", "😭", "🤔",
@@ -80,7 +81,13 @@ export default function ChatPanel({
             💬 还没有弹幕，来发第一条吧
           </div>
         )}
-        {messages.map((m) => (
+        {messages.map((m) => {
+          // 进场消息按 effectTier 渲染：0=灰字 1=银条 2=金条+闪光 3=金条（横幅在 Room 层）
+          const em = entryOf(m);
+          if (em && (em.effectTier ?? 0) > 0) {
+            return <EntryMessage key={m.id} msg={em} />;
+          }
+          return (
           <div className="chat-msg" key={m.id}>
             {m.userId ? (
               <Link className="nick" style={{ color: m.color }} to={`/user/${m.userId}`}>
@@ -103,7 +110,8 @@ export default function ChatPanel({
               </button>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
       {showEmoji && (
         <div className="emoji-panel">

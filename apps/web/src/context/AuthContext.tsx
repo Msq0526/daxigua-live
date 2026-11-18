@@ -27,6 +27,8 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   isAdmin: boolean;
+  /** 超管（isSuperAdmin）：纯管理角色，前端据此隐藏主播/提现类入口 */
+  isSuperAdmin: boolean;
   /** 用户级权限判断（broadcast / external_source）；超管恒 true */
   hasUserPerm: (perm: string) => boolean;
   refresh: () => Promise<void>;
@@ -75,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const isAdmin = !!user?.isSuperAdmin || (user?.permissions?.length ?? 0) > 0;
+  const isSuperAdmin = !!user?.isSuperAdmin;
   // 用户级权限键（broadcast / external_source）由后端 /auth/me 合并进 permissions 下发
   const hasUserPerm = (perm: string): boolean =>
     !!user?.isSuperAdmin || (user?.permissions?.includes(perm) ?? false);
@@ -82,8 +85,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // context value 用 useMemo 稳定引用：避免 Provider 因父级重渲染时
   // 生成新对象导致所有 useAuth 消费者无谓重渲染
   const value = useMemo(
-    () => ({ user, loading, isAdmin, hasUserPerm, refresh, login, register, logout }),
-    [user, loading, isAdmin, hasUserPerm, refresh, login, register, logout],
+    () => ({ user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, register, logout }),
+    [user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, register, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

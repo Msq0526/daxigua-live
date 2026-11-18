@@ -172,7 +172,13 @@ export default function Vod() {
       ) : (
         <>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 14 }}>
-            <h2 style={{ margin: 0 }}>🎬 影视</h2>
+            <h2 style={{ margin: 0 }}>影视</h2>
+            <span className="muted small">
+              手机上看片更爽？
+              <Link to="/app" style={{ color: "var(--text)", marginLeft: 4 }}>
+                下载 App
+              </Link>
+            </span>
             <span className="muted">会员专享 · 点击卡片即可观看</span>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>

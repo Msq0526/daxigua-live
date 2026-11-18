@@ -28,6 +28,11 @@ vi.mock("./config-store", () => ({
   getBizConfig: cfg.getBizConfig,
 }));
 
+// isLevelActive 现内置超管短路（resolveAdmin）：本文件只测普通用户语义，mock 成非超管
+vi.mock("./admin", () => ({
+  resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] })),
+}));
+
 import { DEFAULT_LEVELS } from "./level-store";
 import {
   consumeFreeMic,
@@ -73,34 +78,34 @@ describe("computeLevel（阈值计算）", () => {
   });
 });
 
-describe("isLevelActive（自然月保持 / 严格续费制）", () => {
-  it("当月 key + 当月充值达阈值 → active", () => {
-    expect(isLevelActive(row(), DEFAULT_LEVELS)).toBe(true);
+describe("isLevelActive（自然月保持 / 严格续费制；超管短路另见 entry spec）", () => {
+  it("当月 key + 当月充值达阈值 → active", async () => {
+    expect(await isLevelActive(row(), DEFAULT_LEVELS)).toBe(true);
   });
 
-  it("无行 / level=0 → 失效", () => {
-    expect(isLevelActive(null, DEFAULT_LEVELS)).toBe(false);
-    expect(isLevelActive(row({ level: 0 }), DEFAULT_LEVELS)).toBe(false);
+  it("无行 / level=0 → 失效", async () => {
+    expect(await isLevelActive(null, DEFAULT_LEVELS)).toBe(false);
+    expect(await isLevelActive(row({ level: 0 }), DEFAULT_LEVELS)).toBe(false);
   });
 
-  it("上月 key（period_key 过期）→ 标识失效（月切换丢标识）", () => {
-    expect(isLevelActive(row({ period_key: "2026-10" }), DEFAULT_LEVELS)).toBe(false);
+  it("上月 key（period_key 过期）→ 标识失效（月切换丢标识）", async () => {
+    expect(await isLevelActive(row({ period_key: "2026-10" }), DEFAULT_LEVELS)).toBe(false);
   });
 
-  it("当月但充值额未达该级阈值（未续费）→ 失效（严格版）", () => {
+  it("当月但充值额未达该级阈值（未续费）→ 失效（严格版）", async () => {
     // period_recharge 只有 500 < 1000，且 achieved_at 在更早周期（续费月场景）
-    expect(isLevelActive(row({ period_recharge: 500 }), DEFAULT_LEVELS)).toBe(false);
+    expect(await isLevelActive(row({ period_recharge: 500 }), DEFAULT_LEVELS)).toBe(false);
     // 恰好达阈值 → 有效
-    expect(isLevelActive(row({ period_recharge: 1000 }), DEFAULT_LEVELS)).toBe(true);
+    expect(await isLevelActive(row({ period_recharge: 1000 }), DEFAULT_LEVELS)).toBe(true);
   });
 
-  it("本月首达/升级（achieved_at 落在当前周期）→ 立即激活，无需续费判定", () => {
+  it("本月首达/升级（achieved_at 落在当前周期）→ 立即激活，无需续费判定", async () => {
     const now = Date.now();
-    expect(isLevelActive(row({ achieved_at: now, period_recharge: 0 }), DEFAULT_LEVELS)).toBe(true);
+    expect(await isLevelActive(row({ achieved_at: now, period_recharge: 0 }), DEFAULT_LEVELS)).toBe(true);
   });
 
-  it("非当月但重新达标（累计够）不自动激活（需充值事件 roll 周期）", () => {
-    expect(isLevelActive(row({ period_key: "2026-10", period_recharge: 5000 }), DEFAULT_LEVELS)).toBe(false);
+  it("非当月但重新达标（累计够）不自动激活（需充值事件 roll 周期）", async () => {
+    expect(await isLevelActive(row({ period_key: "2026-10", period_recharge: 5000 }), DEFAULT_LEVELS)).toBe(false);
   });
 });
 

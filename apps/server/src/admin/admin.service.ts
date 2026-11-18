@@ -8,8 +8,9 @@ import { BizException } from "../common/errors";
 import { exec, q, q1 } from "../common/mysql";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
-import { deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
+import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
 import { getUserById, setUserField } from "../common/user-store";
+import { recordingWorkerAlive } from "../common/recording-config";
 import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { ModerationService } from "../moderation/moderation.service";
 import { PaymentService } from "../payment/payment.service";
@@ -29,7 +30,7 @@ export class AdminService {
     const now = Date.now();
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
-    const [userRow, roomRow, publicRow, pendingWithdrawals, revRows, liveRow, vipRow, paidRow, srcRows, todayUserRow, todayRevRow] =
+    const [userRow, roomRow, publicRow, pendingWithdrawals, revRows, liveRow, vipRow, paidRow, srcRows, todayUserRow, todayRevRow, vodRow] =
       await Promise.all([
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM users"),
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms"),
@@ -57,9 +58,23 @@ export class AdminService {
           "SELECT SUM(amount) AS s FROM wallet_transactions WHERE type = 'recharge' AND amount > 0 AND created_at >= ?",
           [todayStart.getTime()],
         ),
+        q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM vod_sources"),
       ]);
     const rev = new Map(revRows.map((r) => [r.type, Number(r.s ?? 0)]));
     const src = new Map(srcRows.map((r) => [r.status, Number(r.n ?? 0)]));
+
+    // 录播状态：全局功能开关 + 每个在播房间的录播存量（无每房开关，存量即事实开/关）
+    const features = await this.system.getFeatures();
+    const activeRooms = await q<{ id: string; title: string; record_enabled: number }>(
+      "SELECT id, title, record_enabled FROM rooms WHERE status = 'active' LIMIT 500",
+    );
+    const zcards =
+      activeRooms.length > 0
+        ? await redisPipeline<number>((p) => {
+            for (const rm of activeRooms) p.zcard(`room:recordings:${rm.id}`);
+          })
+        : [];
+
     return {
       users: Number(userRow?.n ?? 0),
       rooms: Number(roomRow?.n ?? 0),
@@ -78,6 +93,17 @@ export class AdminService {
       liveNow: Number(liveRow?.n ?? 0),
       vipCount: Number(vipRow?.n ?? 0),
       paidRooms: Number(paidRow?.n ?? 0),
+      vodCount: Number(vodRow?.n ?? 0),
+      recording: {
+        enabled: features.recordingEnabled,
+        /** 每个在播房间的录播存量（0 = 未产生录播） */
+        rooms: activeRooms.map((rm, i) => ({
+          roomId: rm.id,
+          title: rm.title,
+          recordEnabled: Number(rm.record_enabled) === 1,
+          count: Number(zcards[i] ?? 0),
+        })),
+      },
       externalSources: {
         total: srcRows.reduce((s, r) => s + Number(r.n ?? 0), 0),
         pulling: src.get("pulling") ?? 0,
@@ -85,6 +111,72 @@ export class AdminService {
       },
       todayNewUsers: Number(todayUserRow?.n ?? 0),
       todayRevenue: Number(todayRevRow?.s ?? 0),
+    };
+  }
+
+  /**
+   * 主播收礼统计（GET /api/admin/gift-stats?limit=100）：按收款方（gift_receive 流水的
+   * user_id 即主播）聚合礼物笔数与总币数，JOIN users 取用户名；默认 Top 100。
+   */
+  async giftStats(limit = 100) {
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 100), 1), 100);
+    const rows = await q<{ owner_id: string; name: string; username: string; gifts: string | number; coins: string | number }>(
+      `SELECT t.user_id AS owner_id, u.name, u.username, COUNT(*) AS gifts, SUM(ABS(t.amount)) AS coins
+       FROM wallet_transactions t
+       LEFT JOIN users u ON u.id = t.user_id
+       WHERE t.type = 'gift_receive'
+       GROUP BY t.user_id, u.name, u.username
+       ORDER BY coins DESC
+       LIMIT ?`,
+      [cap],
+    );
+    return rows.map((r, i) => ({
+      rank: i + 1,
+      userId: r.owner_id,
+      username: r.name ?? r.username ?? r.owner_id,
+      giftCount: Number(r.gifts ?? 0),
+      totalCoins: Number(r.coins ?? 0),
+    }));
+  }
+
+  /**
+   * 管理后台大盘 V2（GET /api/admin/overview-v2）：
+   * 一次聚合 rooms_total / rooms_live / vod_count / 录播状态（总开关 + 逐房间开关）/
+   * gift_total_sum（全站收礼总币数）/ users_total。
+   */
+  async overviewV2() {
+    const features = await this.system.getFeatures();
+    const [usersRow, roomsRow, liveRow, vodRow, giftRow] = await Promise.all([
+      q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM users"),
+      q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms"),
+      q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms WHERE status = 'active'"),
+      q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM vod_sources"),
+      q1<{ s: string | number | null }>(
+        "SELECT SUM(ABS(amount)) AS s FROM wallet_transactions WHERE type = 'gift_receive'",
+      ),
+    ]);
+    const roomRows = await q<{
+      id: string;
+      title: string;
+      status: string;
+      record_enabled: number;
+    }>("SELECT id, title, status, record_enabled FROM rooms ORDER BY updated_at DESC LIMIT 500");
+
+    return {
+      usersTotal: Number(usersRow?.n ?? 0),
+      roomsTotal: Number(roomsRow?.n ?? 0),
+      roomsLive: Number(liveRow?.n ?? 0),
+      vodCount: Number(vodRow?.n ?? 0),
+      giftTotalSum: Number(giftRow?.s ?? 0),
+      recordEnabledState: {
+        global: features.recordingEnabled,
+        rooms: roomRows.map((rm) => ({
+          roomId: rm.id,
+          title: rm.title,
+          status: rm.status,
+          recordEnabled: Number(rm.record_enabled) === 1,
+        })),
+      },
     };
   }
 
@@ -279,8 +371,10 @@ export class AdminService {
     return { coins: after };
   }
 
+  /** 管理端房间列表：含 viewerCount / streamKey / recordEnabled（录播与在播治理需要） */
   async listRooms() {
     const rows = await listRooms({ includeBanned: true, limit: 500 });
+    const counts = await countViewersBatch(rows.map((r) => r.id));
     return rows.map((r) => ({
       id: r.id,
       title: r.title,
@@ -289,9 +383,18 @@ export class AdminService {
       category: r.category,
       status: r.status,
       banned: r.banned,
+      recordEnabled: r.recordEnabled ?? false,
+      streamKey: r.streamKey,
+      viewerCount: counts.get(r.id)?.viewerCount ?? 0,
       createdAt: r.createdAt,
       announcement: r.announcement ?? "",
     }));
+  }
+
+  /** 管理端在播房间列表：仅 status='active'，含 viewerCount / streamKey / recordEnabled */
+  async listActiveRooms() {
+    const all = await this.listRooms();
+    return all.filter((r) => r.status === "active");
   }
 
   async adminRoomUpdate(
@@ -329,6 +432,72 @@ export class AdminService {
     await setRoomField(roomId, "banned", banned ? "true" : "false");
     await writeAdminAuditLog(`admin_room_ban_${banned}`, adminId, { roomId });
     return { ok: true };
+  }
+
+  /**
+   * 房间级录播开关（admin 全权治理）：
+   * 写 rooms.record_enabled，Worker 开播/在播时读取该字段决定是否入队录制。
+   * Worker 未启动（无 Redis 心跳）时开关状态仍保存，返回提示告知录播不会实际进行。
+   */
+  async adminRoomRecord(roomId: string, enable: boolean, adminId: string) {
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
+    await setRoomField(roomId, "recordEnabled", enable ? "true" : "false");
+    const workerAlive = await recordingWorkerAlive();
+    await writeAdminAuditLog("admin_room_record", adminId, { roomId, enable });
+    return {
+      ok: true,
+      roomId,
+      recordEnabled: enable,
+      workerAlive,
+      message: workerAlive
+        ? enable
+          ? "录播已开启"
+          : "录播已关闭"
+        : "录播 Worker 未启动，已保存开关状态",
+    };
+  }
+
+  /**
+   * 强推下播（admin 全权治理）：调 reconciler 同款逻辑复位 idle。
+   * 1) 尽力删除 MediaMTX 路径（断掉推流会话，主播端被踢）
+   * 2) rooms.status 复位 idle 并广播 room.status（房间内所有人收到断流提示）
+   * 3) 写审计日志
+   */
+  async adminRoomForceStop(roomId: string, adminId: string) {
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
+    if (room.status !== "active") {
+      throw new BizException(ErrorCode.CONFLICT, "房间不在直播中");
+    }
+
+    // 尽力踢流：MediaMTX 不可达不阻断状态复位（对账兜底仍会收尾）
+    let streamKicked = false;
+    if (room.streamId) {
+      try {
+        const { StreamService } = await import("../stream/stream.service");
+        const stream = new StreamService();
+        await stream.deleteStream(room.streamId, room.provider);
+        streamKicked = true;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const { setRoomStatus } = await import("../common/room-store");
+    await setRoomStatus(roomId, "idle");
+    await writeAdminAuditLog("admin_room_force_stop", adminId, {
+      roomId,
+      streamKicked,
+      ownerId: room.ownerId,
+    });
+    return {
+      ok: true,
+      roomId,
+      status: "idle" as const,
+      streamKicked,
+      message: "已强制下播，房间内观众将收到断流提示",
+    };
   }
 
   /** 全站录播列表（跨房间汇总，按时间倒序，最多 200 条） */

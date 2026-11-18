@@ -215,6 +215,9 @@ export const roomApi = {
     ),
 };
 
+/** 进场特效档位（服务端按充值等级映射：0 普通 / 1 银 / 2 金 / 3 金条+横幅，admin 恒 3） */
+export type EntryEffectTier = 0 | 1 | 2 | 3;
+
 export interface DanmakuItem {
   id: string;
   roomId?: string;
@@ -222,6 +225,24 @@ export interface DanmakuItem {
   name: string;
   avatar?: string;
   content: string;
+  ts: number;
+  /** 进场消息扩展（room.entry 合入弹幕流时带）：无 effectTier 字段按 tier0 灰字渲染 */
+  entry?: boolean;
+  effectTier?: EntryEffectTier;
+  level?: number;
+  levelBadge?: string;
+}
+
+/** 服务端 room.entry 广播体（对齐 @starlive/shared RoomEntryMessage） */
+export interface RoomEntryMessage {
+  roomId: string;
+  userId?: string;
+  guestId?: string;
+  name: string;
+  avatar?: string;
+  level: number;
+  levelBadge: string;
+  effectTier: EntryEffectTier;
   ts: number;
 }
 
@@ -286,9 +307,19 @@ export const systemApi = {
       manualQrAlipay: string;
       manualQrWechat: string;
       manualPayTip: string;
+      /** 客服 QQ 号（可选）：App 客服悬浮球弹窗展示二维码用 */
+      customerServiceQq?: string;
       /** 广场分区（可选，后端未就绪时前端用默认分区） */
       categories?: string[];
+      /** 以下为公开配置里的展示字段（admin 只读配置卡用） */
+      vipEnabled?: boolean;
+      vipPriceCoins?: number;
+      vipDurationHours?: number;
+      paidRoomEnabled?: boolean;
     }>("/system/config", false),
+  /** 功能开关（公开）：注册开关等，admin 只读配置卡用 */
+  features: () =>
+    api.get<{ registrationEnabled?: boolean }>("/system/features", false),
 };
 
 /* ---------------- 排行榜 ---------------- */

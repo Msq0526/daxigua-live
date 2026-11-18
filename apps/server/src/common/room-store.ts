@@ -28,6 +28,7 @@ interface RoomRow {
   playback_url: string | null;
   provider: string | null;
   banned: number;
+  record_enabled?: number;
   created_at: string | number;
   is_paid?: number;
   price_per_min_coins?: number;
@@ -60,6 +61,7 @@ function rowToRoom(r: RoomRow): Room {
     playbackUrl: r.playback_url ?? undefined,
     provider: r.provider ?? undefined,
     banned: Boolean(r.banned),
+    recordEnabled: Boolean(r.record_enabled),
     createdAt: Number(r.created_at ?? 0),
     isPaid: Boolean(r.is_paid),
     pricePerMinCoins: Number(r.price_per_min_coins ?? 0),
@@ -130,6 +132,7 @@ const FIELD_MAP: Record<string, { col: string; kind: "str" | "bool" | "json" }> 
   playbackUrl: { col: "playback_url", kind: "str" },
   provider: { col: "provider", kind: "str" },
   banned: { col: "banned", kind: "bool" },
+  recordEnabled: { col: "record_enabled", kind: "bool" },
   passwordHash: { col: "password_hash", kind: "str" },
 };
 
@@ -214,8 +217,10 @@ export interface RoomListRow {
   announcement?: string;
   playbackUrl?: string;
   banned: boolean;
+  recordEnabled?: boolean;
   createdAt: number;
   streamId?: string;
+  streamKey?: string;
   provider?: string;
   playbackId?: string;
   isPaid?: boolean;
@@ -252,7 +257,7 @@ export async function listRooms(opts: {
   if (opts.publicOnly) where.push("(r.is_public = 1 OR r.status = 'active')");
 
   const sql = `SELECT r.id, r.title, r.owner_id, r.is_public, r.category, r.status, r.announcement, r.playback_url,
-                      r.banned, r.created_at, r.stream_id, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
+                      r.banned, r.record_enabled, r.created_at, r.stream_id, r.stream_key, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
                  FROM rooms r
                  LEFT JOIN users u ON u.id = r.owner_id
                 ${where.length ? "WHERE " + where.join(" AND ") : ""}
@@ -270,8 +275,10 @@ export async function listRooms(opts: {
     announcement: string | null;
     playback_url: string | null;
     banned: number;
+    record_enabled: number;
     created_at: string | number;
     stream_id: string | null;
+    stream_key: string | null;
     provider: string | null;
     playback_id: string | null;
     is_paid: number;
@@ -288,8 +295,10 @@ export async function listRooms(opts: {
     announcement: r.announcement ?? "",
     playbackUrl: r.playback_url ?? undefined,
     banned: Boolean(r.banned),
+    recordEnabled: Boolean(r.record_enabled),
     createdAt: Number(r.created_at ?? 0),
     streamId: r.stream_id ?? undefined,
+    streamKey: r.stream_key ?? undefined,
     provider: r.provider ?? undefined,
     playbackId: r.playback_id ?? undefined,
     isPaid: Boolean(r.is_paid),

@@ -36,6 +36,8 @@ export interface Room {
   provider?: string;
   banned: boolean;
   createdAt: number;
+  /** 房间级录播开关（admin 设置，Worker 开播时读取） */
+  recordEnabled?: boolean;
   /** 付费直播间开关（观众进房前可见） */
   isPaid?: boolean;
   /** 付费房每分钟价格（币） */

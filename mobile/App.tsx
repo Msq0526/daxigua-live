@@ -4,6 +4,7 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { hasUserPerm } from "./src/api/client";
 import { AuthProvider, useAuth } from "./src/auth/AuthContext";
 import BroadcastPermPanel from "./src/components/BroadcastPermPanel";
+import CustomerServiceBall from "./src/components/CustomerServiceBall";
 import BroadcastScreen from "./src/screens/BroadcastScreen";
 import ListScreen from "./src/screens/ListScreen";
 import LoginScreen from "./src/screens/LoginScreen";
@@ -22,6 +23,8 @@ function Shell() {
   const [permPanel, setPermPanel] = useState(false);
 
   const canBroadcast = hasUserPerm(user, "broadcast");
+  /** admin（超管）App 端只读：不开播 */
+  const isAdmin = user?.isSuperAdmin === true;
 
   /** 底部「开播」入口：有权限直接进控制台，无权限弹申请面板 */
   const onBroadcastPress = useCallback(() => {
@@ -71,6 +74,9 @@ function Shell() {
         <MeScreen />
       )}
 
+      {/* 全局客服悬浮球：仅非全屏页（广场/排行/影视/我的）显示，开播/房间播放页隐藏 */}
+      {!roomId && !broadcasting ? <CustomerServiceBall /> : null}
+
       {!roomId && !broadcasting ? (
         <View style={styles.tabBar}>
           <Pressable style={styles.tab} onPress={() => setTab("list")}>
@@ -82,11 +88,14 @@ function Shell() {
           <Pressable style={styles.tab} onPress={() => setTab("vod")}>
             <Text style={[styles.tabText, tab === "vod" && styles.tabActive]}>影视</Text>
           </Pressable>
-          <Pressable style={styles.tabCenter} onPress={onBroadcastPress}>
-            <View style={styles.tabCenterBtn}>
-              <Text style={styles.tabCenterText}>开播</Text>
-            </View>
-          </Pressable>
+          {/* admin 只读账号不开播：隐藏中央红钮，tab 栏保持四项 */}
+          {!isAdmin ? (
+            <Pressable style={styles.tabCenter} onPress={onBroadcastPress}>
+              <View style={styles.tabCenterBtn}>
+                <Text style={styles.tabCenterText}>开播</Text>
+              </View>
+            </Pressable>
+          ) : null}
           <Pressable style={styles.tab} onPress={() => setTab("me")}>
             <Text style={[styles.tabText, tab === "me" && styles.tabActive]}>我的</Text>
           </Pressable>

@@ -91,6 +91,9 @@ const VIP_KEYS = [
 /** 付费直播全局开关：关闭后所有房间的 paid-toggle 接口返回 403 */
 const PAID_ROOM_KEYS = ["paid_room_enabled"] as const;
 
+/** 客服设置：全站客服悬浮窗展示的 QQ 号 */
+const CS_KEYS = ["customer_service_qq"] as const;
+
 function publicToForm(r: PublicPayConfig): Record<string, string> {
   return {
     manual_pay_tip: r.manualPayTip ?? "",
@@ -384,6 +387,9 @@ export default function AdminSettings() {
   const [paidRoomForm, setPaidRoomForm] = useState<Record<string, string>>({});
   const [paidRoomMsg, setPaidRoomMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [paidRoomSaving, setPaidRoomSaving] = useState(false);
+  const [csForm, setCsForm] = useState<Record<string, string>>({});
+  const [csMsg, setCsMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [csSaving, setCsSaving] = useState(false);
 
   /** 统一从公开配置接口取值，保证表单与实际生效值一致 */
   const fetchPayConfig = async () => publicToForm(await get<PublicPayConfig>("/system/config"));
@@ -414,6 +420,7 @@ export default function AdminSettings() {
     loadMicConfig();
     loadVipConfig();
     loadPaidRoomConfig();
+    loadCsConfig();
   };
 
   useEffect(() => {
@@ -658,6 +665,61 @@ export default function AdminSettings() {
       });
     } finally {
       setPaidRoomSaving(false);
+    }
+  };
+
+  /** 客服设置走管理端扁平接口（customer_service_qq 键），保存同样提交扁平字符串对象 */
+  const fetchCsConfig = async () =>
+    get<Record<string, string>>("/admin/config").then((r) => {
+      const next: Record<string, string> = {};
+      CS_KEYS.forEach((k) => {
+        next[k] = r[k] ?? "";
+      });
+      return next;
+    });
+
+  const loadCsConfig = () => {
+    fetchCsConfig()
+      .then(setCsForm)
+      .catch(() => undefined);
+  };
+
+  const saveCsSettings = async () => {
+    setCsSaving(true);
+    setCsMsg(null);
+    const payload: Record<string, string> = {};
+    CS_KEYS.forEach((k) => {
+      payload[k] = (csForm[k] ?? "").trim();
+    });
+
+    try {
+      await post("/admin/config-update", payload);
+    } catch (e) {
+      setCsMsg({ text: (e as Error).message || "保存失败", ok: false });
+      setCsSaving(false);
+      return;
+    }
+
+    // 保存后回读一次，确认确实落库而不是仅改了本地 state
+    try {
+      const confirmed = await fetchCsConfig();
+      setCsForm(confirmed);
+      const diff = CS_KEYS.filter((k) => (confirmed[k] ?? "") !== payload[k]);
+      setCsMsg(
+        diff.length === 0
+          ? { text: "客服设置已保存，立即生效", ok: true }
+          : {
+              text: `已提交，但以下字段回读与提交值不一致：${diff.join("、")}（可能是数值被后端归一化，请检查）`,
+              ok: false,
+            },
+      );
+    } catch (e) {
+      setCsMsg({
+        text: `已保存，但重新读取配置失败：${(e as Error).message}，请刷新页面确认`,
+        ok: false,
+      });
+    } finally {
+      setCsSaving(false);
     }
   };
 
@@ -1094,6 +1156,30 @@ export default function AdminSettings() {
           </div>
           <button className="btn btn-primary" onClick={savePaidRoomSettings} disabled={paidRoomSaving}>
             {paidRoomSaving ? "保存中…" : "保存付费直播设置"}
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>💬 客服设置</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            全站右下角客服悬浮窗展示的 QQ 号；留空表示客服未上线（悬浮窗显示占位提示）。保存后立即生效。
+          </p>
+          {csMsg && (
+            <div className={`alert ${csMsg.ok ? "alert-success" : "alert-error"}`}>{csMsg.text}</div>
+          )}
+          <div className="grid grid-2">
+            <div className="field">
+              <label>客服 QQ 号</label>
+              <input
+                className="input"
+                value={csForm.customer_service_qq ?? ""}
+                placeholder="如 88888888"
+                inputMode="numeric"
+                onChange={(e) => setCsForm({ ...csForm, customer_service_qq: e.target.value })}
+              />
+            </div>
+          </div>
+          <button className="btn btn-primary" onClick={saveCsSettings} disabled={csSaving}>
+            {csSaving ? "保存中…" : "保存客服设置"}
           </button>
         </div>
         <div className="card" style={{ gridColumn: "1 / -1" }}>

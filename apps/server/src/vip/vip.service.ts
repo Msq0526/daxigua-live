@@ -269,12 +269,17 @@ export class VipService {
       return { ok: true, mode: "owner" };
     }
 
-    const [room, s, vipActive] = await Promise.all([
-      getRoom(roomId),
-      this.settings(),
-      this.isVipActive(userId),
-    ]);
+    const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+
+    // admin 观看豁免：付费房免票、免费房免试看（巡查不产生计费与试看记录）
+    const { resolveAdmin } = await import("../common/admin");
+    const a = await resolveAdmin(userId);
+    if (a.isSuperAdmin || a.permissions.includes("rooms.*") || a.permissions.includes("*")) {
+      return { ok: true, mode: "owner" };
+    }
+
+    const [s, vipActive] = await Promise.all([this.settings(), this.isVipActive(userId)]);
 
     // 付费房：VIP 不豁免，按分钟计费
     if (room.isPaid) {

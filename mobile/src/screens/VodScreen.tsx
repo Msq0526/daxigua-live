@@ -125,7 +125,7 @@ export default function VodScreen({ onGoMe }: Props) {
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <Text style={styles.title}>🎬 影视</Text>
+        <Text style={styles.title}>影视</Text>
         <Text style={styles.subtitle}>会员专享 · 点击卡片观看</Text>
       </View>
 

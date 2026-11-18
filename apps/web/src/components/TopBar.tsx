@@ -29,12 +29,13 @@ function formatExpiry(v: number | string | undefined): string {
 }
 
 export default function TopBar() {
-  const { user, isAdmin, hasUserPerm, logout } = useAuth();
+  const { user, isAdmin, isSuperAdmin, hasUserPerm, logout } = useAuth();
   const navigate = useNavigate();
   const [theme, setTheme] = useState<Theme>(getTheme);
   const [vip, setVip] = useState<{ active: boolean; expiresAt?: number | string }>({
     active: false,
   });
+  const [menuOpen, setMenuOpen] = useState(false);
 
   // 会员状态：接口未就绪/未登录/请求失败时静默跳过，不影响顶栏
   useEffect(() => {
@@ -72,21 +73,10 @@ export default function TopBar() {
           大西瓜直播
         </Link>
         <nav className="nav-links">
-          <NavLink to="/" end>
-            首页
-          </NavLink>
           <NavLink to="/live-list">直播广场</NavLink>
-          <NavLink to="/vod">🎬 影视</NavLink>
-          {user && <NavLink to="/dashboard">我的房间</NavLink>}
-          {/* 免费直播入口：仅管理员或持有 external_source 权限者可见 */}
-          {user && (isAdmin || hasUserPerm("external_source")) && (
-            <NavLink to="/external">免费直播</NavLink>
-          )}
-          <NavLink to="/recharge">充值</NavLink>
-          <NavLink to="/levels">充值等级</NavLink>
-          <NavLink to="/app">📱 下载 App</NavLink>
-          <NavLink to="/tv">📺 电视频道</NavLink>
-          <NavLink to="/withdrawal">提现</NavLink>
+          <NavLink to="/vod">影视</NavLink>
+          {/* 下载 App：公开入口，未登录游客同样可见 */}
+          <NavLink to="/app">下载 App</NavLink>
           {isAdmin && <NavLink to="/admin">管理后台</NavLink>}
         </nav>
         <div className="flex">
@@ -99,8 +89,13 @@ export default function TopBar() {
             {theme === "dark" ? "☀️" : "🌙"}
           </button>
           {user ? (
-            <>
-              <Link to="/profile" className="flex" style={{ gap: 8, color: "inherit" }} title="个人中心">
+            <div style={{ position: "relative" }}>
+              <button
+                className="flex"
+                style={{ gap: 8, color: "inherit", background: "none", border: "none", cursor: "pointer", padding: 0 }}
+                title="个人中心"
+                onClick={() => setMenuOpen((o) => !o)}
+              >
                 <span className="avatar">
                   {user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : user.name?.[0] ?? "U"}
                 </span>
@@ -125,11 +120,31 @@ export default function TopBar() {
                     </span>
                   )}
                 </span>
-              </Link>
-              <button className="btn btn-sm btn-ghost" onClick={onLogout}>
-                退出
               </button>
-            </>
+              {menuOpen && (
+                <nav className="topbar-menu" onMouseLeave={() => setMenuOpen(false)}>
+                  {/* 主播类入口：超管是纯管理角色，不开播不房主；持权限的主播保留 */}
+                  {!isSuperAdmin && <NavLink to="/dashboard" onClick={() => setMenuOpen(false)}>我的房间</NavLink>}
+                  {!isSuperAdmin && hasUserPerm("external_source") && (
+                    <NavLink to="/external" onClick={() => setMenuOpen(false)}>免费直播源管理</NavLink>
+                  )}
+                  {/* 充值/提现/等级：从主导航瘦身移到用户下拉，路由保留 */}
+                  <NavLink to="/recharge" onClick={() => setMenuOpen(false)}>充值</NavLink>
+                  {!isSuperAdmin && <NavLink to="/withdrawal" onClick={() => setMenuOpen(false)}>提现</NavLink>}
+                  <NavLink to="/levels" onClick={() => setMenuOpen(false)}>充值等级</NavLink>
+                  <NavLink to="/profile" onClick={() => setMenuOpen(false)}>个人中心</NavLink>
+                  <button
+                    className="topbar-menu-logout"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void onLogout();
+                    }}
+                  >
+                    退出登录
+                  </button>
+                </nav>
+              )}
+            </div>
           ) : (
             <>
               <Link className="btn btn-sm" to="/login">

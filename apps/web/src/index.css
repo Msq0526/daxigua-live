@@ -1616,6 +1616,53 @@ code {
   box-shadow: inset 0 1px 0 rgba(var(--fg-rgb), 0.08);
 }
 
+/* 顶栏头像下拉菜单（我的房间 / 免费直播 / 个人中心 / 退出） */
+.topbar-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface, #17171a);
+  border: 1px solid var(--glass-border);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  z-index: 30;
+}
+
+.topbar-menu a {
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: var(--text-dim);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.topbar-menu a:hover,
+.topbar-menu a.active {
+  color: var(--text);
+  background: rgba(var(--fg-rgb), 0.08);
+}
+
+.topbar-menu-logout {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border: none;
+  border-top: 1px solid var(--glass-border);
+  border-radius: 0 0 8px 8px;
+  background: none;
+  color: var(--danger, #e5484d);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.topbar-menu-logout:hover {
+  opacity: 0.85;
+}
+
 .avatar {
   width: 32px;
   height: 32px;
@@ -2553,6 +2600,173 @@ code {
 
 .chat-msg .gift-badge {
   color: var(--yellow);
+}
+
+/* ── 进场特效字幕条（tier1 银 / tier2·3 金）────────────── */
+.entry-bar {
+  align-self: flex-start;
+  max-width: 100%;
+  display: inline-block;
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  animation: page-in 0.35s var(--spring) both;
+}
+
+.entry-silver {
+  background: linear-gradient(
+    90deg,
+    rgba(192, 192, 192, 0.28),
+    rgba(226, 232, 240, 0.16) 55%,
+    rgba(192, 192, 192, 0.28)
+  );
+  border: 1px solid rgba(192, 192, 192, 0.65);
+  color: #e2e8f0;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+}
+
+.entry-gold {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(
+    90deg,
+    rgba(245, 158, 11, 0.3),
+    rgba(251, 191, 36, 0.18) 55%,
+    rgba(245, 158, 11, 0.3)
+  );
+  border: 1px solid rgba(245, 158, 11, 0.85);
+  color: var(--yellow);
+  text-shadow: 0 0 10px rgba(255, 214, 10, 0.35);
+  box-shadow: 0 1px 10px rgba(245, 158, 11, 0.25);
+}
+
+/* 金条 shine：一道高光周期性扫过（tier2/3 闪光） */
+.entry-gold::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 70%
+  );
+  transform: translateX(-120%);
+  animation: entry-shine 2.2s var(--ease) infinite;
+  pointer-events: none;
+}
+
+@keyframes entry-shine {
+  0% {
+    transform: translateX(-120%);
+  }
+  55%,
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .entry-bar,
+  .entry-gold::after {
+    animation: none;
+  }
+}
+
+/* ── tier3 全屏顶部横幅（VIP9~10 / admin 驾到）────────── */
+.entry-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 90;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  animation: entry-banner-slide 3s var(--ease) both;
+}
+
+.entry-banner-text {
+  margin-top: 10px;
+  max-width: calc(100% - 32px);
+  padding: 12px 24px;
+  border-radius: 16px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  background: linear-gradient(
+    90deg,
+    rgba(245, 158, 11, 0.4),
+    rgba(251, 191, 36, 0.25) 55%,
+    rgba(245, 158, 11, 0.4)
+  );
+  border: 1px solid rgba(245, 158, 11, 0.9);
+  color: var(--yellow);
+  text-shadow: 0 0 14px rgba(255, 214, 10, 0.45);
+  box-shadow: 0 6px 30px rgba(245, 158, 11, 0.35);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  position: relative;
+  overflow: hidden;
+}
+
+/* 横幅同款 shine 闪光 */
+.entry-banner-text::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.4) 50%,
+    transparent 70%
+  );
+  transform: translateX(-120%);
+  animation: entry-shine 2.2s var(--ease) infinite;
+}
+
+@keyframes entry-banner-slide {
+  0% {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  12% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  82% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-110%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .entry-banner {
+    animation-duration: 3s;
+    animation-name: entry-banner-fade;
+  }
+}
+
+@keyframes entry-banner-fade {
+  0%,
+  20% {
+    opacity: 0;
+  }
+  30%,
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
 }
 
 /* 表情面板 */

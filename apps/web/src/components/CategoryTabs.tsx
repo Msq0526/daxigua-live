@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { get } from "../lib/api";
 
-/** 后端未下发 categories 时的默认六分区 */
-const DEFAULT_CATEGORIES = ["娱乐直播", "免费直播"];
+/** 后端未下发 categories 时的默认分区（当前拍板：娱乐直播 / 热门影视） */
+const DEFAULT_CATEGORIES = ["娱乐直播", "热门影视"];
 
 interface Props {
   value: string;

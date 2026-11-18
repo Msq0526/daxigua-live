@@ -15,6 +15,12 @@ interface ExternalSources {
   error: number;
 }
 
+interface RecordingRoomStatus {
+  roomId: string;
+  title: string;
+  count: number;
+}
+
 interface Stats {
   users: number;
   rooms: number;
@@ -27,6 +33,33 @@ interface Stats {
   externalSources?: ExternalSources;
   todayNewUsers?: number;
   todayRevenue?: number;
+  /** 影视片源数量（vod_sources） */
+  vodCount?: number;
+  /** 录播：全局开关 + 每个在播房间的录播存量 */
+  recording?: { enabled: boolean; rooms: RecordingRoomStatus[] };
+}
+
+/** 主播收礼 Top 榜（/admin/gift-stats） */
+interface GiftStat {
+  rank: number;
+  userId: string;
+  name: string;
+  giftCount: number;
+  coins: number;
+}
+
+/** 公开配置只读投影（/system/config，与 App 端看到的一致） */
+interface PublicConfigView {
+  currencyName: string;
+  currencySymbol: string;
+  currencyAppVisible: boolean;
+  coinRatio: number;
+  vipEnabled: boolean;
+  vipPriceCoins: number;
+  vipDurationHours: number;
+  freeTrialSeconds: number;
+  paidRoomEnabled: boolean;
+  categories: string[];
 }
 
 interface OverviewUser {
@@ -102,6 +135,8 @@ export default function AdminOverview() {
   const [users, setUsers] = useState<OverviewUser[]>([]);
   const [features, setFeatures] = useState<Record<string, boolean> | null>(null);
   const [trends, setTrends] = useState<TrendPoint[]>([]);
+  const [giftStats, setGiftStats] = useState<GiftStat[]>([]);
+  const [pubCfg, setPubCfg] = useState<PublicConfigView | null>(null);
   const [flagBusy, setFlagBusy] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -116,6 +151,12 @@ export default function AdminOverview() {
       .catch(() => undefined);
     get<TrendPoint[]>("/admin/trends")
       .then(setTrends)
+      .catch(() => undefined);
+    get<GiftStat[]>("/admin/gift-stats")
+      .then((r) => setGiftStats(Array.isArray(r) ? r : []))
+      .catch(() => undefined);
+    get<PublicConfigView>("/system/config")
+      .then(setPubCfg)
       .catch(() => undefined);
   }, []);
 
@@ -155,6 +196,42 @@ export default function AdminOverview() {
         )}
       </div>
 
+      {/* 系统配置只读视图：与 App 端 /system/config 投影一致（App 端 admin 参考用），修改入口在「系统设置」 */}
+      {pubCfg && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="flex between" style={{ marginBottom: 10 }}>
+            <h3 style={{ margin: 0, fontSize: 15 }}>⚙️ 当前生效配置（只读）</h3>
+            <span className="muted small">与 App 端拉取的一致 · 修改请到「系统设置」</span>
+          </div>
+          <div className="flex wrap" style={{ gap: 6 }}>
+            <span className="badge">
+              货币 {pubCfg.currencyName}（{pubCfg.currencySymbol}）
+            </span>
+            <span className="badge">
+              汇率 1元={pubCfg.coinRatio}
+              {pubCfg.currencySymbol}
+            </span>
+            <span className={`badge ${pubCfg.vipEnabled ? "badge-ok" : ""}`}>
+              会员 {pubCfg.vipEnabled ? "开" : "关"} · {pubCfg.vipPriceCoins}
+              {pubCfg.currencySymbol}/{pubCfg.vipDurationHours}h
+            </span>
+            <span className="badge">试看 {pubCfg.freeTrialSeconds}s</span>
+            <span className={`badge ${pubCfg.paidRoomEnabled ? "badge-ok" : ""}`}>
+              付费房 {pubCfg.paidRoomEnabled ? "开" : "关"}
+            </span>
+            <span className="badge">分区 {pubCfg.categories.join(" / ")}</span>
+            <span className={`badge ${pubCfg.currencyAppVisible ? "badge-ok" : ""}`}>
+              App 显示货币 {pubCfg.currencyAppVisible ? "是" : "否"}
+            </span>
+            {features && (
+              <span className={`badge ${features.registrationEnabled ? "badge-ok" : ""}`}>
+                注册 {features.registrationEnabled ? "开" : "关"}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 盈利总览：四大收入卡片（西瓜币） */}
       <div className="grid grid-4">
         {REVENUE_CARDS.map((c) => (
@@ -189,6 +266,94 @@ export default function AdminOverview() {
           </div>
         ))}
       </div>
+
+      {/* 直播间 / 影视 / 录播状态：点名要有的三项 */}
+      <div className="grid grid-3" style={{ marginTop: 16 }}>
+        <div className="stat-card" style={{ padding: "14px 16px" }}>
+          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
+            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
+              📺
+            </span>
+            <div>
+              <div className="muted small">直播间总数 / 在播</div>
+              <div style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
+                {stats ? `${stats.rooms} / ${stats.liveNow ?? 0}` : "-"}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="stat-card" style={{ padding: "14px 16px" }}>
+          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
+            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
+              🎬
+            </span>
+            <div>
+              <div className="muted small">影片数量（影视源）</div>
+              <div style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
+                {stats ? stats.vodCount ?? 0 : "-"}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="stat-card" style={{ padding: "14px 16px" }}>
+          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
+            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
+              🎞️
+            </span>
+            <div>
+              <div className="muted small">
+                录播功能{" "}
+                <span className={`badge ${stats?.recording?.enabled ? "badge-ok" : ""}`}>
+                  {stats?.recording?.enabled ? "开" : "关"}
+                </span>
+              </div>
+              <div className="small" style={{ marginTop: 4 }}>
+                {stats?.recording?.rooms?.length ? (
+                  stats.recording.rooms.map((rm) => (
+                    <div key={rm.roomId} className="muted small">
+                      {rm.title || rm.roomId}：{rm.count > 0 ? `${rm.count} 条录播` : "未产生录播"}
+                    </div>
+                  ))
+                ) : (
+                  <span className="muted small">当前无在播房间</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 主播收礼 Top 榜：gift_receive 按主播聚合（礼物笔数 / 折合西瓜币） */}
+      {giftStats.length > 0 && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="flex between" style={{ marginBottom: 10 }}>
+            <h3 style={{ margin: 0, fontSize: 15 }}>🎁 主播收礼 Top {giftStats.length}</h3>
+            <span className="muted small">按收款流水聚合 · 西瓜币</span>
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th style={{ width: 60 }}>名次</th>
+                  <th>主播</th>
+                  <th>礼物笔数</th>
+                  <th>折合西瓜币</th>
+                </tr>
+              </thead>
+              <tbody>
+                {giftStats.map((g) => (
+                  <tr key={g.userId}>
+                    <td>{g.rank <= 3 ? ["🥇", "🥈", "🥉"][g.rank - 1] : `#${g.rank}`}</td>
+                    <td>{g.name}</td>
+                    <td>{g.giftCount}</td>
+                    <td style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmtCoins(g.coins)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {trends.length > 0 && (
         <div className="grid grid-3" style={{ marginTop: 16 }}>

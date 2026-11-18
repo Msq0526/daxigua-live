@@ -1,5 +1,7 @@
 import { Body, Controller, Post, Query } from "@nestjs/common";
 import { mapStreamKeyToRoomId, setRoomStatus } from "../common/room-store";
+import { redis } from "../common/redis";
+import { Keys } from "@starlive/shared";
 import { StreamService } from "./stream.service";
 
 @Controller("stream")
@@ -33,6 +35,8 @@ export class StreamController {
               return { allowed: false };
             }
           }
+          // 开播：全局录播开关 + 房间级 record_enabled 都开启才入队录制
+          await this.enqueueRecordingIfEnabled(roomId, path);
         }
         await setRoomStatus(roomId, action === "publish" ? "active" : "idle");
       }
@@ -40,6 +44,21 @@ export class StreamController {
 
     void this.stream;
     return { allowed: true };
+  }
+
+  /** 开播时判断录播开关：全局 recordingEnabled（Redis system:features）与房间 record_enabled 同时为真才入队 */
+  private async enqueueRecordingIfEnabled(roomId: string, streamKey: string): Promise<void> {
+    try {
+      const { getRoom } = await import("../common/room-store");
+      const room = await getRoom(roomId);
+      if (!room?.recordEnabled) return;
+      const raw = await redis().hgetall(Keys.systemFeatures);
+      const globalOn = (raw.recordingEnabled ?? "false") === "true";
+      if (!globalOn) return;
+      await redis().lpush(Keys.queueRecording, JSON.stringify({ type: "recording", roomId, streamKey }));
+    } catch {
+      /* 入队失败不阻断推流（录播是增强项） */
+    }
   }
 
   /** 房间 → 房主（mic_* / ext_* 非房间路径查不到房间，直接放行） */

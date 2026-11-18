@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import type { DanmakuMessage, GiftDefinition, GiftMessage } from "@starlive/shared";
+import type { DanmakuMessage, GiftDefinition, GiftMessage, RoomEntryMessage } from "@starlive/shared";
+import type { EntryDanmaku } from "../components/EntryMessage";
 import ChatPanel from "../components/ChatPanel";
 import DanmakuLayer from "../components/DanmakuLayer";
 import GiftEffectLayer, { giftFxDuration, giftTier, type GiftFx } from "../components/GiftEffectLayer";
@@ -96,6 +97,17 @@ export default function Room() {
   const [danmakuOn, setDanmakuOn] = useState(true);
   const [showKey, setShowKey] = useState(false);
   const messagesRef = useRef<DanmakuMessage[]>([]);
+  /* tier3 进场横幅：顶部滑入 3s 后自动消失（timer ref 防连发横幅互相覆盖残留） */
+  const [banner, setBanner] = useState<RoomEntryMessage | null>(null);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showBanner = useCallback((m: RoomEntryMessage) => {
+    setBanner(m);
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = setTimeout(() => setBanner(null), 3000);
+  }, []);
+  useEffect(() => () => {
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+  }, []);
 
   /* —— 观看付费：试看倒计时 / 付费墙 / VIP 弹层 —— */
   const [vipCfg, setVipCfg] = useState<VipConfig | null>(null);
@@ -398,6 +410,27 @@ export default function Room() {
 
     socket.on("danmaku", onDanmaku);
     socket.on("gift", onGift);
+    // 进场事件：合入弹幕流按 effectTier 渲染（无 effectTier 字段降级 tier0 灰字）
+    const onEntry = (m: RoomEntryMessage) => {
+      if (m.roomId !== roomId) return;
+      const item: EntryDanmaku = {
+        id: `entry_${m.userId ?? m.guestId ?? m.name}_${m.ts}`,
+        roomId: m.roomId,
+        userId: m.userId,
+        guestId: m.guestId,
+        name: m.name,
+        avatar: m.avatar,
+        content: "",
+        ts: m.ts,
+        entry: true,
+        effectTier: m.effectTier ?? 0,
+        level: m.level,
+        levelBadge: m.levelBadge,
+      };
+      appendMessage(item);
+      if ((m.effectTier ?? 0) >= 3) showBanner(m);
+    };
+    socket.on("room.entry", onEntry);
     const onMicUpdated = (m: { roomId?: string }) => {
       if (m?.roomId === roomId) loadMic();
     };
@@ -426,6 +459,7 @@ export default function Room() {
       socket.off("connect", onReconnect);
       socket.off("danmaku", onDanmaku);
       socket.off("gift", onGift);
+      socket.off("room.entry", onEntry);
       socket.off("mic.updated", onMicUpdated);
     socket.off("presence", onPresence);
       socket.off("room.status", onRoomStatus);
@@ -438,7 +472,7 @@ export default function Room() {
       clearInterval(heartbeat);
       clearInterval(watchTimer);
     };
-  }, [roomId, appendMessage, loadRoom, loadGifts, loadRedpackets, loadLottery, loadModerators, sendWatchHeartbeat, user?.id]);
+  }, [roomId, appendMessage, showBanner, loadRoom, loadGifts, loadRedpackets, loadLottery, loadModerators, sendWatchHeartbeat, user?.id]);
 
   const onSendDanmaku = async (content: string) => {
     try {
@@ -1075,6 +1109,16 @@ export default function Room() {
             ))}
           </div>
         </Modal>
+      )}
+
+      {/* tier3 进场横幅：全屏顶部滑入，3s 自动消失 */}
+      {banner && (
+        <div className="entry-banner" role="status" key={`${banner.userId ?? banner.guestId ?? banner.name}_${banner.ts}`}>
+          <span className="entry-banner-text">
+            👑 {banner.levelBadge ? `${banner.levelBadge} ` : ""}
+            {banner.name} 驾到
+          </span>
+        </div>
       )}
 
       {reportOpen && (

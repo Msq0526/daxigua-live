@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Param,
   Post,
   Query,
   Req,
@@ -18,6 +19,12 @@ export class AdminController {
   @Get("stats")
   stats() {
     return this.admin.stats();
+  }
+
+  /** 主播收礼 Top 榜（gift_receive 按主播聚合），概览页专用 */
+  @Get("gift-stats")
+  giftStats(@Query("limit") limit?: string) {
+    return this.admin.giftStats(Math.min(Math.max(Number(limit ?? 10), 3), 50));
   }
 
   /** 用户总览（含余额/会员/房间数/状态），概览页专用 */
@@ -108,6 +115,12 @@ export class AdminController {
     return this.admin.listRooms();
   }
 
+  /** 大盘 V2：rooms_total/rooms_live/vod_count/录播状态/gift_total_sum/users_total */
+  @Get("overview-v2")
+  overviewV2() {
+    return this.admin.overviewV2();
+  }
+
   @Post("room-update")
   roomUpdate(
     @Req() req: AuthedRequest,
@@ -125,6 +138,28 @@ export class AdminController {
   @Post("room-ban")
   roomBan(@Req() req: AuthedRequest, @Body() body: { roomId: string; banned: boolean }) {
     return this.admin.adminRoomBan(body.roomId, body.banned, req.user!.sub);
+  }
+
+  /** 房间级录播开关（Worker 未启动时保存状态并提示） */
+  @Post("rooms/:id/record")
+  roomRecord(
+    @Req() req: AuthedRequest,
+    @Param("id") roomId: string,
+    @Body() body: { enable: boolean },
+  ) {
+    return this.admin.adminRoomRecord(roomId, body.enable === true, req.user!.sub);
+  }
+
+  /** 强推下播：踢流 + 复位 idle + 广播断流提示（未开播的房间返回冲突） */
+  @Post("rooms/:id/force-stop")
+  roomForceStop(@Req() req: AuthedRequest, @Param("id") roomId: string) {
+    return this.admin.adminRoomForceStop(roomId, req.user!.sub);
+  }
+
+  /** 房间在播列表：含 viewerCount / streamKey / recordEnabled（录播与强推治理） */
+  @Get("rooms-active")
+  roomsActive() {
+    return this.admin.listActiveRooms();
   }
 
   @Get("recordings")

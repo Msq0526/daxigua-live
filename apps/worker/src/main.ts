@@ -66,6 +66,12 @@ async function main(): Promise<void> {
   console.log(`StarLive worker started (queues: ${QUEUES.join(", ")})`);
 
   while (!shuttingDown) {
+    // Worker 心跳：admin 侧开录播时用它判断「Worker 是否在跑」
+    try {
+      await redis.set("worker:recording:last_seen", String(Date.now()));
+    } catch {
+      /* Redis 不可达时不影响主循环 */
+    }
     // BRPOP 阻塞消费，超时 5s 后继续循环（收到停机信号时至多等 5s 即退出）
     const res = await redis.brpop(...QUEUES, 5);
     if (!res) continue;

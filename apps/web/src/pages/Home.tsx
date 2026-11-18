@@ -120,7 +120,7 @@ const FEATURES = [
 ];
 
 export default function Home() {
-  const { user, hasUserPerm } = useAuth();
+  const { user, isSuperAdmin, hasUserPerm } = useAuth();
   const navigate = useNavigate();
   const [title, setTitle] = useState("");
   const [isPublic, setIsPublic] = useState(true);
@@ -180,6 +180,9 @@ export default function Home() {
               </Link>
               <Link className="btn btn-lg" to="/app" title="下载大西瓜直播 App">
                 📱 下载 App
+              </Link>
+              <Link className="btn btn-lg btn-ghost" to="/tv" title="电视频道（TVBox 直播源）">
+                📺 电视频道
               </Link>
               {oauth?.enabled && (
                 <a className="btn btn-lg btn-ghost" href="/api/auth/oauth-initiate?redirect=/">
@@ -249,8 +252,18 @@ export default function Home() {
         <div className="flex-col" style={{ gap: 16 }}>
         <LiveNow />
         <div className="grid grid-2">
-          {/* 无 broadcast 权限：创建直播间卡片换成申请卡片 */}
-          {!hasUserPerm("broadcast") ? (
+          {/* 超管是纯管理角色：不开播、不房主，开播表单不适用（持权限主播不受影响） */}
+          {isSuperAdmin ? (
+            <div className="card">
+              <h2>管理入口</h2>
+              <p className="muted small" style={{ margin: "10px 0 16px" }}>
+                管理员不开播、不管理个人房间，运营操作集中在管理后台。
+              </p>
+              <Link className="btn btn-primary" to="/admin" style={{ width: "100%" }}>
+                进入管理后台
+              </Link>
+            </div>
+          ) : !hasUserPerm("broadcast") ? (
             <BroadcastPermCard />
           ) : (
           <div className="card">
@@ -273,7 +286,7 @@ export default function Home() {
                   className="input"
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  placeholder="如：娱乐直播 / 免费直播"
+                  placeholder="如：娱乐直播 / 热门影视"
                 />
               </div>
               <div className="field">
@@ -331,17 +344,32 @@ export default function Home() {
               通过 OBS 推流到你的房间，与观众互动，赚取西瓜币收益。
             </p>
             <div className="quick-actions">
-              <Link className="quick-action" to="/dashboard">
-                <span className="qa-icon">📺</span>
-                我的房间
-              </Link>
+              {/* 我的房间：从 TopBar 瘦身移到首页 Dashboard 快捷区（超管不显示） */}
+              {!isSuperAdmin && (
+                <Link className="quick-action" to="/dashboard">
+                  <span className="qa-icon">📺</span>
+                  我的房间
+                </Link>
+              )}
               <Link className="quick-action" to="/recharge">
                 <span className="qa-icon">⭐</span>
                 充值西瓜币
               </Link>
-              <Link className="quick-action" to="/withdrawal">
-                <span className="qa-icon">💸</span>
-                提现
+              {/* 提现：仅非超管（超管无提现场景），超管换成管理后台入口 */}
+              {!isSuperAdmin ? (
+                <Link className="quick-action" to="/withdrawal">
+                  <span className="qa-icon">💸</span>
+                  提现
+                </Link>
+              ) : (
+                <Link className="quick-action" to="/admin">
+                  <span className="qa-icon">🛡️</span>
+                  管理后台
+                </Link>
+              )}
+              <Link className="quick-action" to="/profile">
+                <span className="qa-icon">👤</span>
+                个人中心
               </Link>
             </div>
           </div>

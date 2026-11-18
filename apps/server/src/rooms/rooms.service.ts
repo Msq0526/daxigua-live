@@ -133,8 +133,7 @@ export class RoomsService {
 
   async get(roomId: string, viewer: { userId?: string }, password?: string) {
     const room = await getRoom(roomId);
-    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
-    if (room.banned) throw new BizException(ErrorCode.ROOM_BANNED, "房间已被封禁", 403);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
 
     const isOwner = viewer.userId === room.ownerId;
 
@@ -155,6 +154,11 @@ export class RoomsService {
         }
       })(),
     ]);
+
+    // admin 可巡查任意房间：封禁房仅对 admin 放行（普通观众仍拒）
+    if (room.banned && !isAdmin) {
+      throw new BizException(ErrorCode.ROOM_BANNED, "房间已被封禁", 403);
+    }
 
     if (room.passwordHash && !isOwner && !isAdmin) {
       if (!password) {

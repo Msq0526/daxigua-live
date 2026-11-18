@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Route, Routes } from "react-router-dom";
 import AnnouncementModal from "./components/AnnouncementModal";
+import CustomerServiceWidget from "./components/CustomerServiceWidget";
 import Footer from "./components/Footer";
 import TopBar from "./components/TopBar";
 import { AuthProvider, useAuth } from "./context/AuthContext";
@@ -102,6 +103,7 @@ function Shell() {
   return (
     <>
       <TopBar />
+      <CustomerServiceWidget />
       <AnnouncementModal />
       <Suspense fallback={<Loading />}>
         <Routes>

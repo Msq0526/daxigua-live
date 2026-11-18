@@ -23,13 +23,22 @@ import {
   walletApi,
   watchHeartbeat,
   type DanmakuItem,
+  type EntryEffectTier,
   type GiftDef,
   type MicInfo,
+  type RoomEntryMessage,
   type RoomListItem,
   type VipStatus,
   type WatchDenyReason,
 } from "../api/client";
 import { absoluteUrl, normalizeMediaUrl, normalizeWhep, SOCKET_BASE } from "../config";
+import {
+  Animated,
+  Easing,
+  type StyleProp,
+  TextStyle,
+  ViewStyle,
+} from "react-native";
 import WhepPlayer from "../components/WhepPlayer";
 import PaywallOverlay from "../components/PaywallOverlay";
 
@@ -44,6 +53,31 @@ function fmtMMSS(total: number): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+/** 进场消息档位样式（tier0 灰字不进 map，走默认） */
+const TIER_BADGE: Record<Exclude<EntryEffectTier, 0>, string> = {
+  1: "🥈",
+  2: "✨",
+  3: "👑",
+};
+
+/** 按 effectTier 取进场字幕条的容器/文本样式；tier0 返回 null（灰字） */
+function entryStyles(tier: EntryEffectTier | undefined): {
+  box: ViewStyle;
+  text: TextStyle;
+  badge?: string;
+} | null {
+  switch (tier) {
+    case 1:
+      return { box: styles.entrySilver, text: styles.entrySilverText, badge: TIER_BADGE[1] };
+    case 2:
+      return { box: styles.entryGold, text: styles.entryGoldText, badge: TIER_BADGE[2] };
+    case 3:
+      return { box: styles.entryGold, text: styles.entryGoldText, badge: TIER_BADGE[3] };
+    default:
+      return null;
+  }
 }
 
 export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
@@ -61,11 +95,30 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const [trialLeft, setTrialLeft] = useState<number | null>(null);
   const [payBusy, setPayBusy] = useState(false);
   const [payMsg, setPayMsg] = useState("");
+  const [banner, setBanner] = useState<RoomEntryMessage | null>(null);
+  const bannerAnim = useRef(new Animated.Value(0)).current;
+  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const listRef = useRef<FlatList<DanmakuItem>>(null);
   const paywallRef = useRef<WatchDenyReason | null>(null);
   const vipRef = useRef<VipStatus | null>(null);
   vipRef.current = vip;
+
+  // tier3 顶部横幅：slide-down 进入，3s 后 state 移除（用 ref 持有最新 banner，避免重挂监听）
+  const bannerRef = useRef<((m: RoomEntryMessage) => void) | null>(null);
+  bannerRef.current = (m: RoomEntryMessage) => {
+    setBanner(m);
+    bannerAnim.setValue(0);
+    Animated.timing(bannerAnim, {
+      toValue: 1,
+      duration: 350,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+    if (bannerTimer.current) clearTimeout(bannerTimer.current);
+    bannerTimer.current = setTimeout(() => setBanner(null), 3000);
+  };
+  const showBanner = (m: RoomEntryMessage) => bannerRef.current?.(m);
 
   const load = useCallback(async () => {
     try {
@@ -169,6 +222,25 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket.on("danmaku", (m: DanmakuItem) => {
         setMessages((prev) => [...prev.slice(-199), m]);
       });
+      // 进场事件：合入弹幕流按 effectTier 渲染（无 effectTier 字段降级 tier0）
+      socket.on("room.entry", (m: RoomEntryMessage) => {
+        if (m.roomId && m.roomId !== roomId) return;
+        setMessages((prev) => [
+          ...prev.slice(-199),
+          {
+            id: `entry_${m.userId ?? m.guestId ?? m.name}_${m.ts}`,
+            name: m.name,
+            avatar: m.avatar,
+            content: "",
+            ts: m.ts,
+            entry: true,
+            effectTier: (m.effectTier ?? 0) as DanmakuItem["effectTier"],
+            level: m.level,
+            levelBadge: m.levelBadge,
+          },
+        ]);
+        if ((m.effectTier ?? 0) >= 3) showBanner(m);
+      });
       socket.on("gift", (m: { fromName: string; giftName: string; count: number }) => {
         setMessages((prev) => [
           ...prev.slice(-199),
@@ -196,6 +268,13 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socketRef.current = null;
     };
   }, [roomId]);
+
+  // 退出直播间清理横幅定时器
+  useEffect(() => {
+    return () => {
+      if (bannerTimer.current) clearTimeout(bannerTimer.current);
+    };
+  }, []);
 
   const sendDanmaku = async () => {
     const content = text.trim();
@@ -374,12 +453,28 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           {messages.length === 0 ? (
             <Text style={styles.empty}>还没有弹幕，发一条吧</Text>
           ) : (
-            messages.map((m) => (
-              <Text key={m.id} style={styles.msg}>
-                <Text style={styles.msgName}>{m.name}：</Text>
-                {m.content}
-              </Text>
-            ))
+            messages.map((m) => {
+              // 进场消息按 effectTier 渲染：0=灰字 1=银条 2=金条 3=金条+顶部横幅
+              const tier = m.entry ? (m.effectTier ?? 0) : undefined;
+              const es = m.entry ? entryStyles(tier) : null;
+              if (es) {
+                return (
+                  <View key={m.id} style={[styles.entryBar, es.box]}>
+                    <Text style={[styles.entryText, es.text]} numberOfLines={1}>
+                      {es.badge ? `${es.badge} ` : ""}
+                      {m.levelBadge ? `${m.levelBadge} ` : ""}
+                      {m.name} 进入直播间
+                    </Text>
+                  </View>
+                );
+              }
+              return (
+                <Text key={m.id} style={styles.msg}>
+                  <Text style={styles.msgName}>{m.name}：</Text>
+                  {m.content}
+                </Text>
+              );
+            })
           )}
         </View>
 
@@ -455,6 +550,34 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         ) : null}
       </ScrollView>
 
+      {/* tier3 进场横幅：顶部 slide-down，3s 后移除 */}
+      {banner ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.entryBannerWrap,
+            {
+              transform: [
+                {
+                  translateY: bannerAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [-80, 0],
+                  }),
+                },
+              ],
+              opacity: bannerAnim,
+            },
+          ]}
+        >
+          <View style={styles.entryBanner}>
+            <Text style={styles.entryBannerText}>
+              👑 {banner.levelBadge ? `${banner.levelBadge} ` : ""}
+              {banner.name} 进入直播间
+            </Text>
+          </View>
+        </Animated.View>
+      ) : null}
+
       {/* 输入栏 */}
       <View style={styles.bar}>
         <TextInput
@@ -485,6 +608,48 @@ const styles = StyleSheet.create({
   empty: { color: "#475569", fontSize: 12 },
   msg: { color: "#cbd5e1", fontSize: 13, marginBottom: 4 },
   msgName: { color: "#60a5fa" },
+  /* 进场特效：字幕条（tier1 银 / tier2·3 金） */
+  entryBar: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginBottom: 4,
+    borderWidth: 1,
+  },
+  entryText: { fontSize: 13, fontWeight: "600" },
+  entrySilver: {
+    backgroundColor: "#c0c0c022",
+    borderColor: "#c0c0c0aa",
+  },
+  entrySilverText: { color: "#e2e8f0" },
+  entryGold: {
+    backgroundColor: "#f59e0b33",
+    borderColor: "#f59e0b",
+  },
+  entryGoldText: { color: "#fbbf24" },
+  /* tier3 顶部横幅 */
+  entryBannerWrap: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    alignItems: "center",
+    zIndex: 50,
+    elevation: 50,
+  },
+  entryBanner: {
+    marginTop: 8,
+    marginHorizontal: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: "#f59e0b33",
+    borderWidth: 1,
+    borderColor: "#f59e0b",
+  },
+  entryBannerText: { color: "#fbbf24", fontSize: 16, fontWeight: "700" },
   micCard: { margin: 12, padding: 12, backgroundColor: "#141a24", borderRadius: 12 },
   micTitle: { color: "#e2e8f0", fontSize: 13, fontWeight: "600", marginBottom: 10 },
   micSeats: { flexDirection: "row", gap: 8 },

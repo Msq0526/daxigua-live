@@ -106,16 +106,27 @@ export function monthKey(now = Date.now()): string {
   return `${y}-${m}`;
 }
 
-/** 标识是否有效：
+/**
+ * 标识是否有效：
+ *   - 超管（admin）短路恒 true（等级拉满 VIP10，比数据行更可靠：行过期/被清也不影响）
  *   - 无行 / level=0 / 周期不匹配 → 失效（月切换丢标识）
  *   - 本月达标（achieved_at 落在当前周期，即首达或升级）→ 有效，无需续费判定
  *   - 续费月（achieved_at 早于当前周期）→ 需当月累计充值 ≥ 该级阈值（严格续费制）
+ *
+ * 注意：超管判定需要查库（resolveAdmin），因此本函数为 async；
+ * 传 skipAdminCheck=true（纯计算场景/单测）时跳过判定，保持同步语义。
  */
-export function isLevelActive(
+export async function isLevelActive(
   row: LevelStatusRow | null | undefined,
   levels: RechargeLevel[],
   now = Date.now(),
-): boolean {
+  skipAdminCheck = false,
+): Promise<boolean> {
+  if (!skipAdminCheck && row?.user_id) {
+    const { resolveAdmin } = await import("./admin");
+    const admin = await resolveAdmin(row.user_id);
+    if (admin.isSuperAdmin) return true;
+  }
   if (!row || row.level <= 0) return false;
   if (row.period_key !== monthKey(now)) return false;
   const lv = levelConfig(row.level, levels);
@@ -296,7 +307,7 @@ export async function syncUserLevel(userId: string): Promise<LevelStatusRow | nu
 export async function consumeFreeMic(userId: string): Promise<boolean> {
   const levels = await getRechargeLevels();
   const row = await getLevelRow(userId);
-  if (!row || !isLevelActive(row, levels)) return false;
+  if (!row || !(await isLevelActive(row, levels))) return false;
   const res = await exec(
     `UPDATE recharge_level_status
         SET free_mic_left = free_mic_left - 1, updated_at = ?
@@ -321,6 +332,25 @@ export interface LevelMe {
 
 /** GET /level/me */
 export async function getLevelMe(userId: string): Promise<LevelMe> {
+  const { resolveAdmin } = await import("./admin");
+  const admin = await resolveAdmin(userId);
+  // 超管短路：等级恒 VIP10 满血展示（与数据行解耦，行过期/清空不影响）
+  if (admin.isSuperAdmin) {
+    const levels = await getRechargeLevels();
+    const lv10 = levelConfig(10, levels);
+    return {
+      level: 10,
+      active: true,
+      badge: lv10?.badge ?? "👑",
+      color: lv10?.color ?? "#f43f5e",
+      freeMicLeft: lv10?.freeMicPerMonth ?? 95,
+      freeMicTotal: lv10?.freeMicPerMonth ?? 95,
+      periodKey: monthKey(),
+      totalRecharged: 0,
+      periodRecharge: 0,
+      nextLevel: null,
+    };
+  }
   const [bal, levels] = await Promise.all([
     q1<{ total_recharged: number | string }>("SELECT total_recharged FROM wallets WHERE user_id = ? LIMIT 1", [userId]),
     getRechargeLevels(),
@@ -328,7 +358,7 @@ export async function getLevelMe(userId: string): Promise<LevelMe> {
   const total = Number(bal?.total_recharged ?? 0);
   const row = await syncUserLevel(userId);
   const computed = levelFor(total, levels);
-  const active = isLevelActive(row, levels);
+  const active = await isLevelActive(row, levels);
   const cur = levelConfig(computed, levels);
   const next = levels.find((l) => l.level === computed + 1) ?? null;
 
@@ -346,13 +376,55 @@ export async function getLevelMe(userId: string): Promise<LevelMe> {
   };
 }
 
-/** 激活等级徽标（/auth/me 用）：未激活返回空串 */
+/** 激活等级徽标（/auth/me 用）：未激活返回空串；超管恒 VIP10 徽标 */
 export async function getActiveBadge(userId: string): Promise<string> {
+  const { resolveAdmin } = await import("./admin");
+  const admin = await resolveAdmin(userId);
   const levels = await getRechargeLevels();
+  if (admin.isSuperAdmin) {
+    return levelConfig(10, levels)?.badge ?? "👑";
+  }
   const row = await getLevelRow(userId);
-  if (!isLevelActive(row, levels)) return "";
+  if (!(await isLevelActive(row, levels, Date.now(), true))) return "";
   const lv = levelConfig(row!.level, levels);
   return lv?.badge ?? "";
+}
+
+/**
+ * 进场特效档位映射（room.entry.effectTier）：
+ *   0 = 普通（VIP1~2 / 未达标）  1 = 银色字幕条（VIP3~5）
+ *   2 = 金色字幕条 + 动画（VIP6~8）  3 = 全屏横幅 + 专属动画（VIP9~10）
+ */
+export function entryEffectTier(level: number): 0 | 1 | 2 | 3 {
+  if (level >= 9) return 3;
+  if (level >= 6) return 2;
+  if (level >= 3) return 1;
+  return 0;
+}
+
+/**
+ * 进场消息体（RealtimeGateway join 处调用）：
+ * admin（超管）恒按 VIP10 / 最高档渲染；普通用户按「已达标等级」取档位与徽标。
+ */
+export async function buildEntryEffect(
+  userId: string | undefined,
+): Promise<{ level: number; levelBadge: string; effectTier: 0 | 1 | 2 | 3 }> {
+  if (userId) {
+    const { resolveAdmin } = await import("./admin");
+    const admin = await resolveAdmin(userId);
+    if (admin.isSuperAdmin) {
+      const levels = await getRechargeLevels();
+      const lv10 = levelConfig(10, levels);
+      return { level: 10, levelBadge: lv10?.badge ?? "👑", effectTier: 3 };
+    }
+  }
+  const levels = await getRechargeLevels();
+  const row = userId ? await getLevelRow(userId) : null;
+  // 徽标只在标识有效时展示（与 getActiveBadge 同一判定）；档位按等级保留（失效只藏徽标不降特效）
+  const active = await isLevelActive(row, levels);
+  const level = row?.level ?? 0;
+  const badge = active ? (levelConfig(level, levels)?.badge ?? "") : "";
+  return { level, levelBadge: badge, effectTier: entryEffectTier(level) };
 }
 
 /** GET /level/config */

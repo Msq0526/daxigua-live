@@ -54,7 +54,7 @@ function EditRoomModal({ room, onClose, onSaved }: { room: AdminRoom; onClose: (
         <label>分类</label>
         <input
           className="input"
-          placeholder="如：娱乐直播 / 免费直播"
+          placeholder="如：娱乐直播 / 热门影视"
           value={category}
           onChange={(e) => setCategory(e.target.value)}
         />

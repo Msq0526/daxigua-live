@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import LiveThumb from "../components/LiveThumb";
 import CategoryTabs from "../components/CategoryTabs";
 import SearchBox from "../components/SearchBox";
+import { useAuth } from "../context/AuthContext";
 import { get } from "../lib/api";
 
 interface RoomItem {
@@ -92,6 +93,7 @@ function VodCardItem({ vod, rank }: { vod: VodHotItem; rank: number }) {
 }
 
 export default function LiveList() {
+  const { isAdmin, hasUserPerm } = useAuth();
   const [rooms, setRooms] = useState<RoomItem[]>([]);
   const [category, setCategory] = useState("");
   const [query, setQuery] = useState("");
@@ -159,6 +161,12 @@ export default function LiveList() {
               setQuery(v);
             }}
           />
+          {/* 免费直播（外部源）入口并入广场：仅管理员/持权限者可见 */}
+          {(isAdmin || hasUserPerm("external_source")) && (
+            <Link className="btn btn-sm" to="/external">
+              免费直播源管理
+            </Link>
+          )}
         </div>
       </div>
 

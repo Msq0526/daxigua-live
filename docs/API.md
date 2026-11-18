@@ -616,6 +616,46 @@
 { "provider": "epay", "config": { "pid": "...", "key": "...", "gateway": "..." } }
 ```
 
+### 12.8 admin 全权治理：录播 / 房间管控 / 大盘统计
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| POST | `/api/admin/rooms/:id/record` | 管理员 | 房间级录播开关 `{ enable: boolean }`，写 `rooms.record_enabled`；Worker 未启动时仍保存状态并返回提示 |
+| POST | `/api/admin/rooms/:id/force-stop` | 管理员 | 强推下播：踢流 + 复位 idle + 广播断流提示（未开播 409） |
+| GET | `/api/admin/rooms-active` | 管理员 | 在播房间列表（status='active'，含 viewerCount/streamKey/recordEnabled） |
+| GET | `/api/admin/overview-v2` | 管理员 | 大盘 V2：usersTotal/roomsTotal/roomsLive/vodCount/giftTotalSum/recordEnabledState |
+| GET | `/api/admin/gift-stats?limit=100` | 管理员 | 主播收礼 Top 榜（gift_receive 按主播聚合，总币数倒序，默认 100） |
+
+```jsonc
+// POST /api/admin/rooms/:id/record
+{ "enable": true }
+// 响应（Worker 未启动分支）
+{ "ok": true, "roomId": "room_x", "recordEnabled": true, "workerAlive": false,
+  "message": "录播 Worker 未启动，已保存开关状态" }
+
+// POST /api/admin/rooms/:id/force-stop
+{ "ok": true, "roomId": "room_x", "status": "idle", "streamKicked": true,
+  "message": "已强制下播，房间内观众将收到断流提示" }
+
+// GET /api/admin/gift-stats
+[ { "rank": 1, "userId": "u_x", "username": "主播名", "giftCount": 12, "totalCoins": 5000 } ]
+
+// GET /api/admin/overview-v2
+{ "usersTotal": 10, "roomsTotal": 8, "roomsLive": 0, "vodCount": 3, "giftTotalSum": 16,
+  "recordEnabledState": { "global": false, "rooms": [ { "roomId": "room_x", "title": "A", "status": "idle", "recordEnabled": false } ] } }
+```
+
+### 12.9 admin 观看权限（全权巡查）
+
+admin（超管）进任意直播间免全部限制：付费房免票、免费房免试看、私密房免密码、被封禁房放行。相关短路点：
+
+| 链路 | 位置 | 行为 |
+|---|---|---|
+| 房间详情 `GET /api/room/get` | `rooms.service.get` | `room.banned` 仅对 admin 放行 |
+| 观看心跳 `POST /api/watch/heartbeat` | `vip.service.heartbeat` | admin → `mode=owner` 免计费/免试看 |
+| WS 加入 `join_room` | `realtime.gateway.handleJoinRoom` | banned/密码房 admin 放行 |
+| 进场特效 `room.entry` | 同网关 | admin 恒 VIP10 👑 / tier 3 最高档 |
+
 ---
 
 ## 13. 系统公开信息 `/api/system`

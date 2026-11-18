@@ -9,12 +9,13 @@ import {
 } from "@nestjs/websockets";
 import { createHash } from "crypto";
 import { Server, Socket } from "socket.io";
-import type { JoinRoomPayload } from "@starlive/shared";
-import { WS_EVENTS } from "@starlive/shared";
 import { config } from "../config/config";
-import { EVT, eventBus } from "../common/event-bus";
+import { EVT, eventBus, publishEvent } from "../common/event-bus";
 import { verifyJwt } from "../common/jwt";
+import { buildEntryEffect } from "../common/level-store";
 import { getRoom } from "../common/room-store";
+import { getUserById } from "../common/user-store";
+import { WS_EVENTS, type JoinRoomPayload, type RoomEntryMessage } from "@starlive/shared";
 
 function roomKey(roomId: string): string {
   return `room:${roomId}`;
@@ -91,18 +92,26 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     @MessageBody() payload: JoinRoomPayload,
   ): Promise<void> {
     const room = await getRoom(payload.roomId);
-    if (!room || room.banned) {
+    if (!room) {
       client.emit("join_denied", { roomId: payload.roomId, reason: "unavailable" });
       return;
     }
-    // 私密房间：校验密码（房主豁免）
+    const userId = await resolveUserId(client);
+    // admin 可进入任意直播间巡查（含被封禁房间）
+    const { resolveAdmin } = await import("../common/admin");
+    const admin = userId ? await resolveAdmin(userId) : null;
+    const isAdmin = !!admin && admin.isSuperAdmin;
+    if (room.banned && !isAdmin) {
+      client.emit("join_denied", { roomId: payload.roomId, reason: "unavailable" });
+      return;
+    }
+    // 私密房间：校验密码（房主/admin 豁免）
     if (room.passwordHash) {
-      const userId = await resolveUserId(client);
       const isOwner = userId !== undefined && userId === room.ownerId;
       const passwordOk =
         typeof payload.password === "string" &&
         hashPassword(payload.password) === room.passwordHash;
-      if (!isOwner && !passwordOk) {
+      if (!isOwner && !isAdmin && !passwordOk) {
         client.emit("join_denied", { roomId: payload.roomId, reason: "password" });
         return;
       }
@@ -114,6 +123,21 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
     client.join(roomKey(payload.roomId));
     client.data.roomId = payload.roomId;
+
+    // 进场提示广播：登录用户携带等级/进场特效档位（admin 恒 VIP10 最高档）
+    if (userId) {
+      const user = await getUserById(userId);
+      const effect = await buildEntryEffect(userId);
+      const msg: RoomEntryMessage = {
+        roomId: payload.roomId,
+        userId,
+        name: user?.name ?? user?.username ?? userId,
+        avatar: user?.avatarUrl,
+        ...effect,
+        ts: Date.now(),
+      };
+      publishEvent(EVT.ROOM_ENTRY, msg);
+    }
   }
 
   @SubscribeMessage(WS_EVENTS.LEAVE_ROOM)

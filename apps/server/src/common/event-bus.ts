@@ -8,6 +8,7 @@ import type {
   PresenceMessage,
   RedpacketClaimedMessage,
   RedpacketMessage,
+  RoomEntryMessage,
   RoomStatusMessage,
 } from "@starlive/shared";
 import { WS_EVENTS } from "@starlive/shared";
@@ -15,6 +16,7 @@ import { WS_EVENTS } from "@starlive/shared";
 export const EVT = {
   DANMAKU: WS_EVENTS.DANMAKU,
   GIFT: WS_EVENTS.GIFT,
+  ROOM_ENTRY: WS_EVENTS.ROOM_ENTRY,
   PRESENCE: WS_EVENTS.PRESENCE,
   ROOM_STATUS: WS_EVENTS.ROOM_STATUS,
   REDPACKET_CREATED: WS_EVENTS.REDPACKET_CREATED,
@@ -30,6 +32,7 @@ export const EVT = {
 export interface EventPayloads {
   [EVT.DANMAKU]: DanmakuMessage;
   [EVT.GIFT]: GiftMessage;
+  [EVT.ROOM_ENTRY]: RoomEntryMessage;
   [EVT.PRESENCE]: PresenceMessage;
   [EVT.ROOM_STATUS]: RoomStatusMessage;
   [EVT.REDPACKET_CREATED]: RedpacketMessage;

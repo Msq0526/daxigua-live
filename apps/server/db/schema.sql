@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS rooms (
   playback_url  VARCHAR(512) DEFAULT NULL,
   provider      VARCHAR(32)  NOT NULL DEFAULT 'selfhosted',
   banned        TINYINT(1)   NOT NULL DEFAULT 0,
+  record_enabled TINYINT(1)  NOT NULL DEFAULT 0 COMMENT '房间级录播开关（admin 接口/Worker 读取）',
   created_at    BIGINT       NOT NULL,
   updated_at    BIGINT       NOT NULL,
   PRIMARY KEY (id),
