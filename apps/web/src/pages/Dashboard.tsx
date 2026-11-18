@@ -24,7 +24,7 @@ interface RoomDetail {
   tags?: string[];
 }
 
-const CATEGORY_OPTIONS = ["娱乐直播", "热门影视"];
+const CATEGORY_OPTIONS = ["娱乐直播", "热门直播", "精彩直播"];
 
 interface Earnings {
   days: number;

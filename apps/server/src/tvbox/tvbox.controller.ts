@@ -150,4 +150,18 @@ export class TvboxController {
     });
     return r;
   }
+
+  /** 批量删除订阅（勾选多条一次删）：body {ids:[]}，级联删各自生成的频道房，审计一条 */
+  @Delete("subs/batch")
+  @UseGuards(RequireAdminGuard)
+  async deleteSubsBatch(@Req() req: AuthedRequest, @Body() body: { ids: string[] }) {
+    const ids = Array.isArray(body?.ids) ? body.ids : [];
+    const r = await this.tvbox.deleteSubsBatch(ids);
+    await writeAdminAuditLog("tvbox.sub_delete_batch", req.user!.sub, {
+      ids: (ids as string[]).map((s) => String(s ?? "").trim()).filter(Boolean),
+      removed: r.removed,
+      removedRooms: r.removedRooms,
+    });
+    return r;
+  }
 }

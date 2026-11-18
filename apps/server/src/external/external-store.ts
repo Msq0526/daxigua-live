@@ -80,6 +80,34 @@ export async function setExternalSourceStatus(
   await exec(`UPDATE external_sources SET status = ? WHERE id = ?`, [status, id]);
 }
 
+/** 更新源地址（拉流地址变更后由 service 重启拉流） */
+export async function updateExternalSource(
+  id: string,
+  patch: { sourceUrl?: string },
+): Promise<ExternalSource | null> {
+  const cur = await getExternalSource(id);
+  if (!cur) return null;
+  await exec("UPDATE external_sources SET source_url = ? WHERE id = ?", [
+    patch.sourceUrl ?? cur.sourceUrl,
+    id,
+  ]);
+  return getExternalSource(id);
+}
+
+/** 删除源行（service 先 kill ffmpeg + 删 redirect 房间） */
+export async function deleteExternalSource(id: string): Promise<boolean> {
+  const res = await exec("DELETE FROM external_sources WHERE id = ?", [id]);
+  return res.affectedRows > 0;
+}
+
+/** 批量删除源行（service 先逐个 kill ffmpeg + 批量删 redirect 房间） */
+export async function deleteExternalSources(ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const ph = ids.map(() => "?").join(",");
+  const res = await exec(`DELETE FROM external_sources WHERE id IN (${ph})`, ids);
+  return res.affectedRows ?? 0;
+}
+
 /** 重启后内存里的 ffmpeg pid 已丢失：把 DB 里的 pulling 全部诚实地标为 stopped；返回被复位行的 roomId 供房间状态同步 */
 export async function resetPullingToStopped(): Promise<string[]> {
   const rows = await q<Row>(`SELECT ${COLS} FROM external_sources WHERE status = 'pulling'`);

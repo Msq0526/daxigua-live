@@ -49,6 +49,16 @@ export const config = {
   ffmpegPath: env("FFMPEG_PATH", "ffmpeg"),
   recordingDir: env("RECORDING_DIR", "./recordings"),
 
+  // ── redirect 房死链健康检查（room-health）──────────────
+  // 定时探测 redirect 房 playback_url；连续 2 次不可达标记 last_check_failed=1（广场不返回）
+  roomHealthEnabled: env("ROOM_HEALTH_ENABLED", "true") === "true",
+  // 探测轮询间隔（毫秒），默认 10 分钟
+  roomHealthIntervalMs: envInt("ROOM_HEALTH_INTERVAL_MS", 600_000),
+  // 单条探测超时（毫秒）
+  roomHealthTimeoutMs: envInt("ROOM_HEALTH_TIMEOUT_MS", 5000),
+  // 首轮/每轮并发数
+  roomHealthConcurrency: envInt("ROOM_HEALTH_CONCURRENCY", 10),
+
   epayPid: env("EPAY_PID", ""),
   epayKey: env("EPAY_KEY", ""),
   epayGateway: env("EPAY_GATEWAY", ""),

@@ -1,21 +1,27 @@
 import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { ErrorCode } from "@starlive/shared";
-import { genId } from "../common/audit";
+import { genId, writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
 import { config } from "../config/config";
 import {
   createRedirectRoom,
+  deleteRoom,
+  deleteRoomsBatch,
   getRoom,
+  setRoomField,
   setRoomStatus,
 } from "../common/room-store";
 import {
   createExternalSource,
+  deleteExternalSource,
+  deleteExternalSources,
   getExternalSource,
   listAllExternalSources,
   listExternalSources,
   resetPullingToStopped,
   setExternalSourceStatus,
+  updateExternalSource,
   type ExternalSource,
 } from "./external-store";
 
@@ -150,6 +156,94 @@ export class ExternalService implements OnModuleInit {
     return { ...source, status: "stopped" };
   }
 
+  /** 编辑源（名称→redirect 房间标题；地址→重新拉流）：合并页直播编辑单次提交 */
+  async update(
+    id: string,
+    actorId: string,
+    input: { name?: string; sourceUrl?: string },
+  ): Promise<ExternalSource & { playbackUrl: string; whepUrl?: string }> {
+    const source = await getExternalSource(id);
+    if (!source) throw new BizException(ErrorCode.NOT_FOUND, "源不存在");
+    await this.requireOwnerOrAdmin(source.createdBy, actorId);
+
+    const name = (input?.name ?? "").trim();
+    if (input?.name !== undefined && (!name || name.length > 120)) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "源名称必填且 ≤120 字");
+    }
+    const sourceUrl = (input?.sourceUrl ?? "").trim();
+    if (input?.sourceUrl !== undefined) {
+      if (!/^(https?|rtmps?):\/\//i.test(sourceUrl) || sourceUrl.length > 512) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址必须以 http(s):// 或 rtmp(s):// 开头且 ≤512 字");
+      }
+    }
+
+    if (name) await setRoomField(source.roomId, "title", name).catch(() => undefined);
+    let updated = source;
+    if (sourceUrl) {
+      this.killProc(id);
+      updated = (await updateExternalSource(id, { sourceUrl })) ?? source;
+      // 重新拉流：仅当原状态为 pulling（用户主动停止的不自动重启）
+      if (source.status === "pulling") {
+        this.startPull(id, sourceUrl, source.roomId);
+      }
+    }
+    return { ...updated, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
+  }
+
+  /** 删除源：kill ffmpeg → 删 redirect 房间 → 删源行（合并页点播/直播统一删除用），写审计日志 */
+  async remove(id: string, actorId: string): Promise<{ ok: true; removedRooms: number }> {
+    const source = await getExternalSource(id);
+    if (!source) throw new BizException(ErrorCode.NOT_FOUND, "源不存在");
+    await this.requireOwnerOrAdmin(source.createdBy, actorId);
+
+    this.killProc(id);
+    await deleteRoom(source.roomId).catch(() => undefined);
+    await deleteExternalSource(id);
+    await writeAdminAuditLog("external.source_delete", actorId, {
+      id,
+      roomId: source.roomId,
+      sourceUrl: source.sourceUrl,
+    }).catch(() => undefined);
+    return { ok: true, removedRooms: 1 };
+  }
+
+  /**
+   * 批量删除源：逐个 kill ffmpeg → 批量删 redirect 房间 → 批量删源行，写一条审计日志。
+   * 语义与单个删除一致；不存在的 id 静默跳过（前端勾选后批量提交，部分已删不阻断）。
+   */
+  async removeBatch(
+    ids: string[],
+    actorId: string,
+  ): Promise<{ ok: true; removed: number; removedRooms: number }> {
+    const uniq = [...new Set((ids ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
+    if (uniq.length === 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "请选择要删除的直播源");
+    }
+    if (uniq.length > 200) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "单次最多删除 200 个直播源");
+    }
+    // 逐个校验存在+权限（权限口径与单个删除一致：创建者或管理员）
+    const found: ExternalSource[] = [];
+    for (const id of uniq) {
+      const source = await getExternalSource(id);
+      if (!source) continue;
+      await this.requireOwnerOrAdmin(source.createdBy, actorId);
+      found.push(source);
+    }
+
+    for (const source of found) this.killProc(source.id);
+    const roomIds = found.map((s) => s.roomId);
+    await deleteRoomsBatch(roomIds);
+    await deleteExternalSources(found.map((s) => s.id));
+
+    await writeAdminAuditLog("external.source_delete_batch", actorId, {
+      ids: found.map((s) => s.id),
+      count: found.length,
+      removedRooms: roomIds.length,
+    }).catch(() => undefined);
+    return { ok: true, removed: found.length, removedRooms: roomIds.length };
+  }
+
   /** 启动 ffmpeg 拉流：外部源 -> 转 FLV 推回本机 MediaMTX 的 ext_<id> 路径；起流即置房间 live */
   private startPull(id: string, sourceUrl: string, roomId?: string): void {
     const target = `rtmp://127.0.0.1:1935/${svcName(id)}`;
@@ -187,9 +281,11 @@ export class ExternalService implements OnModuleInit {
       );
     });
     proc.on("close", (code) => {
-      // had===false 说明 job 已被 stop() 主动从 procs 移除并设 stopped，不再覆盖
+      // had===false 说明 job 已被 stop()/remove() 主动从 procs 移除并处理，不再覆盖
       const had = this.procs.delete(id);
       if (!had) return;
+      // 拉流退出/失败即「下线自动关房」：源置 error + redirect 房间立即置 idle
+      // （广场对 normal 房只显示 active，下线房随即从「娱乐直播」消失；Reconciler 仍有对账兜底）
       void setExternalSourceStatus(id, "error").then(() => {
         if (roomId) void setRoomStatus(roomId, "idle").catch(() => undefined);
         this.logger.warn(

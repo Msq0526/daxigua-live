@@ -88,6 +88,28 @@ export class RoomsController {
     });
   }
 
+  /**
+   * 广场四标签聚合（用户拍板）：全部/娱乐直播/热门直播/精彩直播。
+   *   tab=all           所有直播房间（normal active 排最前）
+   *   tab=entertainment 普通用户开播房（room_type=normal 且 active）
+   *   tab=hot           观看数 top50 降序
+   *   tab=wonderful     redirect 房（TVBox 订阅/外部源），DB 分页每页 50
+   * 返回 { rooms, hasMore }。搜索走 /room/list?q=（本接口不含 q 参数）。
+   */
+  @Get("plaza")
+  @UseGuards(OptionalAuthGuard)
+  plaza(
+    @Query("tab") tab?: string,
+    @Query("page") page?: string,
+    @Query("pageSize") pageSize?: string,
+  ) {
+    return this.rooms.plaza({
+      tab,
+      page: page ? Number(page) : undefined,
+      pageSize: pageSize ? Number(pageSize) : undefined,
+    });
+  }
+
   @Post("update")
   @UseGuards(AuthGuard)
   update(

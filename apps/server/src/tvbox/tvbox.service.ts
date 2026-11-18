@@ -273,6 +273,35 @@ export class TvboxService {
     return { ok: true, removedRooms: roomIds.length };
   }
 
+  /**
+   * 批量删除订阅：合并页订阅 tab 勾选多条后一次提交。
+   * 不存在的 id 跳过；TVBox 频道房是直连源（无 ffmpeg 进程），直接级联删房+删映射+删订阅行。
+   */
+  async deleteSubsBatch(
+    ids: string[],
+  ): Promise<{ ok: true; removed: number; removedRooms: number }> {
+    const uniq = [...new Set((ids ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
+    if (uniq.length === 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "请选择要删除的订阅");
+    }
+    if (uniq.length > 100) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "单次最多删除 100 个订阅");
+    }
+    let removedRooms = 0;
+    let removed = 0;
+    for (const id of uniq) {
+      const sub = await getTvboxSub(id);
+      if (!sub) continue; // 已删/不存在：跳过不阻断
+      const roomIds = await listSubRoomIds(id);
+      await deleteSubRooms(id);
+      await deleteRoomsBatch(roomIds);
+      await deleteTvboxSub(id);
+      removed += 1;
+      removedRooms += roomIds.length;
+    }
+    return { ok: true, removed, removedRooms };
+  }
+
   /** 把订阅生成的房间批量置为 live（源可达时手动/定时刷新用）；当前摄入默认 idle，观看时由播放器直连源 */
   async setSubRoomsStatus(subId: string, status: "idle" | "active"): Promise<number> {
     const roomIds = await listSubRoomIds(subId);

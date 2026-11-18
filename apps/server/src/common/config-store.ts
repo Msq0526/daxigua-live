@@ -25,8 +25,8 @@ const DEFAULT_CONFIG: Record<string, string> = {
   customer_service_hours: "9:00-24:00",
 };
 
-/** 预定义直播间分区（写进 system_config k='config' 的 categories 键） */
-export const DEFAULT_CATEGORIES = ["游戏", "娱乐", "聊天", "音乐", "教育", "体育"];
+/** 预定义直播间分区（写进 system_config k='config' 的 categories 键；广场四标签见 /room/plaza） */
+export const DEFAULT_CATEGORIES = ["娱乐直播", "热门直播", "精彩直播"];
 
 export function defaultConfig(): Record<string, string> {
   return { ...DEFAULT_CONFIG };

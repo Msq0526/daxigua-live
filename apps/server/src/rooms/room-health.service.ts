@@ -1,0 +1,191 @@
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
+import {
+  getRoomCheckFailed,
+  listRedirectRoomUrls,
+  setRoomCheckFailed,
+} from "../common/room-store";
+import { writeAdminAuditLog } from "../common/audit";
+import { config } from "../config/config";
+
+/** 浏览器 UA：部分源站对无 UA/脚本 UA 直接断连，探测必须伪装真实浏览器 */
+export const PROBE_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+export interface HealthRoundStats {
+  total: number;
+  probed: number;
+  alive: number;
+  dead: number;
+  markedDead: number;
+  recovered: number;
+}
+
+/**
+ * 单条 URL 探测：GET + 浏览器 UA + 超时 + 跟随 ≤3 跳；读到响应头即判定，不下载 body。
+ * 用 GET 而非 HEAD：不少 m3u8 源站对 HEAD 返回 405。2xx 可达；4xx/5xx/超时/连接错误均不可达。
+ */
+export async function probeUrlOnce(url: string, timeoutMs: number): Promise<boolean> {
+  for (let redirectLeft = 3; redirectLeft >= 0; redirectLeft--) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        redirect: "manual",
+        signal: ctrl.signal,
+        headers: { "User-Agent": PROBE_UA, Accept: "*/*" },
+      });
+      // 只看状态码判定可达，不下载 body（m3u8 虽小但视频类直链可能很大）
+      void res.body?.cancel().catch(() => undefined);
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (loc && redirectLeft > 0) {
+          try {
+            url = new URL(loc, url).toString();
+            continue;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }
+      return res.status >= 200 && res.status < 300;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return false;
+}
+
+/**
+ * 死链健康检查服务：定时批量探测 redirect 房 playback_url（Interval 默认 10 分钟，可配置）。
+ * 连续 2 次不可达 → rooms.last_check_failed=1（/room/list 对该类房不返回，不能看的不展示）；
+ * 连续失败后任一轮恢复可达 → 清标记。
+ *
+ * 「连续 2 次」的表达：DB 单列 last_check_failed + 进程内挂起表 pendingFail——
+ * 未标记房第一次失败 → 挂起（pendingFail+1）；挂起房再失败 → 落标记；
+ * 标记房成功 → 清标记。挂起表是进程态，重启后从 0 重新累计（无害：只延迟一轮落标记）。
+ */
+@Injectable()
+export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(RoomHealthService.name);
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  /** 进程内挂起表：roomId → 已连续失败次数 */
+  private readonly pendingFail = new Map<string, number>();
+  /** 最近一轮统计（启动首轮完成后有值） */
+  lastStats: (HealthRoundStats & { trigger: string; finishedAt: number; durationMs: number }) | null =
+    null;
+
+  async onModuleInit(): Promise<void> {
+    if (!config.roomHealthEnabled) {
+      this.logger.log("room-health 已禁用（ROOM_HEALTH_ENABLED=false）");
+      return;
+    }
+    // 首轮全量探测立即后台执行（501 房并发 10 约 3~5 分钟，不阻塞启动）
+    void this.runRound("startup").catch((e: unknown) => {
+      this.logger.error(`首轮探测失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+    this.timer = setInterval(() => void this.runRound("interval"), config.roomHealthIntervalMs);
+    // 不持有事件循环：进程可正常退出
+    this.timer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  async runRound(
+    trigger: "startup" | "interval" | "manual" = "manual",
+  ): Promise<HealthRoundStats> {
+    if (this.running) {
+      // 上一轮未结束（首轮 501 房要几分钟）则跳过本轮，避免叠加探测
+      this.logger.warn("上一轮探测未结束，跳过本轮");
+      return { total: 0, probed: 0, alive: 0, dead: 0, markedDead: 0, recovered: 0 };
+    }
+    this.running = true;
+    const startedAt = Date.now();
+    try {
+      const rooms = await listRedirectRoomUrls();
+      const stats: HealthRoundStats = {
+        total: rooms.length,
+        probed: 0,
+        alive: 0,
+        dead: 0,
+        markedDead: 0,
+        recovered: 0,
+      };
+
+      const processRoom = async (roomId: string, url: string | null): Promise<void> => {
+        const wasMarked = await getRoomCheckFailed(roomId);
+        let ok: boolean;
+        if (url) {
+          stats.probed += 1;
+          ok = await probeUrlOnce(url, config.roomHealthTimeoutMs);
+        } else {
+          // 无播放地址：直接视为不可达，不消耗网络探测
+          ok = false;
+        }
+        if (ok) {
+          stats.alive += 1;
+          this.pendingFail.delete(roomId);
+          if (wasMarked) {
+            stats.recovered += 1;
+            await setRoomCheckFailed(roomId, false);
+          }
+          return;
+        }
+        stats.dead += 1;
+        if (wasMarked) return; // 持续失败：保持标记不重写
+        const prev = this.pendingFail.get(roomId) ?? 0;
+        if (prev + 1 >= 2) {
+          stats.markedDead += 1;
+          await setRoomCheckFailed(roomId, true);
+          this.pendingFail.delete(roomId);
+        } else {
+          this.pendingFail.set(roomId, prev + 1);
+        }
+      };
+
+      // 并发窗口（默认 10）
+      const concurrency = Math.max(1, config.roomHealthConcurrency);
+      for (let i = 0; i < rooms.length; i += concurrency) {
+        const batch = rooms.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map((r) =>
+            processRoom(r.id, r.playbackUrl).catch((e: unknown) => {
+              this.logger.warn(
+                `[${r.id}] 探测异常: ${e instanceof Error ? e.message : String(e)}`,
+              );
+            }),
+          ),
+        );
+      }
+
+      const durationMs = Date.now() - startedAt;
+      this.lastStats = { ...stats, trigger, finishedAt: Date.now(), durationMs };
+      this.logger.log(
+        `探测完成(${trigger}) 总=${stats.total} 探测=${stats.probed} 活=${stats.alive} ` +
+          `死=${stats.dead} 新标记=${stats.markedDead} 恢复=${stats.recovered} ` +
+          `挂起=${this.pendingFail.size} 耗时=${(durationMs / 1000).toFixed(1)}s`,
+      );
+      // 探测结果写审计（system 触发），后台审计日志可见每轮健康状态
+      await writeAdminAuditLog("room_health_round", "system", {
+        trigger,
+        ...stats,
+        durationMs,
+      }).catch(() => undefined);
+      return stats;
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** admin 手动立即触发一轮 */
+  async triggerNow(): Promise<HealthRoundStats> {
+    return this.runRound("manual");
+  }
+}

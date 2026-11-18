@@ -21,28 +21,32 @@ interface LiveRoom {
 /** 正在直播区块：有开播房间时才渲染 */
 function LiveNow() {
   const [rooms, setRooms] = useState<LiveRoom[]>([]);
-  const [category, setCategory] = useState("");
+  const [tab, setTab] = useState("");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    const params = new URLSearchParams();
-    if (category) params.set("category", category);
-    if (query) params.set("q", query);
-    const qs = params.toString();
-    get<LiveRoom[]>(`/room/list${qs ? `?${qs}` : ""}`)
-      .then((r) => {
+    // 搜索词非空走 /room/list?q=（plaza 契约无 q）；否则广场四标签 tab 映射 /room/plaza
+    const loadPreview = query
+      ? get<LiveRoom[]>(`/room/list?q=${encodeURIComponent(query)}`).then((r) =>
+          Array.isArray(r) ? r : [],
+        )
+      : get<{ rooms: LiveRoom[] }>(`/room/plaza?tab=${tab || ""}&page=1&pageSize=50`).then((r) =>
+          Array.isArray(r) ? r : (r?.rooms ?? []),
+        );
+    loadPreview
+      .then((list) => {
         if (!alive) return;
-        setRooms(r.filter((x) => x.status === "active").slice(0, 6));
+        setRooms(list.filter((x) => x.status === "active").slice(0, 6));
         setLoading(false);
       })
       .catch(() => alive && setLoading(false));
     return () => {
       alive = false;
     };
-  }, [category, query]);
+  }, [tab, query]);
 
   return (
     <div>
@@ -61,7 +65,7 @@ function LiveNow() {
           />
         </div>
         <div style={{ flex: 2, minWidth: 260 }}>
-          <CategoryTabs value={category} onChange={setCategory} />
+          <CategoryTabs value={tab} onChange={setTab} />
         </div>
       </div>
 
@@ -78,7 +82,7 @@ function LiveNow() {
       ) : rooms.length === 0 ? (
         <div className="empty" style={{ padding: "32px 0" }}>
           <p style={{ margin: 0 }}>
-            {query || category ? "没有匹配的直播间" : "暂时没有正在进行的直播"}
+            {query || tab ? "没有匹配的直播间" : "暂时没有正在进行的直播"}
           </p>
         </div>
       ) : (
@@ -286,7 +290,7 @@ export default function Home() {
                   className="input"
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  placeholder="如：娱乐直播 / 热门影视"
+                  placeholder="如：娱乐直播 / 热门直播 / 精彩直播"
                 />
               </div>
               <div className="field">

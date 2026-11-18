@@ -217,6 +217,45 @@ export const roomApi = {
     ),
 };
 
+/* ---------------- 广场（四标签聚合，对齐 Web 端） ---------------- */
+
+/** 广场标签：全部 / 娱乐直播 / 热门直播 / 精彩直播（与 Web 一致） */
+export type PlazaTab = "all" | "entertainment" | "hot" | "wonderful";
+
+export interface PlazaRoom extends RoomListItem {}
+
+export interface PlazaPage {
+  /** 本页房间；watchTop50/all/entertainment 一次拉全量，wonderful 按 page 返回对应页 */
+  rooms: PlazaRoom[];
+  /** wonderful 分页用：是否还有下一页 */
+  hasMore: boolean;
+}
+
+export type PlazaTabParam = PlazaTab | "";
+
+/**
+ * 广场聚合接口 /room/plaza?tab=&page=&pageSize=
+ * - all            所有房（娱乐直播排最前）
+ * - entertainment  normal active 房
+ * - hot            观看数 top50 降序
+ * - wonderful      redirect 房，分页每页 50
+ * 服务端未上线时由调用方降级（ListScreen 兜底走 /room/list 派生同口径数据）。
+ */
+export const plazaApi = {
+  page: async (tab: PlazaTabParam, page = 1, pageSize = 50): Promise<PlazaPage> => {
+    const sp = new URLSearchParams();
+    if (tab) sp.set("tab", tab);
+    sp.set("page", String(page));
+    sp.set("pageSize", String(pageSize));
+    const data = await api.get<PlazaPage | PlazaRoom[]>(`/room/plaza?${sp.toString()}`);
+    // 兼容两种实现：{rooms, hasMore} 包装体 / 直接返回数组（按 pageSize 推断 hasMore）
+    if (Array.isArray(data)) {
+      return { rooms: data, hasMore: data.length >= pageSize };
+    }
+    return { rooms: data?.rooms ?? [], hasMore: Boolean(data?.hasMore) };
+  },
+};
+
 /** 进场特效档位（服务端按充值等级映射：0 普通 / 1 银 / 2 金 / 3 金条+横幅，admin 恒 3） */
 export type EntryEffectTier = 0 | 1 | 2 | 3;
 

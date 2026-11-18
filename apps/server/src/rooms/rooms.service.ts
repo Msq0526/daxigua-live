@@ -18,6 +18,7 @@ import {
   setRoomField,
   setRoomStatus,
   updateRoomStream,
+  type RoomListRow,
 } from "../common/room-store";
 import {
   addFollow,
@@ -240,9 +241,23 @@ export class RoomsService {
       publicOnly: !opts.mine,
     });
 
+    return this.enrich(rows, opts.mine ? "mine" : "list");
+  }
+
+  /**
+   * 房间行 → 列表卡片：推流状态并发刷新（各带 5s 内存缓存）+ 在线人数一次 pipeline 批量取，
+   * 活跃混流播放地址切换。mode="mine" 时不做「公开或 active」可见性过滤（本人视角全量）。
+   */
+  private async enrich(
+    rows: RoomListRow[],
+    mode: "list" | "mine" = "list",
+  ) {
     const rooms = rows
-      .filter((rm) => !rm.banned && (opts.mine || rm.isPublic || rm.status === "active"))
-      .map((rm) => ({ ...rm, _roomId: rm.id }));
+      .filter((rm) => !rm.banned && (mode === "mine" || rm.isPublic || rm.status === "active"))
+      // 死链健康检查：redirect 房连续 2 次探测不可达（checkFailed）对外不返回——不能看的不展示
+      // （mine=房主自己的管理列表不过滤）
+      .filter((rm) => mode === "mine" || !(rm.roomType === "redirect" && rm.checkFailed))
+      .map((rm) => ({ ...rm, _roomId: rm.id as string }));
 
     // 推流状态并发刷新（各自带 5s 内存缓存）+ 在线人数一次 pipeline 批量取
     const [countsMap] = await Promise.all([
@@ -252,7 +267,7 @@ export class RoomsService {
           .filter((rm) => rm.streamId && rm.status === "active")
           .map(async (rm) => {
             try {
-              rm.status = (await this.stream.getStream(rm.streamId!, rm.provider)).status;
+              rm.status = (await this.stream.getStream(rm.streamId!, rm.provider!)).status;
               if (rm.status !== "active") {
                 await setRoomStatus(rm._roomId, rm.status as "idle" | "active");
               }
@@ -269,11 +284,72 @@ export class RoomsService {
       const mixOn = rm.status === "active" && this.mix.hasActiveMix(_roomId);
       return {
         ...rest,
-        whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId),
+        whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId as string),
         ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
         ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
       };
     });
+  }
+
+  /**
+   * 广场四标签聚合（用户拍板）：GET /room/plaza?tab=&page=&pageSize=
+   *   all           所有直播房间（normal active 排最前，其余随后；含 redirect 房）
+   *   entertainment 普通用户开播房（room_type=normal 且 status=active）
+   *   hot           全部直播房间按观看数 top50 降序（仅展示 50 个）
+   *   wonderful     redirect 房（TVBox 订阅/外部推广源），分页每页 50
+   * 返回 { rooms, hasMore }；tab 缺省视为 all。搜索（q）不走本接口（前端走 /room/list?q=）。
+   */
+  async plaza(opts: { tab?: string; page?: number; pageSize?: number }) {
+    const tab = opts.tab || "all";
+    const pageSize = Math.min(Math.max(opts.pageSize ?? 50, 1), 100);
+    const page = Math.max(opts.page ?? 1, 1);
+    const offset = (page - 1) * pageSize;
+
+    switch (tab) {
+      case "entertainment": {
+        const rows = await listRooms({
+          roomType: "normal",
+          status: "active",
+          publicOnly: true,
+        });
+        return { rooms: await this.enrich(rows, "list"), hasMore: false };
+      }
+      case "hot": {
+        // 从全部直播房间筛观看人数 top50，人越多越靠前（仅展示 50 个）。
+        // redirect 房恒 idle 不参与热门榜；只查 normal 房（active 只能是 normal），避免 501+ redirect 挤出。
+        const rows = await listRooms({ publicOnly: true, roomType: "normal", limit: 500 });
+        const enriched = await this.enrich(rows, "list");
+        const live = enriched.filter((r) => r.status === "active");
+        live.sort((a, b) => Number(b.viewerCount ?? 0) - Number(a.viewerCount ?? 0));
+        return { rooms: live.slice(0, 50), hasMore: false };
+      }
+      case "wonderful": {
+        // redirect 房数量多，DB 分页（+1 探测是否还有下一页）；死链房 SQL 层排除保证分页计数准确
+        const rows = await listRooms({
+          roomType: "redirect",
+          publicOnly: true,
+          excludeCheckFailed: true,
+          limit: pageSize + 1,
+          offset,
+        });
+        const hasMore = rows.length > pageSize;
+        const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+        return { rooms: await this.enrich(pageRows, "list"), hasMore };
+      }
+      default: {
+        // all：所有直播房间，娱乐直播（normal）排最前 —— normal active → normal idle → redirect
+        // 分开查 normal / redirect，避免大量 redirect 房（501+）把 normal 房挤出 LIMIT
+        const [normalRows, redirectRows] = await Promise.all([
+          listRooms({ publicOnly: true, roomType: "normal" }),
+          listRooms({ publicOnly: true, roomType: "redirect", excludeCheckFailed: true, limit: 2000 }),
+        ]);
+        const enriched = await this.enrich([...normalRows, ...redirectRows], "list");
+        const normalActive = enriched.filter((r) => r.roomType !== "redirect" && r.status === "active");
+        const normalIdle = enriched.filter((r) => r.roomType !== "redirect" && r.status !== "active");
+        const redirects = enriched.filter((r) => r.roomType === "redirect");
+        return { rooms: [...normalActive, ...normalIdle, ...redirects], hasMore: false };
+      }
+    }
   }
 
   async update(

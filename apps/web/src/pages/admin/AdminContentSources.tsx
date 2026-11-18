@@ -3,9 +3,11 @@ import Modal from "../../components/Modal";
 import { ApiError, del, get, post, put } from "../../lib/api";
 
 /**
- * 内容源管理（合并页）：🎬 影视点播 / 📺 外部直播源 / 🤖 TVBox 订阅 三 tab。
- * 由原 AdminVod（/admin/vod）与 ExternalSources（/external）迁入重做 UI：
- * 玻璃拟态卡片 + 弹窗表单 + 封面实时预览 + 接口错误友好中文提示。
+ * 内容源管理（合并页）：🔗 直链内容（影视点播 + 外部直播源 合并）/ 🤖 TVBox 订阅 两 tab。
+ * 直链内容 = 管理员填「名称+直链地址」的内容源，类型二选一：
+ *   - 🎬 点播（mp4/m3u8 影片）：走 vod_sources，用户「影视」页观看，会员门禁不变
+ *   - 🔴 直播（实时流）：走 external 自动建 redirect 房 + ffmpeg 拉流，弹幕/礼物封锁不变
+ * 列表统一展示两类内容，类型 badge 区分；删除/编辑分别路由到 vod/external 既有接口。
  */
 
 /** 接口错误 → 友好中文（修复 not_authenticated 等英文码裸露在表单里的问题） */
@@ -53,8 +55,9 @@ function useFlash(): [string, (t: string) => void] {
   return [msg, flash];
 }
 
-/* ---------------- tab a) 影视点播 ---------------- */
+/* ---------------- tab a) 直链内容（点播 + 直播 合并） ---------------- */
 
+/** 点播行（vod_sources 投影，管理员可见 url） */
 interface VodRow {
   id: string;
   name: string;
@@ -65,327 +68,8 @@ interface VodRow {
   playCount: number;
 }
 
-interface VodFormState {
-  id: string;
-  name: string;
-  url: string;
-  cover: string;
-  category: string;
-  sort: string;
-}
-
-const VOD_EMPTY: VodFormState = { id: "", name: "", url: "", cover: "", category: "电视剧", sort: "0" };
-
-function VodPanel() {
-  const [rows, setRows] = useState<VodRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
-  const [flashMsg, flash] = useFlash();
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState<VodFormState>(VOD_EMPTY);
-  const [formErr, setFormErr] = useState("");
-  const [coverBad, setCoverBad] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  const reload = useCallback(() => {
-    setLoading(true);
-    get<VodRow[]>("/admin/vod/list")
-      .then((r) => {
-        setRows(r);
-        setErr("");
-      })
-      .catch((e: unknown) => setErr(friendlyError(e)))
-      .finally(() => setLoading(false));
-  }, []);
-
-  useEffect(() => {
-    reload();
-  }, [reload]);
-
-  const openCreate = () => {
-    setEditing(false);
-    setForm(VOD_EMPTY);
-    setFormErr("");
-    setCoverBad(false);
-    setModalOpen(true);
-  };
-
-  const openEdit = (r: VodRow) => {
-    setEditing(true);
-    setForm({
-      id: r.id,
-      name: r.name,
-      url: r.url,
-      cover: r.cover ?? "",
-      category: r.category,
-      sort: String(r.sort),
-    });
-    setFormErr("");
-    setCoverBad(false);
-    setModalOpen(true);
-  };
-
-  const submit = async () => {
-    if (busy) return;
-    if (!form.name.trim()) {
-      setFormErr("请填写影片名称");
-      return;
-    }
-    if (!/^https?:\/\//i.test(form.url.trim())) {
-      setFormErr("播放地址需以 http(s):// 开头");
-      return;
-    }
-    setBusy(true);
-    setFormErr("");
-    const body = {
-      name: form.name.trim(),
-      url: form.url.trim(),
-      cover: form.cover.trim() || undefined,
-      category: form.category.trim() || "电视剧",
-      sort: Number(form.sort) || 0,
-    };
-    try {
-      if (editing) {
-        await put("/admin/vod/update", { id: form.id, ...body });
-        flash("已保存修改");
-      } else {
-        await post("/admin/vod/create", body);
-        flash("已添加影片");
-      }
-      setModalOpen(false);
-      reload();
-    } catch (e) {
-      setFormErr(friendlyError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const remove = async (r: VodRow) => {
-    if (!window.confirm(`确认删除影片「${r.name}」？`)) return;
-    try {
-      await del("/admin/vod/delete", { id: r.id });
-      flash("已删除");
-      reload();
-    } catch (e) {
-      setErr(friendlyError(e));
-    }
-  };
-
-  return (
-    <div>
-      {/* 说明条 */}
-      <div
-        className="card"
-        style={{
-          padding: "12px 18px",
-          marginBottom: 16,
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-          borderLeft: "3px solid var(--accent)",
-        }}
-      >
-        <span style={{ fontSize: 18 }}>🎬</span>
-        <span className="small">
-          点播影片库：用户在「影视」页选片观看，<strong>会员专享</strong>；播放地址仅会员观看时按需下发，
-          播放量自动计入广场「热门影视」榜。
-        </span>
-      </div>
-
-      <div className="flex between" style={{ marginBottom: 14, alignItems: "center" }}>
-        <span className="badge">{loading ? "加载中…" : `${rows.length} 部影片`}</span>
-        <button className="btn btn-primary" onClick={openCreate}>
-          ＋ 新增影片
-        </button>
-      </div>
-
-      {err && <div className="alert alert-error">{err}</div>}
-      {flashMsg && <div className="alert alert-success">{flashMsg}</div>}
-
-      {!loading && rows.length === 0 && !err ? (
-        <div className="empty" style={{ padding: "48px 0" }}>
-          <div style={{ fontSize: 40, marginBottom: 10 }}>🎞️</div>
-          <p style={{ margin: 0 }}>暂无影片，点右上角「新增影片」添加第一条点播内容</p>
-        </div>
-      ) : (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))",
-            gap: 14,
-          }}
-        >
-          {rows.map((r) => (
-            <div key={r.id} className="card" style={{ padding: 0, overflow: "hidden" }}>
-              <div
-                style={{
-                  position: "relative",
-                  aspectRatio: "16 / 9",
-                  background: "rgba(0,0,0,.35)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {r.cover ? (
-                  <img
-                    src={r.cover}
-                    alt={r.name}
-                    loading="lazy"
-                    style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                    onError={(ev) => {
-                      (ev.target as HTMLImageElement).style.display = "none";
-                    }}
-                  />
-                ) : null}
-                {!r.cover ? <span style={{ fontSize: 32 }}>🎞️</span> : null}
-                <span
-                  className="badge"
-                  style={{ position: "absolute", top: 8, left: 8, background: "rgba(0,0,0,.6)" }}
-                >
-                  {r.category || "未分类"}
-                </span>
-                {r.playCount > 0 ? (
-                  <span
-                    className="badge"
-                    style={{ position: "absolute", bottom: 8, right: 8, background: "rgba(0,0,0,.6)" }}
-                  >
-                    ▶ {r.playCount}
-                  </span>
-                ) : null}
-              </div>
-              <div style={{ padding: "12px 14px" }}>
-                <div
-                  style={{
-                    fontWeight: 600,
-                    fontSize: 14,
-                    marginBottom: 6,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                  title={r.name}
-                >
-                  {r.name}
-                </div>
-                <div className="flex between" style={{ alignItems: "center" }}>
-                  <span className="muted small">排序 {r.sort}</span>
-                  <span className="flex" style={{ gap: 6 }}>
-                    <button className="btn btn-sm" onClick={() => openEdit(r)}>
-                      编辑
-                    </button>
-                    <button className="btn btn-sm btn-danger" onClick={() => void remove(r)}>
-                      删除
-                    </button>
-                  </span>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {modalOpen && (
-        <Modal title={editing ? "编辑影片" : "新增影片"} onClose={() => setModalOpen(false)} width={480}>
-          {formErr && <div className="alert alert-error">{formErr}</div>}
-          <div className="field">
-            <label>影片名称 *</label>
-            <input
-              className="input"
-              value={form.name}
-              maxLength={128}
-              placeholder="如：Big Buck Bunny"
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <label>播放地址 *（https:// 开头的 m3u8 / mp4 直连源）</label>
-            <input
-              className="input"
-              value={form.url}
-              maxLength={512}
-              placeholder="https://example.com/video.m3u8"
-              onChange={(e) => setForm({ ...form, url: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <label>封面图 URL（可空，填入后实时预览）</label>
-            <input
-              className="input"
-              value={form.cover}
-              maxLength={512}
-              placeholder="https://example.com/poster.jpg"
-              onChange={(e) => {
-                setForm({ ...form, cover: e.target.value });
-                setCoverBad(false);
-              }}
-            />
-            {form.cover.trim() ? (
-              <div
-                style={{
-                  marginTop: 8,
-                  aspectRatio: "16 / 9",
-                  borderRadius: 10,
-                  overflow: "hidden",
-                  background: "rgba(0,0,0,.35)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {coverBad ? (
-                  <span className="muted small">封面无法加载，请检查 URL</span>
-                ) : (
-                  <img
-                    src={form.cover.trim()}
-                    alt="封面预览"
-                    style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                    onError={() => setCoverBad(true)}
-                  />
-                )}
-              </div>
-            ) : null}
-          </div>
-          <div style={{ display: "flex", gap: 12 }}>
-            <div className="field" style={{ flex: 1 }}>
-              <label>分类</label>
-              <input
-                className="input"
-                value={form.category}
-                maxLength={32}
-                placeholder="电视剧 / 电影 / 综艺…"
-                onChange={(e) => setForm({ ...form, category: e.target.value })}
-              />
-            </div>
-            <div className="field" style={{ width: 120 }}>
-              <label>排序（小的在前）</label>
-              <input
-                className="input"
-                type="number"
-                value={form.sort}
-                onChange={(e) => setForm({ ...form, sort: e.target.value })}
-              />
-            </div>
-          </div>
-          <div className="flex" style={{ gap: 10, marginTop: 4 }}>
-            <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>
-              {busy ? "保存中…" : editing ? "保存修改" : "添加"}
-            </button>
-            <button className="btn" onClick={() => setModalOpen(false)}>
-              取消
-            </button>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-/* ---------------- tab b) 外部直播源（自动建房） ---------------- */
-
-interface ExternalSource {
+/** 直播源行（external_sources 投影，附房间信息） */
+interface LiveRow {
   id: string;
   roomId: string;
   sourceUrl: string;
@@ -397,78 +81,199 @@ interface ExternalSource {
   roomStatus?: string;
 }
 
-const EXT_STATUS_TEXT: Record<ExternalSource["status"], string> = {
+type DirectKind = "vod" | "live";
+
+/** 统一列表项：两类内容合并为同构视图 */
+interface DirectItem {
+  kind: DirectKind;
+  id: string;
+  name: string;
+  url: string;
+  cover: string | null;
+  /** 点播：分类；直播：— */
+  category: string;
+  /** 点播：排序/播放量；直播：— */
+  sort: number;
+  playCount: number;
+  /** 直播专用 */
+  status?: LiveRow["status"];
+  playbackUrl?: string;
+  roomStatus?: string;
+  createdAt?: number;
+}
+
+const LIVE_STATUS_TEXT: Record<LiveRow["status"], string> = {
   pulling: "拉流中",
   stopped: "已停止",
   error: "异常",
 };
 
-function ExternalPanel() {
-  const [sources, setSources] = useState<ExternalSource[]>([]);
+interface DirectFormState {
+  id: string;
+  kind: DirectKind;
+  name: string;
+  url: string;
+  cover: string;
+  category: string;
+  sort: string;
+  consent: boolean;
+}
+
+const DIRECT_EMPTY: DirectFormState = {
+  id: "",
+  kind: "vod",
+  name: "",
+  url: "",
+  cover: "",
+  category: "电视剧",
+  sort: "0",
+  consent: false,
+};
+
+function DirectLinksPanel() {
+  const [rows, setRows] = useState<VodRow[]>([]);
+  const [lives, setLives] = useState<LiveRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
   const [modalOpen, setModalOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [sourceUrl, setSourceUrl] = useState("");
-  const [consent, setConsent] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<DirectFormState>(DIRECT_EMPTY);
   const [formErr, setFormErr] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [coverBad, setCoverBad] = useState(false);
+  const [busy, setBusy] = useState(false);
+  // 批量删除（仅直播源行可勾选；点播走各自单删）
+  const [selectedLiveIds, setSelectedLiveIds] = useState<string[]>([]);
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const reload = useCallback(() => {
-    get<ExternalSource[]>("/external/sources")
-      .then((r) => {
-        setSources(r);
+    setLoading(true);
+    // 两类内容并行拉取，前端合并（vod/external 后端接口保留不动）
+    Promise.all([
+      get<VodRow[]>("/admin/vod/list"),
+      get<LiveRow[]>("/external/sources"),
+    ])
+      .then(([v, l]) => {
+        setRows(v);
+        setLives(l);
         setErr("");
-        setLoading(false);
       })
-      .catch((e: unknown) => {
-        setErr(friendlyError(e));
-        setLoading(false);
-      });
+      .catch((e: unknown) => setErr(friendlyError(e)))
+      .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
     reload();
   }, [reload]);
 
-  const openCreate = () => {
-    setName("");
-    setSourceUrl("");
-    setConsent(false);
+  const openCreate = (kind: DirectKind) => {
+    setEditing(false);
+    setForm({ ...DIRECT_EMPTY, kind });
     setFormErr("");
+    setCoverBad(false);
+    setModalOpen(true);
+  };
+
+  const openEdit = (item: DirectItem) => {
+    setEditing(true);
+    if (item.kind === "vod") {
+      setForm({
+        id: item.id,
+        kind: "vod",
+        name: item.name,
+        url: item.url,
+        cover: item.cover ?? "",
+        category: item.category,
+        sort: String(item.sort),
+        consent: false,
+      });
+    } else {
+      setForm({
+        id: item.id,
+        kind: "live",
+        name: item.name,
+        url: item.url,
+        cover: "",
+        category: "",
+        sort: "0",
+        consent: true,
+      });
+    }
+    setFormErr("");
+    setCoverBad(false);
     setModalOpen(true);
   };
 
   const submit = async () => {
-    if (submitting) return;
-    if (!name.trim()) {
-      setFormErr("请填写源名称（将作为直播间标题）");
+    if (busy) return;
+    if (!form.name.trim()) {
+      setFormErr("请填写内容名称");
       return;
     }
-    if (!/^(https?|rtmps?):\/\//i.test(sourceUrl.trim())) {
-      setFormErr("源地址需以 http(s):// 或 rtmp(s):// 开头");
+    const urlOk = /^(https?|rtmps?):\/\//i.test(form.url.trim());
+    if (!urlOk) {
+      setFormErr("直链地址需以 http(s):// 或 rtmp(s):// 开头");
       return;
     }
-    if (!consent) {
-      setFormErr("必须勾选「本人自愿上传自己的直播源」");
+    if (form.kind === "live" && !form.consent) {
+      setFormErr("直播类型必须勾选「本人自愿上传自己的直播源」");
       return;
     }
-    setSubmitting(true);
+    setBusy(true);
     setFormErr("");
     try {
-      await post("/external/sources", { name: name.trim(), sourceUrl: sourceUrl.trim(), consent: true });
-      flash("已添加并开始拉流，直播间已同步出现在直播广场");
+      if (form.kind === "vod") {
+        const body = {
+          name: form.name.trim(),
+          url: form.url.trim(),
+          cover: form.cover.trim() || undefined,
+          category: form.category.trim() || "电视剧",
+          sort: Number(form.sort) || 0,
+        };
+        if (editing) {
+          await put("/admin/vod/update", { id: form.id, ...body });
+          flash("已保存修改");
+        } else {
+          await post("/admin/vod/create", body);
+          flash("已添加点播内容（影视页可见）");
+        }
+      } else {
+        const body = { name: form.name.trim(), sourceUrl: form.url.trim(), consent: true };
+        if (editing) {
+          await put("/external/sources", { id: form.id, ...body });
+          flash("已保存修改");
+        } else {
+          await post("/external/sources", body);
+          flash("已添加直播源，直播间已同步出现在直播广场");
+        }
+      }
       setModalOpen(false);
       reload();
     } catch (e) {
       setFormErr(friendlyError(e));
     } finally {
-      setSubmitting(false);
+      setBusy(false);
     }
   };
 
-  const stop = async (id: string) => {
+  const remove = async (item: DirectItem) => {
+    if (!window.confirm(`确认删除${item.kind === "vod" ? "点播内容" : "直播源"}「${item.name}」？`)) return;
+    try {
+      if (item.kind === "vod") {
+        await del("/admin/vod/delete", { id: item.id });
+        flash("已删除点播内容");
+      } else {
+        await del("/external/sources", { id: item.id });
+        flash("已删除直播源（ffmpeg 已终止，直播间已删除）");
+      }
+      reload();
+    } catch (e) {
+      setErr(friendlyError(e));
+    }
+  };
+
+  const stopLive = async (id: string) => {
     try {
       await post("/external/sources/stop", { id });
       flash("已停止拉流，对应直播间已下线");
@@ -478,10 +283,70 @@ function ExternalPanel() {
     }
   };
 
+  /** 勾选/取消勾选一条直播源（批量删除用） */
+  const toggleLiveSelect = (id: string, checked: boolean) => {
+    setSelectedLiveIds((prev) =>
+      checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id),
+    );
+  };
+
+  /** 批量删除已勾选直播源：二次确认（Modal）→ DELETE /external/sources/batch */
+  const submitBatchDelete = async () => {
+    if (batchBusy || selectedLiveIds.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const r = await del<{ ok: boolean; removed: number; removedRooms: number }>(
+        "/external/sources/batch",
+        { ids: selectedLiveIds },
+      );
+      flash(`已批量删除 ${r.removed} 个直播源（连带删除 ${r.removedRooms} 个直播间）`);
+      setSelectedLiveIds([]);
+      setBatchConfirmOpen(false);
+      reload();
+    } catch (e) {
+      setErr(friendlyError(e));
+      setBatchConfirmOpen(false);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  /** 直播源当前实际存活 id 集合：删除后 reload 会清掉失效勾选 */
+  const liveIdSet = new Set(lives.map((s) => s.id));
+  const validSelected = selectedLiveIds.filter((id) => liveIdSet.has(id));
+
   const copyUrl = async (text: string) => {
     const ok = await copyText(text);
     if (ok) flash("已复制");
   };
+
+  /** 统一列表（点播 + 直播同构，按创建时间倒序） */
+  const items: DirectItem[] = [
+    ...rows.map<DirectItem>((r) => ({
+      kind: "vod",
+      id: r.id,
+      name: r.name,
+      url: r.url,
+      cover: r.cover,
+      category: r.category,
+      sort: r.sort,
+      playCount: r.playCount,
+    })),
+    ...lives.map<DirectItem>((s) => ({
+      kind: "live",
+      id: s.id,
+      name: s.roomTitle || s.id,
+      url: s.sourceUrl,
+      cover: null,
+      category: "",
+      sort: 0,
+      playCount: 0,
+      status: s.status,
+      playbackUrl: s.playbackUrl,
+      roomStatus: s.roomStatus,
+      createdAt: s.createdAt,
+    })),
+  ];
 
   return (
     <div>
@@ -497,68 +362,114 @@ function ExternalPanel() {
           borderLeft: "3px solid var(--accent)",
         }}
       >
-        <span style={{ fontSize: 18 }}>📺</span>
+        <span style={{ fontSize: 18 }}>🔗</span>
         <span className="small">
-          填源名称与第三方直播流地址（RTMP / FLV / HLS），平台<strong>自动创建对应直播间</strong>并拉流——
-          观众在<strong>直播广场</strong>直接看到该直播间；停止拉流即下线。
+          管理员填<strong>名称 + 直链地址</strong>即可上架内容，类型二选一：<strong>🎬 点播</strong>（mp4/m3u8
+          影片，用户「影视」页观看，<strong>会员专享</strong>）；<strong>🔴 直播</strong>（实时流，平台自动建直播间并拉流，出现在
+          <strong>直播广场</strong>，弹幕/礼物封锁不变）。
         </span>
       </div>
 
-      <div className="flex between" style={{ marginBottom: 14, alignItems: "center" }}>
-        <span className="badge">{loading ? "加载中…" : `${sources.length} 个直播源`}</span>
-        <button className="btn btn-primary" onClick={openCreate}>
-          ＋ 添加直播源
-        </button>
+      <div className="flex between" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <span className="badge">{loading ? "加载中…" : `${items.length} 条直链内容（${rows.length} 点播 / ${lives.length} 直播）`}</span>
+        <span className="flex" style={{ gap: 8 }}>
+          {validSelected.length > 0 && (
+            <button
+              className="btn btn-danger"
+              disabled={batchBusy}
+              onClick={() => setBatchConfirmOpen(true)}
+            >
+              批量删除（{validSelected.length}）
+            </button>
+          )}
+          <button className="btn btn-primary" onClick={() => openCreate("vod")}>
+            ＋ 新增点播
+          </button>
+          <button className="btn btn-primary" onClick={() => openCreate("live")}>
+            ＋ 新增直播
+          </button>
+        </span>
       </div>
 
       {err && <div className="alert alert-error">{err}</div>}
       {flashMsg && <div className="alert alert-success">{flashMsg}</div>}
 
-      {loading ? (
-        <div className="empty">加载中…</div>
-      ) : sources.length === 0 ? (
-        <div className="empty" style={{ padding: "40px 0" }}>
-          还没有直播源，点「添加直播源」创建第一个直播间
+      {!loading && items.length === 0 && !err ? (
+        <div className="empty" style={{ padding: "48px 0" }}>
+          <div style={{ fontSize: 40, marginBottom: 10 }}>🔗</div>
+          <p style={{ margin: 0 }}>暂无直链内容，点右上角「新增点播」或「新增直播」添加第一条</p>
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
-          {sources.map((s) => (
-            <div key={s.id} className="card">
+          {items.map((item) => (
+            <div key={`${item.kind}_${item.id}`} className="card">
               <div
                 className="flex between"
                 style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
-                    {s.status === "pulling" ? (
-                      <span className="badge badge-live">LIVE · {EXT_STATUS_TEXT[s.status]}</span>
-                    ) : (
-                      <span className={`badge ${s.status === "error" ? "badge-warn" : ""}`}>
-                        {EXT_STATUS_TEXT[s.status]}
-                      </span>
-                    )}
-                    <b style={{ fontSize: 14 }}>{s.roomTitle || "（房间已删除）"}</b>
-                    <span className="muted small">
-                      {s.roomStatus === "active" ? "直播中" : s.roomStatus === "connected" ? "连接中" : "未开播"}
-                    </span>
-                  </div>
-                  <div className="small" style={{ wordBreak: "break-all" }}>
-                    源地址：{s.sourceUrl}
-                  </div>
-                  <div className="small muted" style={{ wordBreak: "break-all", marginTop: 4 }}>
-                    播放地址：{s.playbackUrl}
-                    {s.whepUrl ? ` ｜ WHEP：${s.whepUrl}` : ""}
+                <div style={{ minWidth: 0, flex: 1, display: "flex", gap: 10 }}>
+                  {/* 批量删除勾选：仅直播源行（点播走单删） */}
+                  {item.kind === "live" && (
+                    <input
+                      type="checkbox"
+                      aria-label={`勾选直播源 ${item.name}`}
+                      style={{ marginTop: 3, flexShrink: 0 }}
+                      checked={selectedLiveIds.includes(item.id)}
+                      onChange={(e) => toggleLiveSelect(item.id, e.target.checked)}
+                    />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
+                      {item.kind === "vod" ? (
+                        <span className="badge">🎬 点播</span>
+                      ) : (
+                        <span className={item.status === "pulling" ? "badge badge-live" : "badge"}>
+                          🔴 直播{item.status ? ` · ${LIVE_STATUS_TEXT[item.status]}` : ""}
+                        </span>
+                      )}
+                      <b style={{ fontSize: 14 }}>{item.name}</b>
+                      {item.kind === "vod" ? (
+                        <>
+                          <span className="muted small">{item.category || "未分类"}</span>
+                          {item.playCount > 0 ? <span className="muted small">▶ {item.playCount}</span> : null}
+                        </>
+                      ) : (
+                        <span className="muted small">
+                          {item.roomStatus === "active" ? "直播中" : item.roomStatus === "connected" ? "连接中" : "未开播"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="small" style={{ wordBreak: "break-all" }}>
+                      直链：{item.url}
+                    </div>
+                    {item.kind === "live" && item.playbackUrl ? (
+                      <div className="small muted" style={{ wordBreak: "break-all", marginTop: 4 }}>
+                        播放地址：{item.playbackUrl}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
                 <div className="flex" style={{ gap: 8 }}>
-                  <button className="btn btn-sm" onClick={() => void copyUrl(s.playbackUrl)}>
-                    复制播放地址
+                  {item.kind === "live" ? (
+                    <>
+                      {item.playbackUrl ? (
+                        <button className="btn btn-sm" onClick={() => void copyUrl(item.playbackUrl!)}>
+                          复制播放地址
+                        </button>
+                      ) : null}
+                      {item.status === "pulling" ? (
+                        <button className="btn btn-sm btn-danger" onClick={() => void stopLive(item.id)}>
+                          停止
+                        </button>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <button className="btn btn-sm" onClick={() => openEdit(item)}>
+                    编辑
                   </button>
-                  {s.status === "pulling" && (
-                    <button className="btn btn-sm btn-danger" onClick={() => void stop(s.id)}>
-                      停止
-                    </button>
-                  )}
+                  <button className="btn btn-sm btn-danger" onClick={() => void remove(item)}>
+                    删除
+                  </button>
                 </div>
               </div>
             </div>
@@ -567,48 +478,167 @@ function ExternalPanel() {
       )}
 
       {modalOpen && (
-        <Modal title="添加直播源（自动创建直播间）" onClose={() => setModalOpen(false)} width={480}>
+        <Modal
+          title={editing ? "编辑直链内容" : form.kind === "vod" ? "新增点播内容" : "新增直播源"}
+          onClose={() => setModalOpen(false)}
+          width={480}
+        >
           {formErr && <div className="alert alert-error">{formErr}</div>}
+
+          {/* 类型选择：点播 / 直播 */}
           <div className="field">
-            <label>源名称 *（将作为直播间标题）</label>
+            <label>内容类型 *</label>
+            <div className="flex" style={{ gap: 8 }}>
+              {(["vod", "live"] as DirectKind[]).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={form.kind === k ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  onClick={() => setForm({ ...form, kind: k, consent: k === "live" ? form.consent : false })}
+                >
+                  {k === "vod" ? "🎬 点播（mp4/m3u8）" : "🔴 直播（实时流）"}
+                </button>
+              ))}
+            </div>
+            <p className="muted small" style={{ margin: "6px 0 0" }}>
+              {form.kind === "vod"
+                ? "点播影片：用户在「影视」页观看，会员专享，播放量计入热门榜。"
+                : "直播源：平台自动创建直播间并拉流，出现在直播广场；弹幕/礼物封锁不变。"}
+            </p>
+          </div>
+
+          <div className="field">
+            <label>内容名称 *{form.kind === "live" ? "（将作为直播间标题）" : ""}</label>
             <input
               className="input"
-              value={name}
-              maxLength={120}
-              placeholder="例如：星空体育台"
-              onChange={(e) => setName(e.target.value)}
+              value={form.name}
+              maxLength={form.kind === "live" ? 120 : 128}
+              placeholder={form.kind === "vod" ? "如：Big Buck Bunny" : "如：星空体育台"}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
           </div>
+
           <div className="field">
-            <label>源地址 *（http(s):// 或 rtmp(s):// 的直播流）</label>
+            <label>
+              直链地址 *（{form.kind === "vod" ? "https:// 开头的 m3u8 / mp4" : "http(s):// 或 rtmp(s):// 的实时流"}）
+            </label>
             <input
               className="input"
-              value={sourceUrl}
+              value={form.url}
               maxLength={512}
-              placeholder="例如 https://example.com/live/stream.m3u8 或 rtmp://…"
-              onChange={(e) => setSourceUrl(e.target.value)}
+              placeholder={form.kind === "vod" ? "https://example.com/video.m3u8" : "https://example.com/live/stream.m3u8"}
+              onChange={(e) => setForm({ ...form, url: e.target.value })}
             />
           </div>
-          <label
-            className="small"
-            style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}
-          >
-            <input
-              type="checkbox"
-              checked={consent}
-              onChange={(e) => setConsent(e.target.checked)}
-            />
-            本人自愿上传自己的直播源（必勾）
-          </label>
-          <div className="flex" style={{ gap: 10 }}>
-            <button
-              className="btn btn-primary"
-              disabled={submitting}
-              onClick={() => void submit()}
+
+          {/* 封面：仅点播可用（直播源无封面字段） */}
+          {form.kind === "vod" && (
+            <div className="field">
+              <label>封面图 URL（可空，填入后实时预览）</label>
+              <input
+                className="input"
+                value={form.cover}
+                maxLength={512}
+                placeholder="https://example.com/poster.jpg"
+                onChange={(e) => {
+                  setForm({ ...form, cover: e.target.value });
+                  setCoverBad(false);
+                }}
+              />
+              {form.cover.trim() ? (
+                <div
+                  style={{
+                    marginTop: 8,
+                    aspectRatio: "16 / 9",
+                    borderRadius: 10,
+                    overflow: "hidden",
+                    background: "rgba(0,0,0,.35)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  {coverBad ? (
+                    <span className="muted small">封面无法加载，请检查 URL</span>
+                  ) : (
+                    <img
+                      src={form.cover.trim()}
+                      alt="封面预览"
+                      style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                      onError={() => setCoverBad(true)}
+                    />
+                  )}
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          {/* 授权勾选：仅直播必勾 */}
+          {form.kind === "live" && (
+            <label
+              className="small"
+              style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}
             >
-              {submitting ? "提交中…" : "添加并开始拉流"}
+              <input
+                type="checkbox"
+                checked={form.consent}
+                onChange={(e) => setForm({ ...form, consent: e.target.checked })}
+              />
+              本人自愿上传自己的直播源（直播类型必勾）
+            </label>
+          )}
+
+          {/* 分类/排序：仅点播 */}
+          {form.kind === "vod" && (
+            <div style={{ display: "flex", gap: 12 }}>
+              <div className="field" style={{ flex: 1 }}>
+                <label>分类</label>
+                <input
+                  className="input"
+                  value={form.category}
+                  maxLength={32}
+                  placeholder="电视剧 / 电影 / 综艺…"
+                  onChange={(e) => setForm({ ...form, category: e.target.value })}
+                />
+              </div>
+              <div className="field" style={{ width: 120 }}>
+                <label>排序（小的在前）</label>
+                <input
+                  className="input"
+                  type="number"
+                  value={form.sort}
+                  onChange={(e) => setForm({ ...form, sort: e.target.value })}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex" style={{ gap: 10, marginTop: 4 }}>
+            <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>
+              {busy ? "保存中…" : editing ? "保存修改" : form.kind === "vod" ? "添加点播" : "添加并开始拉流"}
             </button>
             <button className="btn" onClick={() => setModalOpen(false)}>
+              取消
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* 批量删除二次确认弹窗 */}
+      {batchConfirmOpen && (
+        <Modal title="确认批量删除" onClose={() => setBatchConfirmOpen(false)} width={420}>
+          <p style={{ margin: "0 0 12px", lineHeight: 1.8 }}>
+            确认删除已勾选的 <strong>{validSelected.length} 个直播源</strong>？
+          </p>
+          <p className="muted small" style={{ margin: "0 0 16px", lineHeight: 1.8 }}>
+            将终止对应 ffmpeg 拉流进程，并<strong>连带删除各自自动创建的直播间</strong>（广场不再展示），
+            操作写入审计日志，不可恢复。
+          </p>
+          <div className="flex" style={{ gap: 10 }}>
+            <button className="btn btn-danger" disabled={batchBusy} onClick={() => void submitBatchDelete()}>
+              {batchBusy ? "删除中…" : `确认删除 ${validSelected.length} 个`}
+            </button>
+            <button className="btn" onClick={() => setBatchConfirmOpen(false)}>
               取消
             </button>
           </div>
@@ -618,7 +648,7 @@ function ExternalPanel() {
   );
 }
 
-/* ---------------- tab c) TVBox 订阅源 ---------------- */
+/* ---------------- tab b) TVBox 订阅源 ---------------- */
 
 interface TvboxSubRow {
   id: string;
@@ -639,6 +669,10 @@ function TvboxPanel() {
   const [subUrl, setSubUrl] = useState("");
   const [formErr, setFormErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // 批量勾选删除
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const reload = useCallback(() => {
     get<TvboxSubRow[]>("/tvbox/subs")
@@ -707,6 +741,40 @@ function TvboxPanel() {
     }
   };
 
+  /** 勾选/取消勾选一条订阅（批量删除用） */
+  const toggleSelect = (id: string, checked: boolean) => {
+    setSelectedIds((prev) =>
+      checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id),
+    );
+  };
+
+  /** 批量删除已勾选订阅：二次确认（Modal）→ DELETE /tvbox/subs/batch */
+  const submitBatchDelete = async () => {
+    if (batchBusy || selectedIds.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const r = await del<{ ok: boolean; removed: number; removedRooms: number }>(
+        "/tvbox/subs/batch",
+        { ids: selectedIds },
+      );
+      flash(
+        `已批量删除 ${r.removed} 个订阅，连带移除 ${r.removedRooms} 个频道直播间`,
+      );
+      setSelectedIds([]);
+      setBatchConfirmOpen(false);
+      reload();
+    } catch (e) {
+      setErr(friendlyError(e));
+      setBatchConfirmOpen(false);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  /** 勾选总数/预计删房数（确认弹窗展示用） */
+  const selectedSubs = subs.filter((s) => selectedIds.includes(s.id));
+  const selectedRoomCount = selectedSubs.reduce((acc, s) => acc + (s.channelCount || 0), 0);
+
   return (
     <div>
       {/* 说明条 */}
@@ -728,11 +796,22 @@ function TvboxPanel() {
         </span>
       </div>
 
-      <div className="flex between" style={{ marginBottom: 14, alignItems: "center" }}>
+      <div className="flex between" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <span className="badge">{loading ? "加载中…" : `${subs.length} 个订阅源`}</span>
-        <button className="btn btn-primary" onClick={openCreate}>
-          ＋ 添加订阅源
-        </button>
+        <span className="flex" style={{ gap: 8 }}>
+          {selectedIds.filter((id) => subs.some((s) => s.id === id)).length > 0 && (
+            <button
+              className="btn btn-danger"
+              disabled={batchBusy}
+              onClick={() => setBatchConfirmOpen(true)}
+            >
+              批量删除（{selectedIds.filter((id) => subs.some((s) => s.id === id)).length}）
+            </button>
+          )}
+          <button className="btn btn-primary" onClick={openCreate}>
+            ＋ 添加订阅源
+          </button>
+        </span>
       </div>
 
       {err && <div className="alert alert-error">{err}</div>}
@@ -752,16 +831,25 @@ function TvboxPanel() {
                 className="flex between"
                 style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
-                    <b style={{ fontSize: 14 }}>{s.name}</b>
-                    <span className="badge badge-live">{s.channelCount} 个频道</span>
-                    <span className="muted small">
-                      {s.createdAt ? new Date(s.createdAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
-                    </span>
-                  </div>
-                  <div className="small muted" style={{ wordBreak: "break-all" }}>
-                    {s.subUrl}
+                <div style={{ minWidth: 0, flex: 1, display: "flex", gap: 10 }}>
+                  <input
+                    type="checkbox"
+                    aria-label={`勾选订阅 ${s.name}`}
+                    style={{ marginTop: 3, flexShrink: 0 }}
+                    checked={selectedIds.includes(s.id)}
+                    onChange={(e) => toggleSelect(s.id, e.target.checked)}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
+                      <b style={{ fontSize: 14 }}>{s.name}</b>
+                      <span className="badge badge-live">{s.channelCount} 个频道</span>
+                      <span className="muted small">
+                        {s.createdAt ? new Date(s.createdAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
+                      </span>
+                    </div>
+                    <div className="small muted" style={{ wordBreak: "break-all" }}>
+                      {s.subUrl}
+                    </div>
                   </div>
                 </div>
                 <button className="btn btn-sm btn-danger" onClick={() => void remove(s)}>
@@ -771,6 +859,27 @@ function TvboxPanel() {
             </div>
           ))}
         </div>
+      )}
+
+      {/* 批量删除二次确认弹窗 */}
+      {batchConfirmOpen && (
+        <Modal title="确认批量删除订阅" onClose={() => setBatchConfirmOpen(false)} width={420}>
+          <p style={{ margin: "0 0 12px", lineHeight: 1.8 }}>
+            确认删除已勾选的 <strong>{selectedSubs.length} 个订阅</strong>？
+          </p>
+          <p className="muted small" style={{ margin: "0 0 16px", lineHeight: 1.8 }}>
+            其导入的约 <strong>{selectedRoomCount} 个频道直播间</strong>将一并删除（广场/影视区不再展示），
+            操作写入审计日志，不可恢复。
+          </p>
+          <div className="flex" style={{ gap: 10 }}>
+            <button className="btn btn-danger" disabled={batchBusy} onClick={() => void submitBatchDelete()}>
+              {batchBusy ? "删除中…" : `确认删除 ${selectedSubs.length} 个订阅`}
+            </button>
+            <button className="btn" onClick={() => setBatchConfirmOpen(false)}>
+              取消
+            </button>
+          </div>
+        </Modal>
       )}
 
       {modalOpen && (
@@ -820,26 +929,24 @@ function TvboxPanel() {
 
 /* ---------------- 合并页主体 ---------------- */
 
-type TabKey = "vod" | "external" | "tvbox";
+type TabKey = "direct" | "tvbox";
 
 const TABS: { key: TabKey; label: string }[] = [
-  { key: "vod", label: "🎬 影视点播" },
-  { key: "external", label: "📺 外部直播源" },
+  { key: "direct", label: "🔗 直链内容" },
   { key: "tvbox", label: "🤖 TVBox 订阅" },
 ];
 
 export default function AdminContentSources() {
-  const [tab, setTab] = useState<TabKey>("vod");
+  const [tab, setTab] = useState<TabKey>("direct");
 
   return (
     <div>
       <h2>📦 内容源管理</h2>
 
-      {/* 公共说明：三类内容源的区别 */}
+      {/* 公共说明：两类内容源的区别 */}
       <div className="card" style={{ marginBottom: 18, padding: "14px 18px" }}>
         <p className="small" style={{ margin: 0, lineHeight: 1.9 }}>
-          <strong>🎬 影视点播</strong>：管理员录入影片直连地址（m3u8/mp4），用户在「影视」页点播，会员专享，播放量计入热门榜；
-          <strong>📺 外部直播源</strong>：填源名称与直播流地址（RTMP/FLV/HLS），平台自动创建直播间并拉流，出现在直播广场；
+          <strong>🔗 直链内容</strong>：管理员直接填名称+直链地址（<strong>🎬 点播</strong> mp4/m3u8 影片在「影视」页观看、会员专享；<strong>🔴 直播</strong> 实时流自动建直播间拉流、出现在直播广场）；
           <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（TXT/M3U/config.json），删除订阅时直播间一并删除。
         </p>
       </div>
@@ -857,8 +964,7 @@ export default function AdminContentSources() {
         ))}
       </div>
 
-      {tab === "vod" && <VodPanel />}
-      {tab === "external" && <ExternalPanel />}
+      {tab === "direct" && <DirectLinksPanel />}
       {tab === "tvbox" && <TvboxPanel />}
     </div>
   );

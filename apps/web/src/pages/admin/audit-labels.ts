@@ -23,6 +23,10 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   // 内容源管理
   tvbox_sub_ingest: "TVBox 订阅源摄入",
   tvbox_sub_delete: "TVBox 订阅源删除",
+  tvbox_sub_delete_batch: "TVBox 订阅源批量删除",
+  "external.source_delete": "删除免费直播源",
+  "external.source_delete_batch": "批量删除免费直播源",
+  room_health_round: "死链健康探测（自动）",
 
   // 用户管理
   admin_user_update: "编辑用户资料",
@@ -102,6 +106,19 @@ const FIELD_LABELS: Record<string, string> = {
   title: "标题",
   action: "动作",
   status: "状态",
+  ids: "ID 列表",
+  count: "数量",
+  removed: "删除条数",
+  removedRooms: "连带删房数",
+  sourceUrl: "源地址",
+  trigger: "触发方式",
+  total: "总房数",
+  probed: "已探测",
+  alive: "可达",
+  dead: "不可达",
+  markedDead: "新标记死链",
+  recovered: "恢复可达",
+  durationMs: "耗时(ms)",
 };
 
 /** 布尔/枚举值中文化 */

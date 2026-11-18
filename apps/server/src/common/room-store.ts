@@ -223,6 +223,8 @@ export interface RoomListRow {
   banned: boolean;
   recordEnabled?: boolean;
   roomType?: "normal" | "redirect";
+  /** 死链健康检查：redirect 房连续 2 次探测不可达（广场不展示） */
+  checkFailed?: boolean;
   createdAt: number;
   streamId?: string;
   streamKey?: string;
@@ -239,7 +241,12 @@ export async function listRooms(opts: {
   q?: string;
   publicOnly?: boolean;
   includeBanned?: boolean;
+  roomType?: "normal" | "redirect";
+  status?: RoomStatus;
   limit?: number;
+  offset?: number;
+  /** 排除健康检查标记的死链房（广场口径；管理列表不传以保留全量） */
+  excludeCheckFailed?: boolean;
 }): Promise<RoomListRow[]> {
   const where: string[] = [];
   const params: unknown[] = [];
@@ -258,17 +265,35 @@ export async function listRooms(opts: {
     where.push("(r.title LIKE ? ESCAPE '\\\\' OR u.name LIKE ? ESCAPE '\\\\')");
     params.push(`%${kw}%`, `%${kw}%`);
   }
+  if (opts.roomType) {
+    where.push("r.room_type = ?");
+    params.push(opts.roomType);
+  }
+  if (opts.status) {
+    where.push("r.status = ?");
+    params.push(opts.status);
+  }
+  // 死链引流房（健康检查连续不可达）直接在 SQL 层排除——分页计数才准确
+  if (opts.excludeCheckFailed) {
+    where.push("(r.last_check_failed = 0 OR r.last_check_failed IS NULL)");
+  }
   if (!opts.includeBanned) where.push("r.banned = 0");
   if (opts.publicOnly) where.push("(r.is_public = 1 OR r.status = 'active')");
 
+  // offset 显式传入时才拼 OFFSET（保持既有调用 SQL 形态不变，兼容依赖 LIMIT 参数位置的测试）
+  const limit = opts.limit ?? 200;
+  const offset = opts.offset ?? 0;
+  const limitClause = offset > 0 ? "LIMIT ? OFFSET ?" : "LIMIT ?";
+  params.push(limit);
+  if (offset > 0) params.push(offset);
+
   const sql = `SELECT r.id, r.title, r.owner_id, r.is_public, r.category, r.status, r.announcement, r.playback_url,
-                      r.banned, r.record_enabled, r.room_type, r.created_at, r.stream_id, r.stream_key, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
+                      r.banned, r.record_enabled, r.room_type, r.last_check_failed, r.created_at, r.stream_id, r.stream_key, r.provider, r.playback_id, r.is_paid, r.price_per_min_coins
                  FROM rooms r
                  LEFT JOIN users u ON u.id = r.owner_id
                 ${where.length ? "WHERE " + where.join(" AND ") : ""}
                 ORDER BY r.created_at DESC
-                LIMIT ?`;
-  params.push(opts.limit ?? 200);
+                ${limitClause}`;
 
   const rows = await q<{
     id: string;
@@ -282,6 +307,7 @@ export async function listRooms(opts: {
     banned: number;
     record_enabled: number;
     room_type?: "normal" | "redirect";
+    last_check_failed?: number;
     created_at: string | number;
     stream_id: string | null;
     stream_key: string | null;
@@ -303,6 +329,7 @@ export async function listRooms(opts: {
     banned: Boolean(r.banned),
     recordEnabled: Boolean(r.record_enabled),
     roomType: r.room_type ?? "normal",
+    checkFailed: Number(r.last_check_failed ?? 0) === 1,
     createdAt: Number(r.created_at ?? 0),
     streamId: r.stream_id ?? undefined,
     streamKey: r.stream_key ?? undefined,
@@ -360,6 +387,32 @@ export async function deleteRoomsBatch(roomIds: string[]): Promise<void> {
   const ph = roomIds.map(() => "?").join(",");
   await exec(`DELETE FROM rooms WHERE id IN (${ph})`, roomIds);
   invalidateCache("rooms:list:");
+}
+
+/* ---------------- redirect 房死链健康检查（room-health） ---------------- */
+
+/** 全量 redirect 房（id + playback_url）：定时探测死链用 */
+export async function listRedirectRoomUrls(): Promise<
+  Array<{ id: string; playbackUrl: string | null }>
+> {
+  const rows = await q<{ id: string; playback_url: string | null }>(
+    `SELECT id, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
+  );
+  return rows.map((r) => ({ id: r.id, playbackUrl: r.playback_url ?? null }));
+}
+
+/** 单个 redirect 房的探测可达状态（0/1），无记录视为未标记 */
+export async function getRoomCheckFailed(roomId: string): Promise<boolean> {
+  const row = await q1<{ last_check_failed: number }>(
+    `SELECT last_check_failed FROM rooms WHERE id = ? LIMIT 1`,
+    [roomId],
+  );
+  return Number(row?.last_check_failed ?? 0) === 1;
+}
+
+/** 写死链标记：failed=true 连续2次不可达；false=恢复可达清标记 */
+export async function setRoomCheckFailed(roomId: string, failed: boolean): Promise<void> {
+  await exec(`UPDATE rooms SET last_check_failed = ? WHERE id = ?`, [failed ? 1 : 0, roomId]);
 }
 
 /** 绑定推流 key：房间已存在则更新 stream_key */

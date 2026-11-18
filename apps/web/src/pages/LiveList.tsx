@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import LiveThumb from "../components/LiveThumb";
-import CategoryTabs from "../components/CategoryTabs";
+import CategoryTabs, { PLAZA_TABS, type PlazaTabKey } from "../components/CategoryTabs";
 import SearchBox from "../components/SearchBox";
 import { useAuth } from "../context/AuthContext";
 import { get } from "../lib/api";
@@ -22,133 +22,166 @@ interface RoomItem {
   roomType?: "normal" | "redirect";
 }
 
-/** 热门影视卡片数据（/vod/hot，无 url 字段——播放时按需校验会员） */
-interface VodHotItem {
-  id: string;
-  name: string;
-  cover: string | null;
-  category: string;
-  sort: number;
-  playCount: number;
+interface PlazaPage {
+  rooms: RoomItem[];
+  hasMore: boolean;
 }
 
-/** 热门影视卡片：播放走会员校验，未登录/非会员跳转处理 */
-function VodCardItem({ vod, rank }: { vod: VodHotItem; rank: number }) {
-  const nav = useNavigate();
-  const onClick = () => {
-    // 播放入口统一走 /vod 页的播放器逻辑（会员校验在页内处理）
-    nav(`/vod?play=${vod.id}`);
-  };
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="card card-hover"
-      style={{ color: "inherit", textAlign: "left", padding: 0, cursor: "pointer", border: "none", background: "var(--card)" }}
-    >
-      <div style={{ position: "relative" }}>
-        {vod.cover ? (
-          <img
-            src={vod.cover}
-            alt={vod.name}
-            style={{ width: "100%", height: 140, objectFit: "cover", display: "block", borderRadius: "12px 12px 0 0" }}
-          />
-        ) : (
-          <div
-            style={{
-              width: "100%",
-              height: 140,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              fontSize: 44,
-              background: "var(--glass, rgba(255,255,255,0.04))",
-              borderRadius: "12px 12px 0 0",
-            }}
-          >
-            🎬
-          </div>
-        )}
-        <span
-          className="badge"
-          style={{
-            position: "absolute",
-            top: 8,
-            left: 8,
-            background: rank <= 3 ? "linear-gradient(90deg,#f59e0b,#ef4444)" : undefined,
-          }}
-        >
-          🔥 No.{rank}
-        </span>
-        <span className="badge badge-warn" style={{ position: "absolute", top: 8, right: 8 }}>
-          👑 会员专享
-        </span>
-      </div>
-      <div style={{ padding: "12px 14px 14px" }}>
-        <h3 style={{ margin: "0 0 4px", fontSize: 15 }}>{vod.name}</h3>
-        <p className="muted small" style={{ margin: 0 }}>
-          {vod.category} · ▶️ {vod.playCount} 次播放
-        </p>
-      </div>
-    </button>
-  );
+const WOND_PAGE_SIZE = 50;
+
+/** 广场四标签（用户拍板），与 CategoryTabs / mobile ListScreen 对齐 */
+const isNormal = (r: RoomItem) => (r.roomType ?? "normal") === "normal";
+const isRedirect = (r: RoomItem) => r.roomType === "redirect";
+
+/** 本地派生口径（搜索/接口降级共用）：与 /room/plaza 四标签语义一致 */
+function deriveRooms(list: RoomItem[], tab: PlazaTabKey): RoomItem[] {
+  switch (tab) {
+    case "entertainment":
+      return list.filter((r) => isNormal(r) && r.status === "active");
+    case "hot":
+      return [...list]
+        .filter((r) => r.status === "active")
+        .sort((a, b) => (b.viewerCount ?? 0) - (a.viewerCount ?? 0))
+        .slice(0, 50);
+    case "wonderful":
+      return list.filter(isRedirect);
+    default: {
+      // 全部：娱乐直播（normal active）排最前，其余随后
+      const normalActive = list.filter((r) => isNormal(r) && r.status === "active");
+      const normalIdle = list.filter((r) => isNormal(r) && r.status !== "active");
+      const redirects = list.filter(isRedirect);
+      return [...normalActive, ...normalIdle, ...redirects];
+    }
+  }
 }
 
 export default function LiveList() {
   const { isAdmin, hasUserPerm } = useAuth();
-  const [rooms, setRooms] = useState<RoomItem[]>([]);
-  const [category, setCategory] = useState("");
+  const [tab, setTab] = useState<string>("");
   const [query, setQuery] = useState("");
+  const [rooms, setRooms] = useState<RoomItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [hotVods, setHotVods] = useState<VodHotItem[]>([]);
   const queryRef = useRef("");
+  // 精彩直播分页状态
+  const [wondRooms, setWondRooms] = useState<RoomItem[]>([]);
+  const [wondPage, setWondPage] = useState(1);
+  const [wondHasMore, setWondHasMore] = useState(false);
+  const [wondLoadingMore, setWondLoadingMore] = useState(false);
+  const [plazaDegraded, setPlazaDegraded] = useState(false);
+  const wondReqId = useRef(0);
 
-  // 「热门影视」分区数据：/vod/hot 播放量 top100（需登录；未登录时静默为空）
-  useEffect(() => {
-    if (category !== "热门影视") return;
-    let alive = true;
-    get<VodHotItem[]>("/vod/hot")
-      .then((r) => alive && setHotVods(Array.isArray(r) ? r : []))
-      .catch(() => alive && setHotVods([]));
-    return () => {
-      alive = false;
-    };
-  }, [category]);
+  /** 拉取一页广场数据；搜索词非空或接口失败时本地派生（/room/list 全量） */
+  const fetchPage = useCallback(
+    async (key: PlazaTabKey, page: number): Promise<PlazaPage> => {
+      // 搜索走本地派生：/room/plaza 契约不含 q，避免每敲一个字打聚合接口
+      if (queryRef.current) {
+        const list = await get<RoomItem[]>("/room/list?q=" + encodeURIComponent(queryRef.current));
+        const derived = deriveRooms(list ?? [], key);
+        if (key === "wonderful") {
+          const start = (page - 1) * WOND_PAGE_SIZE;
+          return { rooms: derived.slice(start, start + WOND_PAGE_SIZE), hasMore: start + WOND_PAGE_SIZE < derived.length };
+        }
+        return { rooms: derived, hasMore: false };
+      }
+      const params = new URLSearchParams();
+      if (key) params.set("tab", key);
+      params.set("page", String(page));
+      params.set("pageSize", String(WOND_PAGE_SIZE));
+      const data = await get<PlazaPage | RoomItem[]>(`/room/plaza?${params.toString()}`);
+      if (Array.isArray(data)) {
+        return { rooms: data, hasMore: data.length >= WOND_PAGE_SIZE };
+      }
+      return { rooms: data?.rooms ?? [], hasMore: Boolean(data?.hasMore) };
+    },
+    [],
+  );
 
-  useEffect(() => {
-    let alive = true;
+  // 主加载：tab/query 变化或切回前台时整页重置
+  const load = useCallback(async () => {
+    const key = tab as PlazaTabKey;
+    const myReq = ++wondReqId.current;
     setLoading(true);
-    const params = new URLSearchParams();
-    if (category) params.set("category", category);
-    if (queryRef.current) params.set("q", queryRef.current);
-    const qs = params.toString();
+    try {
+      let result: PlazaPage;
+      try {
+        result = await fetchPage(key, 1);
+        setPlazaDegraded(false);
+      } catch {
+        // plaza 未上线/失败：降级 /room/list 同口径派生（redirect 房恒 idle 放行在前端派生口径内已处理）
+        const list = await get<RoomItem[]>("/room/list");
+        const derived = deriveRooms(list ?? [], key);
+        if (key === "wonderful") {
+          result = { rooms: derived.slice(0, WOND_PAGE_SIZE), hasMore: derived.length > WOND_PAGE_SIZE };
+        } else {
+          result = { rooms: derived, hasMore: false };
+        }
+        setPlazaDegraded(true);
+      }
+      if (myReq !== wondReqId.current) return; // 过期响应丢弃
+      if (key === "wonderful") {
+        setWondRooms(result.rooms);
+        setWondPage(1);
+        setWondHasMore(result.hasMore);
+      } else {
+        setRooms(result.rooms);
+      }
+      setLoading(false);
+    } catch {
+      if (myReq === wondReqId.current) setLoading(false);
+    }
+  }, [tab, fetchPage]);
 
-    const load = () => {
-      get<RoomItem[]>(`/room/list${qs ? `?${qs}` : ""}`)
-        .then((r) => {
-          if (!alive) return;
-          // 引流频道房（TVBox 订阅/外部直链）无推流会话，恒 idle 但可点播——放行；
-          // normal 房仍只显示真实开播中
-          setRooms(r.filter((x) => x.status === "active" || x.roomType === "redirect"));
-          setLoading(false);
-        })
-        .catch(() => alive && setLoading(false));
-    };
-    load();
-    // 后台标签页不轮询，省带宽/电量；切回前台立即拉一次
+  useEffect(() => {
+    void load();
+    // 精彩直播是分页拉取，不做轮询（避免翻页重复加载第一页）；其余标签保持 20s 轮询
+    if (tab === "wonderful") return;
     const timer = setInterval(() => {
-      if (!document.hidden) load();
+      if (!document.hidden) void load();
     }, 20000);
     const onVisible = () => {
-      if (!document.hidden) load();
+      if (!document.hidden) void load();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      alive = false;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [category, query]);
+  }, [load, tab]);
+
+  /** 精彩直播加载更多（只对 wonderful 生效） */
+  const loadMoreWonderful = useCallback(async () => {
+    if (tab !== "wonderful" || wondLoadingMore || !wondHasMore) return;
+    setWondLoadingMore(true);
+    const next = wondPage + 1;
+    const myReq = ++wondReqId.current;
+    try {
+      let result: PlazaPage;
+      try {
+        result = await fetchPage("wonderful", next);
+        setPlazaDegraded(false);
+      } catch {
+        const list = await get<RoomItem[]>("/room/list");
+        const derived = deriveRooms(list ?? [], "wonderful");
+        const start = (next - 1) * WOND_PAGE_SIZE;
+        result = { rooms: derived.slice(start, start + WOND_PAGE_SIZE), hasMore: start + WOND_PAGE_SIZE < derived.length };
+        setPlazaDegraded(true);
+      }
+      if (myReq !== wondReqId.current) return;
+      setWondRooms((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        return [...prev, ...result.rooms.filter((r) => !seen.has(r.id))];
+      });
+      setWondPage(next);
+      setWondHasMore(result.hasMore);
+    } catch {
+      /* keep */
+    } finally {
+      if (myReq === wondReqId.current) setWondLoadingMore(false);
+    }
+  }, [tab, wondLoadingMore, wondHasMore, wondPage, fetchPage]);
+
+  const currentTab = PLAZA_TABS.find((t) => t.key === tab) ?? PLAZA_TABS[0];
+  const data = tab === "wonderful" ? wondRooms : rooms;
 
   return (
     <div className="container">
@@ -175,23 +208,16 @@ export default function LiveList() {
       </div>
 
       <div style={{ marginBottom: 20 }}>
-        <CategoryTabs value={category} onChange={setCategory} />
+        <CategoryTabs value={tab} onChange={setTab} />
       </div>
 
-      {category === "热门影视" ? (
-        hotVods.length === 0 ? (
-          <div className="empty" style={{ padding: "80px 0" }}>
-            <div style={{ fontSize: 44, marginBottom: 12 }}>🎬</div>
-            <p style={{ margin: "0 0 18px" }}>暂无影视内容，敬请期待</p>
-          </div>
-        ) : (
-          <div className="grid grid-3">
-            {hotVods.map((v, i) => (
-              <VodCardItem key={v.id} vod={v} rank={i + 1} />
-            ))}
-          </div>
-        )
-      ) : loading && rooms.length === 0 ? (
+      {plazaDegraded && (
+        <p className="muted small" style={{ marginTop: -8, marginBottom: 12 }}>
+          广场服务升级中，已切换本地排序
+        </p>
+      )}
+
+      {loading && data.length === 0 ? (
         <div className="grid grid-3" aria-hidden>
           {[0, 1, 2].map((i) => (
             <div className="card" key={i}>
@@ -201,19 +227,21 @@ export default function LiveList() {
             </div>
           ))}
         </div>
-      ) : rooms.length === 0 ? (
+      ) : data.length === 0 ? (
         <div className="empty" style={{ padding: "80px 0" }}>
           <div style={{ fontSize: 44, marginBottom: 12 }}>📺</div>
           <p style={{ margin: "0 0 18px" }}>
-            {query || category ? "没有匹配的直播间" : "暂时没有正在进行的直播"}
+            {query ? "没有匹配的直播间" : currentTab.label === "全部" ? "暂时没有正在进行的直播" : `暂无「${currentTab.label}」内容`}
           </p>
-          <Link className="btn btn-primary" to="/">
-            去开一场直播
-          </Link>
+          {!query && currentTab.label === "全部" ? (
+            <Link className="btn btn-primary" to="/">
+              去开一场直播
+            </Link>
+          ) : null}
         </div>
       ) : (
         <div className="grid grid-3">
-          {rooms.map((r) => (
+          {data.map((r) => (
             <Link
               to={`/room/${r.id}`}
               key={r.id}
@@ -223,7 +251,13 @@ export default function LiveList() {
               <LiveThumb roomId={r.id} playbackUrl={r.playbackUrl} />
               <div className="flex between" style={{ marginTop: 14 }}>
                 <span className="flex" style={{ gap: 6 }}>
-                  <span className="badge badge-live">直播中</span>
+                  {r.roomType === "redirect" ? (
+                    <span className="badge badge-warn">精彩直播</span>
+                  ) : r.status === "active" ? (
+                    <span className="badge badge-live">直播中</span>
+                  ) : (
+                    <span className="badge">未开播</span>
+                  )}
                   {r.isPaid === true && <span className="badge badge-warn">💰付费</span>}
                 </span>
                 <span className="badge">👀 {r.viewerCount}</span>
@@ -234,6 +268,20 @@ export default function LiveList() {
               </p>
             </Link>
           ))}
+        </div>
+      )}
+
+      {tab === "wonderful" && wondRooms.length > 0 && (
+        <div style={{ textAlign: "center", padding: "16px 0" }}>
+          {wondLoadingMore ? (
+            <span className="muted small">加载中…</span>
+          ) : wondHasMore ? (
+            <button className="btn btn-sm" onClick={() => void loadMoreWonderful()}>
+              加载更多
+            </button>
+          ) : (
+            <span className="muted small">没有更多了</span>
+          )}
         </div>
       )}
     </div>
