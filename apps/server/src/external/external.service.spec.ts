@@ -32,6 +32,12 @@ vi.mock("../common/room-store", () => roomStore);
 const admin = vi.hoisted(() => ({ resolveAdmin: vi.fn(async () => null) }));
 vi.mock("../common/admin", () => admin);
 
+// 预检桩：默认全部可达（预检分支自身的行为在 precheck 专项 spec 里测）
+vi.mock("../rooms/room-health.service", () => ({
+  probeUrlOnce: vi.fn(async () => true),
+  PROBE_UA: "test-ua",
+}));
+
 // 不真实 spawn：拦截到受控 child process
 const spawnMock = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock("child_process", () => ({ spawn: spawnMock.spawn }));

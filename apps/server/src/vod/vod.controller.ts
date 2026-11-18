@@ -1,8 +1,9 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
 import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
 import { BizException } from "../common/errors";
+import { probeUrlOnce } from "../rooms/room-health.service";
 import { VipService } from "../vip/vip.service";
 import {
   createVodSource,
@@ -11,23 +12,37 @@ import {
   incrVodPlayCount,
   listHotVodCards,
   listVodCards,
+  listVodCardsByTag,
   listVodSources,
   updateVodSource,
   type VodSourceInput,
 } from "./vod-store";
+import { listContentTagsBatch } from "../tags/tag-store";
 
 /** 管理端影视源 CRUD（管理员鉴权；url 仅管理员可见） */
 @Controller("admin/vod")
 @UseGuards(RequireAdminGuard)
 export class AdminVodController {
   @Get("list")
-  list() {
-    return listVodSources();
+  async list() {
+    // 管理列表附 tagIds（编辑表单回显所属标签；管理端可见，前台卡片投影仍不带）
+    const rows = await listVodSources();
+    const tagMap = await listContentTagsBatch("vod", rows.map((r) => r.id));
+    return rows.map((r) => ({ ...r, tagIds: tagMap.get(r.id) ?? [] }));
   }
 
   @Post("create")
   async create(@Req() req: AuthedRequest, @Body() body: VodSourceInput) {
-    const row = await createVodSource(validate(body));
+    const input = validate(body);
+    // 添加前预检（用户核心需求）：点播直链不可达 → 拒绝创建（http/https 才有探测意义，
+    // rtmp(s) 播放器走流媒体协议、HTTP 探测不通属正常，跳过预检）
+    if (/^https?:\/\//i.test(input.url)) {
+      const reachable = await probeUrlOnce(input.url, 5000);
+      if (!reachable) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消添加");
+      }
+    }
+    const row = await createVodSource(input);
     await writeAdminAuditLog("vod.create", req.user!.sub, { id: row.id, name: row.name });
     return row;
   }
@@ -57,10 +72,12 @@ export class AdminVodController {
 export class VodController {
   constructor(private readonly vip: VipService) {}
 
-  /** 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url */
+  /** 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url；?tag= 按标签过滤 */
   @Get("list")
   @UseGuards(AuthGuard)
-  list() {
+  list(@Query("tag") tag?: string) {
+    const tagId = (tag ?? "").trim();
+    if (tagId) return listVodCardsByTag(tagId);
     return listVodCards();
   }
 
@@ -109,5 +126,6 @@ function validate(input: VodSourceInput): VodSourceInput {
     cover,
     category,
     sort: Math.floor(Number(input?.sort ?? 0)) || 0,
+    tagIds: Array.isArray(input?.tagIds) ? input.tagIds : undefined,
   };
 }

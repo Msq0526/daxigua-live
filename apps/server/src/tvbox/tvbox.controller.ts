@@ -111,21 +111,24 @@ export class TvboxController {
 
   /* ---------------- TVBox 订阅源管理（admin 内容源第三 tab） ---------------- */
 
-  /** 摄入订阅源：服务端拉取解析（TXT/M3U/config.json 自动探测）→ 每条频道建 redirect 房 */
+  /** 摄入订阅源：服务端拉取解析 → 每条频道预检（不可达跳过）→ 建房+绑标签 */
   @Post("subs")
   @UseGuards(RequireAdminGuard)
   async ingestSub(
     @Req() req: AuthedRequest,
-    @Body() body: { name: string; subUrl: string },
+    @Body() body: { name: string; subUrl: string; tagIds?: string[] },
   ) {
     const result = await this.tvbox.ingestSub(req.user!.sub, {
       name: body.name,
       subUrl: body.subUrl,
+      tagIds: Array.isArray(body?.tagIds) ? body.tagIds : undefined,
     });
     await writeAdminAuditLog("tvbox.sub_ingest", req.user!.sub, {
       id: result.id,
       name: result.name,
       channels: result.channelCount,
+      imported: result.imported,
+      skipped: result.skipped,
     });
     return result;
   }

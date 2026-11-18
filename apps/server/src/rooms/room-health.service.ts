@@ -60,9 +60,9 @@ export async function probeUrlOnce(url: string, timeoutMs: number): Promise<bool
 }
 
 /**
- * 死链健康检查服务：定时批量探测 redirect 房 playback_url（Interval 默认 10 分钟，可配置）。
+ * 死链健康检查服务：定时批量探测 redirect 房 playback_url（Interval 默认 3 分钟，可配置）。
  * 连续 2 次不可达 → rooms.last_check_failed=1（/room/list 对该类房不返回，不能看的不展示）；
- * 连续失败后任一轮恢复可达 → 清标记。
+ * 连续失败后任一轮恢复可达 → 清标记。即 3 分钟/轮 × 2 轮 ≈ **6 分钟内下线**（用户拍板提速）。
  *
  * 「连续 2 次」的表达：DB 单列 last_check_failed + 进程内挂起表 pendingFail——
  * 未标记房第一次失败 → 挂起（pendingFail+1）；挂起房再失败 → 落标记；
@@ -84,7 +84,7 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
       this.logger.log("room-health 已禁用（ROOM_HEALTH_ENABLED=false）");
       return;
     }
-    // 首轮全量探测立即后台执行（501 房并发 10 约 3~5 分钟，不阻塞启动）
+    // 首轮全量探测立即后台执行（redirect 房多时并发 10 需几分钟，不阻塞启动）
     void this.runRound("startup").catch((e: unknown) => {
       this.logger.error(`首轮探测失败: ${e instanceof Error ? e.message : String(e)}`);
     });
@@ -124,7 +124,12 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
         let ok: boolean;
         if (url) {
           stats.probed += 1;
-          ok = await probeUrlOnce(url, config.roomHealthTimeoutMs);
+          // external 源房存的是相对播放地址（/hls/ext_x/index.m3u8）：
+          // fetch 不接受相对 URL，必须按 appBaseUrl 补全后再探测（否则健康房恒判死 → 3min 快速下线误杀）
+          const absolute = /^https?:\/\//i.test(url)
+            ? url
+            : `${(config.appBaseUrl ?? "").replace(/\/+$/, "")}${url.startsWith("/") ? "" : "/"}${url}`;
+          ok = await probeUrlOnce(absolute, config.roomHealthTimeoutMs);
         } else {
           // 无播放地址：直接视为不可达，不消耗网络探测
           ok = false;

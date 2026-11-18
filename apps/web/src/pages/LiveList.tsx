@@ -27,6 +27,12 @@ interface PlazaPage {
   hasMore: boolean;
 }
 
+/** 标签（/tags/list 投影） */
+interface TagRow {
+  id: string;
+  name: string;
+}
+
 const WOND_PAGE_SIZE = 50;
 
 /** 广场四标签（用户拍板），与 CategoryTabs / mobile ListScreen 对齐 */
@@ -69,10 +75,21 @@ export default function LiveList() {
   const [wondLoadingMore, setWondLoadingMore] = useState(false);
   const [plazaDegraded, setPlazaDegraded] = useState(false);
   const wondReqId = useRef(0);
+  // 精彩直播标签二级筛选（""=全部）
+  const [tags, setTags] = useState<TagRow[]>([]);
+  const [wondTag, setWondTag] = useState("");
+
+  // 标签列表拉一次（登录才可见广场数据；未登录拉失败静默）
+  useEffect(() => {
+    get<TagRow[]>("/tags/list")
+      .then(setTags)
+      .catch(() => undefined);
+  }, []);
 
   /** 拉取一页广场数据；搜索词非空或接口失败时本地派生（/room/list 全量） */
   const fetchPage = useCallback(
-    async (key: PlazaTabKey, page: number): Promise<PlazaPage> => {
+    async (key: PlazaTabKey, page: number, tag?: string): Promise<PlazaPage> => {
+      // 标签筛选（仅 wonderful 下传 tag）：走 plaza 接口 ?tag= 参数
       // 搜索走本地派生：/room/plaza 契约不含 q，避免每敲一个字打聚合接口
       if (queryRef.current) {
         const list = await get<RoomItem[]>("/room/list?q=" + encodeURIComponent(queryRef.current));
@@ -85,6 +102,7 @@ export default function LiveList() {
       }
       const params = new URLSearchParams();
       if (key) params.set("tab", key);
+      if (tag && key === "wonderful") params.set("tag", tag);
       params.set("page", String(page));
       params.set("pageSize", String(WOND_PAGE_SIZE));
       const data = await get<PlazaPage | RoomItem[]>(`/room/plaza?${params.toString()}`);
@@ -96,7 +114,7 @@ export default function LiveList() {
     [],
   );
 
-  // 主加载：tab/query 变化或切回前台时整页重置
+  // 主加载：tab/query/wondTag 变化或切回前台时整页重置
   const load = useCallback(async () => {
     const key = tab as PlazaTabKey;
     const myReq = ++wondReqId.current;
@@ -104,7 +122,7 @@ export default function LiveList() {
     try {
       let result: PlazaPage;
       try {
-        result = await fetchPage(key, 1);
+        result = await fetchPage(key, 1, wondTag);
         setPlazaDegraded(false);
       } catch {
         // plaza 未上线/失败：降级 /room/list 同口径派生（redirect 房恒 idle 放行在前端派生口径内已处理）
@@ -129,7 +147,7 @@ export default function LiveList() {
     } catch {
       if (myReq === wondReqId.current) setLoading(false);
     }
-  }, [tab, fetchPage]);
+  }, [tab, wondTag, fetchPage]);
 
   useEffect(() => {
     void load();
@@ -148,7 +166,7 @@ export default function LiveList() {
     };
   }, [load, tab]);
 
-  /** 精彩直播加载更多（只对 wonderful 生效） */
+  /** 精彩直播加载更多（只对 wonderful 生效；带上当前标签筛选） */
   const loadMoreWonderful = useCallback(async () => {
     if (tab !== "wonderful" || wondLoadingMore || !wondHasMore) return;
     setWondLoadingMore(true);
@@ -157,7 +175,7 @@ export default function LiveList() {
     try {
       let result: PlazaPage;
       try {
-        result = await fetchPage("wonderful", next);
+        result = await fetchPage("wonderful", next, wondTag);
         setPlazaDegraded(false);
       } catch {
         const list = await get<RoomItem[]>("/room/list");
@@ -178,7 +196,7 @@ export default function LiveList() {
     } finally {
       if (myReq === wondReqId.current) setWondLoadingMore(false);
     }
-  }, [tab, wondLoadingMore, wondHasMore, wondPage, fetchPage]);
+  }, [tab, wondTag, wondLoadingMore, wondHasMore, wondPage, fetchPage]);
 
   const currentTab = PLAZA_TABS.find((t) => t.key === tab) ?? PLAZA_TABS[0];
   const data = tab === "wonderful" ? wondRooms : rooms;
@@ -211,6 +229,27 @@ export default function LiveList() {
         <CategoryTabs value={tab} onChange={setTab} />
       </div>
 
+      {/* 精彩直播 tab 内的标签二级筛选 chips */}
+      {tab === "wonderful" && tags.length > 0 && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
+          <button
+            className={wondTag === "" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+            onClick={() => setWondTag("")}
+          >
+            全部
+          </button>
+          {tags.map((t) => (
+            <button
+              key={t.id}
+              className={wondTag === t.id ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              onClick={() => setWondTag(t.id)}
+            >
+              {t.name}
+            </button>
+          ))}
+        </div>
+      )}
+
       {plazaDegraded && (
         <p className="muted small" style={{ marginTop: -8, marginBottom: 12 }}>
           广场服务升级中，已切换本地排序
@@ -231,7 +270,13 @@ export default function LiveList() {
         <div className="empty" style={{ padding: "80px 0" }}>
           <div style={{ fontSize: 44, marginBottom: 12 }}>📺</div>
           <p style={{ margin: "0 0 18px" }}>
-            {query ? "没有匹配的直播间" : currentTab.label === "全部" ? "暂时没有正在进行的直播" : `暂无「${currentTab.label}」内容`}
+            {query
+              ? "没有匹配的直播间"
+              : currentTab.label === "全部"
+                ? "暂时没有正在进行的直播"
+                : wondTag && currentTab.label === "精彩直播"
+                  ? "该标签下暂无内容"
+                  : `暂无「${currentTab.label}」内容`}
           </p>
           {!query && currentTab.label === "全部" ? (
             <Link className="btn btn-primary" to="/">

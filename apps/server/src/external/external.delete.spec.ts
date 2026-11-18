@@ -102,6 +102,12 @@ vi.mock("../common/audit", () => ({
   }),
 }));
 
+// 预检桩：默认全部可达（预检分支自身的行为在 precheck 专项 spec 里测）
+vi.mock("../rooms/room-health.service", () => ({
+  probeUrlOnce: vi.fn(async () => true),
+  PROBE_UA: "test-ua",
+}));
+
 // admin 判定：actor u_admin 是管理员，u_owner 是创建者本人，其他 403
 vi.mock("../common/admin", () => ({
   resolveAdmin: vi.fn(async (userId: string) => (userId === "u_admin" ? { isSuperAdmin: true } : null)),

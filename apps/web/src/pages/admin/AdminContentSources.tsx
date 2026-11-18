@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import Modal from "../../components/Modal";
+import TagPicker, { fetchAdminTags, tagNamesOf, type TagRow } from "../../components/TagPicker";
 import { ApiError, del, get, post, put } from "../../lib/api";
 
 /**
@@ -57,7 +58,7 @@ function useFlash(): [string, (t: string) => void] {
 
 /* ---------------- tab a) 直链内容（点播 + 直播 合并） ---------------- */
 
-/** 点播行（vod_sources 投影，管理员可见 url） */
+/** 点播行（vod_sources 投影，管理员可见 url + 所属标签） */
 interface VodRow {
   id: string;
   name: string;
@@ -66,9 +67,10 @@ interface VodRow {
   category: string;
   sort: number;
   playCount: number;
+  tagIds?: string[];
 }
 
-/** 直播源行（external_sources 投影，附房间信息） */
+/** 直播源行（external_sources 投影，附房间信息 + 所属标签） */
 interface LiveRow {
   id: string;
   roomId: string;
@@ -79,6 +81,7 @@ interface LiveRow {
   whepUrl?: string;
   roomTitle?: string;
   roomStatus?: string;
+  tagIds?: string[];
 }
 
 type DirectKind = "vod" | "live";
@@ -95,6 +98,8 @@ interface DirectItem {
   /** 点播：排序/播放量；直播：— */
   sort: number;
   playCount: number;
+  /** 所属标签（两处接口都已下发 tagIds） */
+  tagIds?: string[];
   /** 直播专用 */
   status?: LiveRow["status"];
   playbackUrl?: string;
@@ -117,6 +122,8 @@ interface DirectFormState {
   category: string;
   sort: string;
   consent: boolean;
+  /** 所属标签（可多选可不选） */
+  tagIds: string[];
 }
 
 const DIRECT_EMPTY: DirectFormState = {
@@ -128,9 +135,10 @@ const DIRECT_EMPTY: DirectFormState = {
   category: "电视剧",
   sort: "0",
   consent: false,
+  tagIds: [],
 };
 
-function DirectLinksPanel() {
+function DirectLinksPanel({ tags: tagList }: { tags: TagRow[] }) {
   const [rows, setRows] = useState<VodRow[]>([]);
   const [lives, setLives] = useState<LiveRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -187,6 +195,7 @@ function DirectLinksPanel() {
         category: item.category,
         sort: String(item.sort),
         consent: false,
+        tagIds: item.tagIds ?? [],
       });
     } else {
       setForm({
@@ -198,6 +207,7 @@ function DirectLinksPanel() {
         category: "",
         sort: "0",
         consent: true,
+        tagIds: item.tagIds ?? [],
       });
     }
     setFormErr("");
@@ -230,6 +240,7 @@ function DirectLinksPanel() {
           cover: form.cover.trim() || undefined,
           category: form.category.trim() || "电视剧",
           sort: Number(form.sort) || 0,
+          tagIds: form.tagIds,
         };
         if (editing) {
           await put("/admin/vod/update", { id: form.id, ...body });
@@ -239,7 +250,7 @@ function DirectLinksPanel() {
           flash("已添加点播内容（影视页可见）");
         }
       } else {
-        const body = { name: form.name.trim(), sourceUrl: form.url.trim(), consent: true };
+        const body = { name: form.name.trim(), sourceUrl: form.url.trim(), consent: true, tagIds: form.tagIds };
         if (editing) {
           await put("/external/sources", { id: form.id, ...body });
           flash("已保存修改");
@@ -331,6 +342,7 @@ function DirectLinksPanel() {
       category: r.category,
       sort: r.sort,
       playCount: r.playCount,
+      tagIds: r.tagIds ?? [],
     })),
     ...lives.map<DirectItem>((s) => ({
       kind: "live",
@@ -341,6 +353,7 @@ function DirectLinksPanel() {
       category: "",
       sort: 0,
       playCount: 0,
+      tagIds: s.tagIds ?? [],
       status: s.status,
       playbackUrl: s.playbackUrl,
       roomStatus: s.roomStatus,
@@ -428,6 +441,9 @@ function DirectLinksPanel() {
                         </span>
                       )}
                       <b style={{ fontSize: 14 }}>{item.name}</b>
+                      {item.tagIds && item.tagIds.length > 0 && (
+                        <span className="muted small">🏷 {tagNamesOf(tagList, item.tagIds)}</span>
+                      )}
                       {item.kind === "vod" ? (
                         <>
                           <span className="muted small">{item.category || "未分类"}</span>
@@ -528,6 +544,20 @@ function DirectLinksPanel() {
               maxLength={512}
               placeholder={form.kind === "vod" ? "https://example.com/video.m3u8" : "https://example.com/live/stream.m3u8"}
               onChange={(e) => setForm({ ...form, url: e.target.value })}
+            />
+            <p className="muted small" style={{ margin: "6px 0 0" }}>
+              保存前服务端会先探测该地址（5 秒超时）：不可达将拒绝添加并提示。
+            </p>
+          </div>
+
+          {/* 所属标签：可多选可不选 */}
+          <div className="field">
+            <label>所属标签（可多选，可不选）</label>
+            <TagPicker
+              tags={tagList}
+              selected={form.tagIds}
+              onChange={(ids) => setForm({ ...form, tagIds: ids })}
+              disabled={busy}
             />
           </div>
 
@@ -659,7 +689,7 @@ interface TvboxSubRow {
   createdAt: number;
 }
 
-function TvboxPanel() {
+function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
   const [subs, setSubs] = useState<TvboxSubRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -667,6 +697,7 @@ function TvboxPanel() {
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState("");
   const [subUrl, setSubUrl] = useState("");
+  const [tagIds, setTagIds] = useState<string[]>([]);
   const [formErr, setFormErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
   // 批量勾选删除
@@ -694,6 +725,7 @@ function TvboxPanel() {
   const openCreate = () => {
     setName("");
     setSubUrl("");
+    setTagIds([]);
     setFormErr("");
     setModalOpen(true);
   };
@@ -711,11 +743,13 @@ function TvboxPanel() {
     setSubmitting(true);
     setFormErr("");
     try {
-      const r = await post<{ channelCount: number }>("/tvbox/subs", {
+      const r = await post<{ channelCount: number; imported: number; skipped: number }>("/tvbox/subs", {
         name: name.trim(),
         subUrl: subUrl.trim(),
+        tagIds,
       });
-      flash(`订阅成功：已导入 ${r.channelCount} 个频道到影视区`);
+      const skippedNote = r.skipped > 0 ? `，${r.skipped} 条不可达已跳过` : "";
+      flash(`订阅成功：导入 ${r.imported} 个频道到影视区${skippedNote}`);
       setModalOpen(false);
       reload();
     } catch (e) {
@@ -905,9 +939,17 @@ function TvboxPanel() {
               onChange={(e) => setSubUrl(e.target.value)}
             />
           </div>
+
+          {/* 所属标签：导入的频道批量绑标签（可多选可不选） */}
+          <div className="field">
+            <label>所属标签（导入频道统一挂上，可多选可不选）</label>
+            <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} />
+          </div>
+
           <p className="muted small" style={{ margin: "0 0 14px" }}>
-            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别，
-            解析失败的行自动跳过；导入的频道将出现在直播广场影视区。
+            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
+            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时），
+            <strong>不可达的频道直接跳过不入库</strong>，导入完成后提示「导入 N 条 / 跳过 M 条不可达」。
           </p>
           <div className="flex" style={{ gap: 10 }}>
             <button
@@ -927,17 +969,201 @@ function TvboxPanel() {
   );
 }
 
+/* ---------------- tab c) 🏷 标签管理 ---------------- */
+
+function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => void }) {
+  const [flashMsg, flash] = useFlash();
+  const [err, setErr] = useState("");
+  const [newName, setNewName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+
+  const create = async () => {
+    const name = newName.trim();
+    if (!name) {
+      setErr("请填写标签名");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await post("/admin/tags/create", { name });
+      setNewName("");
+      flash("标签已创建");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startRename = (t: TagRow) => {
+    setRenamingId(t.id);
+    setRenameValue(t.name);
+  };
+
+  const submitRename = async () => {
+    if (!renamingId) return;
+    const name = renameValue.trim();
+    if (!name) {
+      setErr("请填写标签名");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await put("/admin/tags/rename", { id: renamingId, name });
+      setRenamingId(null);
+      flash("已重命名");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (t: TagRow) => {
+    if (!window.confirm(`确认删除标签「${t.name}」？内容与该标签的关联将一并解除。`)) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await del("/admin/tags/delete", { id: t.id });
+      flash("标签已删除");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <div
+        className="card"
+        style={{
+          padding: "12px 18px",
+          marginBottom: 16,
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          borderLeft: "3px solid var(--accent)",
+        }}
+      >
+        <span style={{ fontSize: 18 }}>🏷</span>
+        <span className="small">
+          标签用于给直链内容（点播/直播/TVBox 频道）归类，用户在「影视」页和「精彩直播」里按标签筛选。
+          <strong>内置标签不可删除或改名</strong>；删除标签会级联解除内容关联，内容本身不受影响。
+        </span>
+      </div>
+
+      <div className="flex" style={{ gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        <input
+          className="input"
+          style={{ width: 220 }}
+          value={newName}
+          maxLength={64}
+          placeholder="新标签名称，如：纪录片"
+          onChange={(e) => setNewName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void create();
+          }}
+        />
+        <button className="btn btn-primary" disabled={busy} onClick={() => void create()}>
+          ＋ 新增标签
+        </button>
+      </div>
+
+      {err && <div className="alert alert-error">{err}</div>}
+      {flashMsg && <div className="alert alert-success">{flashMsg}</div>}
+
+      {tags.length === 0 ? (
+        <div className="empty">还没有标签，在上方输入名称创建第一个</div>
+      ) : (
+        <div style={{ display: "grid", gap: 10 }}>
+          {tags.map((t) => (
+            <div key={t.id} className="card">
+              <div className="flex between" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                <div className="flex" style={{ gap: 8, alignItems: "center" }}>
+                  {renamingId === t.id ? (
+                    <>
+                      <input
+                        className="input"
+                        style={{ width: 200 }}
+                        value={renameValue}
+                        maxLength={64}
+                        onChange={(e) => setRenameValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void submitRename();
+                        }}
+                      />
+                      <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void submitRename()}>
+                        保存
+                      </button>
+                      <button className="btn btn-sm" onClick={() => setRenamingId(null)}>
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <b style={{ fontSize: 14 }}>{t.name}</b>
+                      {t.builtin && <span className="badge">内置</span>}
+                    </>
+                  )}
+                </div>
+                {renamingId !== t.id && (
+                  <div className="flex" style={{ gap: 8 }}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={busy || t.builtin}
+                      title={t.builtin ? "内置标签不可改名" : undefined}
+                      onClick={() => startRename(t)}
+                    >
+                      重命名
+                    </button>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      disabled={busy || t.builtin}
+                      title={t.builtin ? "内置标签不可删除" : undefined}
+                      onClick={() => void remove(t)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- 合并页主体 ---------------- */
 
-type TabKey = "direct" | "tvbox";
+type TabKey = "direct" | "tvbox" | "tags";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "direct", label: "🔗 直链内容" },
   { key: "tvbox", label: "🤖 TVBox 订阅" },
+  { key: "tags", label: "🏷 标签管理" },
 ];
 
 export default function AdminContentSources() {
   const [tab, setTab] = useState<TabKey>("direct");
+  const [tags, setTags] = useState<TagRow[]>([]);
+
+  const reloadTags = useCallback(() => {
+    void fetchAdminTags().then(setTags);
+  }, []);
+
+  useEffect(() => {
+    reloadTags();
+  }, [reloadTags]);
 
   return (
     <div>
@@ -946,8 +1172,8 @@ export default function AdminContentSources() {
       {/* 公共说明：两类内容源的区别 */}
       <div className="card" style={{ marginBottom: 18, padding: "14px 18px" }}>
         <p className="small" style={{ margin: 0, lineHeight: 1.9 }}>
-          <strong>🔗 直链内容</strong>：管理员直接填名称+直链地址（<strong>🎬 点播</strong> mp4/m3u8 影片在「影视」页观看、会员专享；<strong>🔴 直播</strong> 实时流自动建直播间拉流、出现在直播广场）；
-          <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（TXT/M3U/config.json），删除订阅时直播间一并删除。
+          <strong>🔗 直链内容</strong>：管理员直接填名称+直链地址（<strong>🎬 点播</strong> mp4/m3u8 影片在「影视」页观看、会员专享；<strong>🔴 直播</strong> 实时流自动建直播间拉流、出现在直播广场），保存前服务端先探测可达性；<strong>🏷 标签</strong>：添加时可多选，用户在影视页/精彩直播按标签筛选；
+          <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（逐条预检，不可达跳过），删除订阅时直播间一并删除。
         </p>
       </div>
 
@@ -964,8 +1190,9 @@ export default function AdminContentSources() {
         ))}
       </div>
 
-      {tab === "direct" && <DirectLinksPanel />}
-      {tab === "tvbox" && <TvboxPanel />}
+      {tab === "direct" && <DirectLinksPanel tags={tags} />}
+      {tab === "tvbox" && <TvboxPanel tags={tags} />}
+      {tab === "tags" && <TagManagePanel tags={tags} onChanged={reloadTags} />}
     </div>
   );
 }

@@ -247,6 +247,8 @@ export async function listRooms(opts: {
   offset?: number;
   /** 排除健康检查标记的死链房（广场口径；管理列表不传以保留全量） */
   excludeCheckFailed?: boolean;
+  /** 按房间 id 集合过滤（标签筛选下推 SQL，保证分页计数准确） */
+  ids?: string[];
 }): Promise<RoomListRow[]> {
   const where: string[] = [];
   const params: unknown[] = [];
@@ -276,6 +278,16 @@ export async function listRooms(opts: {
   // 死链引流房（健康检查连续不可达）直接在 SQL 层排除——分页计数才准确
   if (opts.excludeCheckFailed) {
     where.push("(r.last_check_failed = 0 OR r.last_check_failed IS NULL)");
+  }
+  // 标签筛选：命中房间 id 集合下推 SQL（空集合 → 显式 1=0 返回空页，不回退全量）
+  if (opts.ids) {
+    if (opts.ids.length === 0) {
+      where.push("1 = 0");
+    } else {
+      const ph = opts.ids.map(() => "?").join(",");
+      where.push(`r.id IN (${ph})`);
+      params.push(...opts.ids);
+    }
   }
   if (!opts.includeBanned) where.push("r.banned = 0");
   if (opts.publicOnly) where.push("(r.is_public = 1 OR r.status = 'active')");

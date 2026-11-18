@@ -1,5 +1,6 @@
 import { genId } from "../common/audit";
 import { exec, q, q1 } from "../common/mysql";
+import { addContentTag, deleteContentTags, listContentTagsBatch, setContentTags } from "../tags/tag-store";
 
 /**
  * 影视点播源（TVBox-lite 直连版）—— MySQL 存储。
@@ -24,6 +25,8 @@ export interface VodCard {
   category: string;
   sort: number;
   playCount: number;
+  /** 命中的标签 id 列表（前台按 id 高亮筛选；仅 ?tag= 查询路径下发，普通列表为空省流量） */
+  tagIds?: string[];
 }
 
 interface RawVodSource {
@@ -50,8 +53,16 @@ function mapRow(r: RawVodSource): VodSourceRow {
   };
 }
 
-function toCard(r: VodSourceRow): VodCard {
-  return { id: r.id, name: r.name, cover: r.cover, category: r.category, sort: r.sort, playCount: r.playCount };
+function toCard(r: VodSourceRow, tagIds?: string[]): VodCard {
+  return {
+    id: r.id,
+    name: r.name,
+    cover: r.cover,
+    category: r.category,
+    sort: r.sort,
+    playCount: r.playCount,
+    ...(tagIds ? { tagIds } : {}),
+  };
 }
 
 /** SELECT 公共列清单（含 play_count） */
@@ -66,7 +77,25 @@ export async function listVodSources(): Promise<VodSourceRow[]> {
 
 /** 前台卡片列表：按 sort 升序，映射时即剥离 url */
 export async function listVodCards(): Promise<VodCard[]> {
-  return (await listVodSources()).map(toCard);
+  return (await listVodSources()).map((r) => toCard(r));
+}
+
+/**
+ * 标签过滤卡片列表（影视页 ?tag= 筛选）：先取标签下内容 id 集合，再在内存过滤 +
+ * 批量附 tagIds（前台高亮当前命中标签用）。标签下无内容 → 空数组（不回退全量）。
+ */
+export async function listVodCardsByTag(tagId: string): Promise<VodCard[]> {
+  const { listContentIdsByTag } = await import("../tags/tag-store");
+  const ids = await listContentIdsByTag("vod", tagId);
+  if (ids.size === 0) return [];
+  const all = await listVodSources();
+  const tagMap = await listContentTagsBatch(
+    "vod",
+    all.filter((r) => ids.has(r.id)).map((r) => r.id),
+  );
+  return all
+    .filter((r) => ids.has(r.id))
+    .map((r) => toCard(r, tagMap.get(r.id) ?? []));
 }
 
 /** 热门影视：按播放量降序取前 N（默认 100），用于广场「热门影视」分区 */
@@ -75,7 +104,7 @@ export async function listHotVodCards(limit = 100): Promise<VodCard[]> {
     `SELECT ${COLS} FROM vod_sources ORDER BY play_count DESC, sort ASC, created_at ASC LIMIT ?`,
     [Math.max(1, Math.min(500, Math.floor(limit)))],
   );
-  return rows.map(mapRow).map(toCard);
+  return rows.map(mapRow).map((r) => toCard(r));
 }
 
 /** 播放计数自增（play 接口成功下发后调用） */
@@ -97,6 +126,8 @@ export interface VodSourceInput {
   cover?: string | null;
   category?: string;
   sort?: number;
+  /** 标签 id 列表（可多选可不选；创建时写入 content_tags 映射） */
+  tagIds?: string[];
 }
 
 export async function createVodSource(input: VodSourceInput): Promise<VodSourceRow> {
@@ -106,6 +137,9 @@ export async function createVodSource(input: VodSourceInput): Promise<VodSourceR
     "INSERT INTO vod_sources (id, name, url, cover, category, sort, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     [id, input.name, input.url, input.cover ?? null, input.category ?? "电视剧", Math.floor(input.sort ?? 0), now],
   );
+  // 标签绑定（可空）：创建后写入映射
+  const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
+  for (const t of tagIds) await addContentTag("vod", id, t);
   return (await getVodSource(id))!;
 }
 
@@ -126,10 +160,14 @@ export async function updateVodSource(
     "UPDATE vod_sources SET name = ?, url = ?, cover = ?, category = ?, sort = ? WHERE id = ?",
     [next.name, next.url, next.cover, next.category, next.sort, id],
   );
+  // 标签编辑：传了 tagIds 才覆盖（未传保持原绑定）
+  if (Array.isArray(patch.tagIds)) await setContentTags("vod", id, patch.tagIds);
   return getVodSource(id);
 }
 
 export async function deleteVodSource(id: string): Promise<boolean> {
   const res = await exec("DELETE FROM vod_sources WHERE id = ?", [id]);
+  // 级联删标签映射（删源后映射成脏引用）
+  await deleteContentTags("vod", id);
   return res.affectedRows > 0;
 }

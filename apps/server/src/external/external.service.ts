@@ -12,6 +12,8 @@ import {
   setRoomField,
   setRoomStatus,
 } from "../common/room-store";
+import { probeUrlOnce } from "../rooms/room-health.service";
+import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
   createExternalSource,
   deleteExternalSource,
@@ -73,7 +75,7 @@ export class ExternalService implements OnModuleInit {
    */
   async create(
     userId: string,
-    input: { name: string; sourceUrl: string; consent?: boolean },
+    input: { name: string; sourceUrl: string; consent?: boolean; tagIds?: string[] },
   ): Promise<ExternalSource & { playbackUrl: string; whepUrl?: string }> {
     if (input.consent !== true) {
       throw new BizException(ErrorCode.FORBIDDEN, "必须勾选「本人自愿上传自己的直播源」");
@@ -89,6 +91,12 @@ export class ExternalService implements OnModuleInit {
     }
     if (sourceUrl.length > 512) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址过长");
+    }
+
+    // 添加前预检（用户核心需求）：源不可达 → 拒绝创建（防止死链房上架后才暴露）
+    const reachable = await probeUrlOnce(sourceUrl, 5000);
+    if (!reachable) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消添加");
     }
 
     // 自动创建 redirect 观看房：owner=操作管理员（不占用其「一账号一房」普通房额度）；
@@ -109,16 +117,33 @@ export class ExternalService implements OnModuleInit {
       consent: true,
       createdBy: userId,
     });
+    // 标签绑定（可多选可不选）：external 源与对应 redirect 房各绑一份（两处过滤口径都要用）
+    const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
+    for (const t of tagIds) await addContentTag("external", id, t);
+    for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
 
     this.startPull(source.id, sourceUrl, roomId);
     return { ...source, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
   }
 
-  /** 全量源列表（admin 内容源管理页）：附对应房间标题与状态 */
+  /** 全量源列表（admin 内容源管理页）：附对应房间标题与状态 + 标签（编辑表单回显用） */
   async listAll(): Promise<
-    Array<ExternalSource & { playbackUrl: string; whepUrl?: string; roomTitle?: string; roomStatus?: string }>
+    Array<
+      ExternalSource & {
+        playbackUrl: string;
+        whepUrl?: string;
+        roomTitle?: string;
+        roomStatus?: string;
+        tagIds?: string[];
+      }
+    >
   > {
     const rows = await listAllExternalSources();
+    const { listContentTagsBatch } = await import("../tags/tag-store");
+    const tagMap = await listContentTagsBatch(
+      "external",
+      rows.map((s) => s.id),
+    ).catch(() => new Map<string, string[]>());
     return Promise.all(
       rows.map(async (s) => {
         const room = await getRoom(s.roomId).catch(() => null);
@@ -128,6 +153,7 @@ export class ExternalService implements OnModuleInit {
           whepUrl: this.whepUrl(s.id),
           roomTitle: room?.title,
           roomStatus: room?.status,
+          tagIds: tagMap.get(s.id) ?? [],
         };
       }),
     );
@@ -160,7 +186,7 @@ export class ExternalService implements OnModuleInit {
   async update(
     id: string,
     actorId: string,
-    input: { name?: string; sourceUrl?: string },
+    input: { name?: string; sourceUrl?: string; tagIds?: string[] },
   ): Promise<ExternalSource & { playbackUrl: string; whepUrl?: string }> {
     const source = await getExternalSource(id);
     if (!source) throw new BizException(ErrorCode.NOT_FOUND, "源不存在");
@@ -178,8 +204,18 @@ export class ExternalService implements OnModuleInit {
     }
 
     if (name) await setRoomField(source.roomId, "title", name).catch(() => undefined);
+    // 标签编辑：传了 tagIds 才覆盖（未传保持原绑定）
+    if (Array.isArray(input?.tagIds)) {
+      await setContentTags("external", id, input.tagIds);
+      await setContentTags("tvbox_channel", source.roomId, input.tagIds);
+    }
     let updated = source;
     if (sourceUrl) {
+      // 改地址同样先预检：新地址不可达 → 拒绝修改（保留旧地址可用状态）
+      const reachable = await probeUrlOnce(sourceUrl, 5000);
+      if (!reachable) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消修改");
+      }
       this.killProc(id);
       updated = (await updateExternalSource(id, { sourceUrl })) ?? source;
       // 重新拉流：仅当原状态为 pulling（用户主动停止的不自动重启）
@@ -199,6 +235,10 @@ export class ExternalService implements OnModuleInit {
     this.killProc(id);
     await deleteRoom(source.roomId).catch(() => undefined);
     await deleteExternalSource(id);
+    // 级联删标签映射（源与对应 redirect 房两份）
+    const { deleteContentTags } = await import("../tags/tag-store");
+    await deleteContentTags("external", id).catch(() => undefined);
+    await deleteContentTags("tvbox_channel", source.roomId).catch(() => undefined);
     await writeAdminAuditLog("external.source_delete", actorId, {
       id,
       roomId: source.roomId,
@@ -235,6 +275,12 @@ export class ExternalService implements OnModuleInit {
     const roomIds = found.map((s) => s.roomId);
     await deleteRoomsBatch(roomIds);
     await deleteExternalSources(found.map((s) => s.id));
+    // 级联删标签映射（源与对应 redirect 房两份）
+    const { deleteContentTags } = await import("../tags/tag-store");
+    for (const source of found) {
+      await deleteContentTags("external", source.id).catch(() => undefined);
+      await deleteContentTags("tvbox_channel", source.roomId).catch(() => undefined);
+    }
 
     await writeAdminAuditLog("external.source_delete_batch", actorId, {
       ids: found.map((s) => s.id),

@@ -11,6 +11,8 @@ import {
   getRoom,
   setRoomStatus,
 } from "../common/room-store";
+import { probeUrlOnce } from "../rooms/room-health.service";
+import { addContentTag } from "../tags/tag-store";
 import { MixService } from "../mix/mix.service";
 import {
   bindSubRooms,
@@ -191,12 +193,20 @@ export class TvboxService {
 
   /**
    * 摄入订阅源：拉取 → 解析（TXT/M3U/config.json 自动探测，单条失败跳过）→
-   * 每条频道批量创建 room_type=redirect 房间（归热门影视区）→ 登记订阅与映射。
+   * 每条频道**先预检**（5s 超时浏览器 UA，不可达跳过不入库）→ 批量创建 room_type=redirect
+   * 房间（归影视区 + 绑定所选标签）→ 登记订阅与映射。
+   * 返回 { imported, skipped, rooms }：imported=入库频道数，skipped=预检不可达跳过数。
    */
   async ingestSub(
     userId: string,
-    input: { name: string; subUrl: string },
-  ): Promise<TvboxSub & { rooms: { id: string; title: string; status: string }[] }> {
+    input: { name: string; subUrl: string; tagIds?: string[] },
+  ): Promise<
+    TvboxSub & {
+      imported: number;
+      skipped: number;
+      rooms: { id: string; title: string; status: string }[];
+    }
+  > {
     const name = (input.name ?? "").trim();
     if (!name || name.length > 128) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "请填写订阅名称（≤128 字）");
@@ -217,13 +227,39 @@ export class TvboxService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "订阅内容解析不出任何频道（支持 TXT/M3U/config.json）");
     }
 
-    // 每条频道一个 redirect 观看房（归热门影视区）；单条失败跳过不阻断
+    // 逐条预检（并发窗口 8，防大订阅几十条并发探测打爆源站）；
+    // 不可达频道直接跳过不入库（用户拍板：死链不进库，导入统计里如实汇报）
+    const candidates = channels.slice(0, 500).filter((ch) => ch.url);
+    const importedChans: { name: string; url: string }[] = [];
+    let skipped = 0;
+    const CONC = 8;
+    for (let i = 0; i < candidates.length; i += CONC) {
+      const batch = candidates.slice(i, i + CONC);
+      const results = await Promise.all(
+        batch.map(async (ch) => ({
+          ch,
+          ok: await probeUrlOnce(ch.url, 5000).catch(() => false),
+        })),
+      );
+      for (const r of results) {
+        if (r.ok) importedChans.push(r.ch);
+        else skipped += 1;
+      }
+    }
+    if (importedChans.length === 0) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `全部 ${skipped} 条频道均不可达，已取消导入（未写入任何频道）`,
+      );
+    }
+
+    // 每条可达频道一个 redirect 观看房（归影视区）；单条失败跳过不阻断
+    const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
     const createdRooms: { id: string; title: string; status: string }[] = [];
     const roomIds: string[] = [];
-    for (const ch of channels.slice(0, 500)) {
+    for (const ch of importedChans) {
       // 频道名兜底清洗（解析层已清洗，防御性再过一遍）
       const title = (ch.name || "未命名频道").slice(0, 120);
-      if (!ch.url) continue;
       const roomId = genId("room_");
       try {
         await createRedirectRoom({
@@ -234,12 +270,14 @@ export class TvboxService {
           status: "idle",
           playbackUrl: ch.url,
         });
-        roomIds.push(roomId);
-        createdRooms.push({ id: roomId, title, status: "idle" });
       } catch {
         // 单条失败（如 id 撞车）跳过，不阻断整体摄入
         continue;
       }
+      roomIds.push(roomId);
+      // 标签绑定（可多选可不选）：tvbox_channel 口径按房间 id 记
+      for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
+      createdRooms.push({ id: roomId, title, status: "idle" });
     }
     if (roomIds.length === 0) {
       throw new BizException(ErrorCode.INTERNAL, "订阅频道全部创建失败");
@@ -253,7 +291,7 @@ export class TvboxService {
       createdBy: userId,
     });
     await bindSubRooms(sub.id, roomIds);
-    return { ...sub, rooms: createdRooms };
+    return { ...sub, imported: roomIds.length, skipped, rooms: createdRooms };
   }
 
   /** 订阅列表 */
@@ -261,7 +299,7 @@ export class TvboxService {
     return listTvboxSubs();
   }
 
-  /** 删除订阅：连同其生成的 redirect 房间一起删 */
+  /** 删除订阅：连同其生成的 redirect 房间一起删（含标签映射级联清理） */
   async deleteSub(id: string): Promise<{ ok: true; removedRooms: number }> {
     const sub = await getTvboxSub(id);
     if (!sub) throw new BizException(ErrorCode.NOT_FOUND, "订阅不存在");
@@ -270,6 +308,11 @@ export class TvboxService {
     await deleteSubRooms(id);
     await deleteRoomsBatch(roomIds);
     await deleteTvboxSub(id);
+    // 级联删频道标签映射（tvbox_channel 口径按房间 id 记）
+    const { deleteContentTags } = await import("../tags/tag-store");
+    for (const roomId of roomIds) {
+      await deleteContentTags("tvbox_channel", roomId).catch(() => undefined);
+    }
     return { ok: true, removedRooms: roomIds.length };
   }
 
@@ -289,6 +332,7 @@ export class TvboxService {
     }
     let removedRooms = 0;
     let removed = 0;
+    const { deleteContentTags } = await import("../tags/tag-store");
     for (const id of uniq) {
       const sub = await getTvboxSub(id);
       if (!sub) continue; // 已删/不存在：跳过不阻断
@@ -296,6 +340,10 @@ export class TvboxService {
       await deleteSubRooms(id);
       await deleteRoomsBatch(roomIds);
       await deleteTvboxSub(id);
+      // 级联删频道标签映射
+      for (const roomId of roomIds) {
+        await deleteContentTags("tvbox_channel", roomId).catch(() => undefined);
+      }
       removed += 1;
       removedRooms += roomIds.length;
     }

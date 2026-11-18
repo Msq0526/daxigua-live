@@ -94,6 +94,7 @@ export class RoomsController {
    *   tab=entertainment 普通用户开播房（room_type=normal 且 active）
    *   tab=hot           观看数 top50 降序
    *   tab=wonderful     redirect 房（TVBox 订阅/外部源），DB 分页每页 50
+   * 可选 tag=<标签id>：wonderful 下按标签过滤（tab 内二级筛选 chips）。
    * 返回 { rooms, hasMore }。搜索走 /room/list?q=（本接口不含 q 参数）。
    */
   @Get("plaza")
@@ -102,11 +103,13 @@ export class RoomsController {
     @Query("tab") tab?: string,
     @Query("page") page?: string,
     @Query("pageSize") pageSize?: string,
+    @Query("tag") tag?: string,
   ) {
     return this.rooms.plaza({
       tab,
       page: page ? Number(page) : undefined,
       pageSize: pageSize ? Number(pageSize) : undefined,
+      tag,
     });
   }
 

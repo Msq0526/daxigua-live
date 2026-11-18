@@ -27,6 +27,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "external.source_delete": "删除免费直播源",
   "external.source_delete_batch": "批量删除免费直播源",
   room_health_round: "死链健康探测（自动）",
+  "tags.create": "新增内容标签",
+  "tags.rename": "重命名内容标签",
+  "tags.delete": "删除内容标签",
 
   // 用户管理
   admin_user_update: "编辑用户资料",

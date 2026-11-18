@@ -17,10 +17,18 @@ interface VodCard {
 
 const ALL = "全部";
 
+/** 标签（/tags/list 投影：id + name） */
+interface TagRow {
+  id: string;
+  name: string;
+}
+
 export default function Vod() {
   const { user, loading } = useAuth();
   const [params] = useSearchParams();
   const [cards, setCards] = useState<VodCard[] | null>(null);
+  const [tags, setTags] = useState<TagRow[]>([]);
+  const [activeTag, setActiveTag] = useState(""); // ""=全部；否则为标签 id
   const [loadErr, setLoadErr] = useState("");
   const [cat, setCat] = useState(ALL);
   const [playing, setPlaying] = useState<VodCard | null>(null);
@@ -30,21 +38,38 @@ export default function Vod() {
   const [backToList, setBackToList] = useState<VodCard[] | null>(null);
   const hlsRef = useRef<Hls | null>(null);
 
-  // 列表只拉一次；播放返回时保留（页内返回不销毁状态）
+  const loadCards = useCallback(
+    (tagId: string) => {
+      const qs = tagId ? `?tag=${encodeURIComponent(tagId)}` : "";
+      return get<VodCard[]>(`/vod/list${qs}`);
+    },
+    [],
+  );
+
+  // 标签列表拉一次；内容列表跟随标签筛选重拉
   useEffect(() => {
     if (!user) return;
-    get<VodCard[]>("/vod/list")
-      .then((r) => {
-        setCards(r);
-        setBackToList(r);
-      })
-      .catch((e: unknown) => setLoadErr(e instanceof Error ? e.message : "加载失败"));
+    get<TagRow[]>("/tags/list")
+      .then(setTags)
+      .catch(() => undefined);
   }, [user]);
 
-  // 支持 ?play=<id> 直达播放（广场「热门影视」卡片跳转入口）
+  useEffect(() => {
+    if (!user) return;
+    loadCards(activeTag)
+      .then((r) => {
+        setCards(r);
+        // 仅在「全部」视图记录返回列表（页内返回播放时还原）
+        if (!activeTag) setBackToList(r);
+        setLoadErr("");
+      })
+      .catch((e: unknown) => setLoadErr(e instanceof Error ? e.message : "加载失败"));
+  }, [user, activeTag, loadCards]);
+
+  // 支持 ?play=<id> 直达播放（广场「热门影视」卡片跳转入口；标签筛选视图不触发）
   useEffect(() => {
     const pid = params.get("play");
-    if (!pid || !cards) return;
+    if (!pid || !cards || activeTag) return;
     const target = cards.find((c) => c.id === pid);
     if (target) void openCard(target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -120,8 +145,8 @@ export default function Vod() {
     destroyHls();
     setPlaying(null);
     setPlayUrl("");
-    // 返回列表：使用已拉取的数据，不重新请求也不清空筛选
-    if (backToList) setCards(backToList);
+    // 返回列表：使用已拉取的数据，不重新请求也不清空筛选（标签筛选视图不还原快照）
+    if (backToList && !activeTag) setCards(backToList);
   };
 
   if (loading) return <div className="empty container">加载中…</div>;
@@ -181,6 +206,26 @@ export default function Vod() {
             </span>
             <span className="muted">会员专享 · 点击卡片即可观看</span>
           </div>
+          {/* 标签筛选 chips（全部 + 各标签；点标签过滤该标签下的点播内容） */}
+          {tags.length > 0 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+              <button
+                className={activeTag === "" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                onClick={() => setActiveTag("")}
+              >
+                全部
+              </button>
+              {tags.map((t) => (
+                <button
+                  key={t.id}
+                  className={activeTag === t.id ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  onClick={() => setActiveTag(t.id)}
+                >
+                  {t.name}
+                </button>
+              ))}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
             {categories.map((c) => (
               <button
@@ -194,7 +239,7 @@ export default function Vod() {
           </div>
           {loadErr ? <div className="empty">{loadErr}</div> : null}
           {!loadErr && cards && cards.length === 0 ? (
-            <div className="empty">暂无影视内容，敬请期待</div>
+            <div className="empty">{activeTag ? "该标签下暂无内容" : "暂无影视内容，敬请期待"}</div>
           ) : null}
           <div className="grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 14 }}>
             {filtered.map((c) => (

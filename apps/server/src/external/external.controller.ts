@@ -23,7 +23,7 @@ export class ExternalController {
   @UseGuards(AuthGuard)
   async create(
     @Req() req: AuthedRequest,
-    @Body() body: { name: string; sourceUrl: string; consent?: boolean },
+    @Body() body: { name: string; sourceUrl: string; consent?: boolean; tagIds?: string[] },
   ) {
     await assertRateLimit(`ext-create:${req.user!.sub}`, 10, 60, "操作太频繁，请稍后再试");
     // 权限收口：无 external_source 权限禁止添加免费直播源
@@ -62,12 +62,13 @@ export class ExternalController {
   @UseGuards(AuthGuard)
   async update(
     @Req() req: AuthedRequest,
-    @Body() body: { id: string; name?: string; sourceUrl?: string },
+    @Body() body: { id: string; name?: string; sourceUrl?: string; tagIds?: string[] },
   ) {
     await assertRateLimit(`ext-update:${req.user!.sub}`, 20, 60, "操作太频繁，请稍后再试");
     return this.external.update(body.id, req.user!.sub, {
       name: body.name,
       sourceUrl: body.sourceUrl,
+      tagIds: body.tagIds,
     });
   }
 

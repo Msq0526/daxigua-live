@@ -292,18 +292,28 @@ export class RoomsService {
   }
 
   /**
-   * 广场四标签聚合（用户拍板）：GET /room/plaza?tab=&page=&pageSize=
+   * 广场四标签聚合（用户拍板）：GET /room/plaza?tab=&page=&pageSize=&tag=
    *   all           所有直播房间（normal active 排最前，其余随后；含 redirect 房）
    *   entertainment 普通用户开播房（room_type=normal 且 status=active）
    *   hot           全部直播房间按观看数 top50 降序（仅展示 50 个）
    *   wonderful     redirect 房（TVBox 订阅/外部推广源），分页每页 50
+   * 可选 tag=<标签id>：按 content_tags(tvbox_channel 口径，redirect 房按房间 id 记)过滤。
+   * 仅 wonderful 支持标签过滤（二级筛选 chips 只在精彩直播 tab 下）。
    * 返回 { rooms, hasMore }；tab 缺省视为 all。搜索（q）不走本接口（前端走 /room/list?q=）。
    */
-  async plaza(opts: { tab?: string; page?: number; pageSize?: number }) {
+  async plaza(opts: { tab?: string; page?: number; pageSize?: number; tag?: string }) {
     const tab = opts.tab || "all";
     const pageSize = Math.min(Math.max(opts.pageSize ?? 50, 1), 100);
     const page = Math.max(opts.page ?? 1, 1);
     const offset = (page - 1) * pageSize;
+    // 标签筛选（只在 wonderful 下生效）：标签 id → 命中房间 id 集合（下推 SQL 过滤）
+    let tagRoomIds: string[] | undefined;
+    const tagId = (opts.tag ?? "").trim();
+    if (tagId && tab === "wonderful") {
+      const { listContentIdsByTag } = await import("../tags/tag-store");
+      const ids = await listContentIdsByTag("tvbox_channel", tagId);
+      tagRoomIds = [...ids]; // 空集合也照传（SQL 层 1=0 → 空页，不回退全量）
+    }
 
     switch (tab) {
       case "entertainment": {
@@ -329,6 +339,7 @@ export class RoomsService {
           roomType: "redirect",
           publicOnly: true,
           excludeCheckFailed: true,
+          ...(tagRoomIds ? { ids: tagRoomIds } : {}),
           limit: pageSize + 1,
           offset,
         });

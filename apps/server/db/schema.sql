@@ -202,3 +202,34 @@ INSERT INTO gifts (id,name,icon_url,price_coins,sort,enabled,created_at,updated_
   ('g_rose','玫瑰花',NULL,5,2,1,UNIX_TIMESTAMP()*1000,UNIX_TIMESTAMP()*1000),
   ('g_car','跑车',NULL,66,3,1,UNIX_TIMESTAMP()*1000,UNIX_TIMESTAMP()*1000)
 ON DUPLICATE KEY UPDATE id = id;
+
+-- ---------- 12. 内容标签（B方案标签体系：内容 ↔ 标签 多对多） ----------
+CREATE TABLE IF NOT EXISTS tags (
+  id         VARCHAR(40) NOT NULL,
+  name       VARCHAR(64) NOT NULL COMMENT '标签名（唯一）',
+  created_at BIGINT      NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_tag_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='内容标签字典';
+
+CREATE TABLE IF NOT EXISTS content_tags (
+  content_type ENUM('vod','external','tvbox_channel') NOT NULL COMMENT '内容来源类型',
+  content_id   VARCHAR(64) NOT NULL COMMENT 'vod_sources.id / external_sources.id / rooms.id',
+  tag_id       VARCHAR(40) NOT NULL,
+  PRIMARY KEY (content_type, content_id, tag_id),
+  KEY idx_tag_lookup (content_type, tag_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='内容↔标签映射';
+
+-- 预置内置标签（幂等；任一内置名已存在则整批跳过，防唯一键冲突）
+INSERT INTO tags (id, name, created_at)
+SELECT * FROM (
+  SELECT 'tag_movie'   AS id, '电影'   AS name, 0 AS created_at
+  UNION ALL SELECT 'tag_tv',      '电视剧', 0
+  UNION ALL SELECT 'tag_variety', '综艺',   0
+  UNION ALL SELECT 'tag_sports',  '体育',   0
+  UNION ALL SELECT 'tag_cctv',    '央视卫视', 0
+  UNION ALL SELECT 'tag_hmt',     '港澳台', 0
+) AS seed
+WHERE NOT EXISTS (
+  SELECT 1 FROM tags WHERE name IN ('电影','电视剧','综艺','体育','央视卫视','港澳台')
+);
