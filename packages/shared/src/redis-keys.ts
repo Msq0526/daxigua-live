@@ -48,6 +48,8 @@ export const Keys = {
   lotteryParticipants: (id: string) => `lottery:${id}:participants`,
   roomActiveLottery: (roomId: string) => `room:${roomId}:active_lottery`,
   roomLotteries: (roomId: string) => `room:${roomId}:lotteries`,
+  // 房主每日抽奖发起计数（键按自然日；TTL 隔天过期）
+  lotteryDailyCount: (ownerId: string, dayStart: number) => `lottery:daily:${ownerId}:${dayStart}`,
 
   // 红包
   redpacket: (id: string) => `redpacket:${id}`,

@@ -317,6 +317,42 @@ export async function consumeFreeMic(userId: string): Promise<boolean> {
   return res.affectedRows > 0;
 }
 
+/**
+ * 给用户加免费连麦次数（抽奖中奖奖励）：存在当前周期行则加次数；
+ * 无行或行过期则补一行（level 沿用该用户最近等级，无则 1）。
+ */
+export async function grantFreeMic(userId: string, n = 1): Promise<void> {
+  if (n <= 0) return;
+  const levels = await getRechargeLevels();
+  const row = await getLevelRow(userId);
+  const now = Date.now();
+  if (row && (await isLevelActive(row, levels))) {
+    await exec(
+      `UPDATE recharge_level_status
+          SET free_mic_left = LEAST(free_mic_left + ?, free_mic_total), updated_at = ?
+        WHERE user_id = ? AND period_key = ?`,
+      [n, now, userId, row.period_key],
+    );
+  } else {
+    // 无有效行：补一行（level 取该用户历史最高或 1，total 对齐该级）
+    const hist = await q1<{ level: number; free_mic_total: number }>(
+      `SELECT level, free_mic_total FROM recharge_level_status WHERE user_id = ? ORDER BY level DESC LIMIT 1`,
+      [userId],
+    );
+    const lv = hist?.level ?? 1;
+    const cfg = levelConfig(lv, levels);
+    const total = cfg?.freeMicPerMonth ?? 95;
+    await exec(
+      `INSERT INTO recharge_level_status
+        (user_id, level, achieved_at, period_key, period_recharge, free_mic_left, free_mic_total, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+        free_mic_left = LEAST(free_mic_left + ?, free_mic_total), updated_at = ?`,
+      [userId, lv, now, monthKey(now), Math.min(n, total), total, now, n, now],
+    );
+  }
+}
+
 export interface LevelMe {
   level: number;
   active: boolean;

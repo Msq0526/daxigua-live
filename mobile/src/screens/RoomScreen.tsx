@@ -32,6 +32,7 @@ import {
   type WatchDenyReason,
 } from "../api/client";
 import { absoluteUrl, normalizeMediaUrl, normalizeWhep, SOCKET_BASE } from "../config";
+import { useAuth } from "../auth/AuthContext";
 import {
   Animated,
   Easing,
@@ -81,6 +82,8 @@ function entryStyles(tier: EntryEffectTier | undefined): {
 }
 
 export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
+  const { user } = useAuth();
+  const isSuperAdmin = !!user?.isSuperAdmin;
   const [room, setRoom] = useState<RoomListItem | null>(null);
   const [messages, setMessages] = useState<DanmakuItem[]>([]);
   const [gifts, setGifts] = useState<GiftDef[]>([]);
@@ -535,8 +538,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           </View>
         ) : null}
 
-        {/* 礼物区（观看房隐藏） */}
-        {!viewOnly && gifts.length > 0 ? (
+        {/* 礼物区（观看房隐藏 + admin 不送礼物） */}
+        {!viewOnly && !isSuperAdmin && gifts.length > 0 ? (
           <View style={styles.giftRow}>
             {gifts.map((g) => (
               <Pressable key={g.id} style={styles.gift} onPress={() => sendGift(g)}>

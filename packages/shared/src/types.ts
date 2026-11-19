@@ -65,7 +65,9 @@ export type TransactionType =
   | "mic_income"
   | "mic_refund"
   | "vip_pay"
-  | "room_fee";
+  | "room_fee"
+  | "lottery_fee"
+  | "lottery_income";
 
 export interface Transaction {
   id: string;
@@ -106,6 +108,8 @@ export interface Lottery {
   startedAt: number;
   endsAt: number;
   drawn: boolean;
+  /** 奖品类型：mic=免费连麦 1 次（后续新增奖品扩枚举） */
+  prize?: "mic";
 }
 
 export type PaymentOrderStatus = "pending" | "paid" | "failed" | "refunded";

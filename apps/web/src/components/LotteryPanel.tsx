@@ -8,10 +8,21 @@ export interface LotteryInfo {
   drawn: boolean;
   participants: number;
   winners?: string[];
+  /** 奖品类型：mic=免费连麦 1 次 */
+  prize?: "mic";
+}
+
+export interface LotteryStatus {
+  freeLeft: number;
+  used: number;
+  dailyFree: number;
+  price: number;
+  nextCost: number;
 }
 
 function LotteryPanel({
   lottery,
+  status,
   isOwner,
   isLoggedIn,
   onJoin,
@@ -19,6 +30,7 @@ function LotteryPanel({
   onCreate,
 }: {
   lottery: LotteryInfo | null;
+  status: LotteryStatus | null;
   isOwner: boolean;
   isLoggedIn: boolean;
   onJoin: (id: string) => void;
@@ -36,10 +48,14 @@ function LotteryPanel({
   }, []);
 
   const remaining = lottery ? Math.max(0, Math.ceil((lottery.endsAt - now) / 1000)) : 0;
+  const prizeLabel = lottery?.prize === "mic" ? "免费连麦 ×1" : "神秘奖励";
 
   return (
-    <div className="card">
-      <h3>🎰 抽奖</h3>
+    <div className="card lottery-card">
+      <div className="lottery-head">
+        <h3>🎰 抽奖</h3>
+        <span className="lottery-prize-badge">奖品：{prizeLabel}</span>
+      </div>
       {lottery ? (
         <div>
           <div className="flex between">
@@ -110,6 +126,20 @@ function LotteryPanel({
             发起
           </button>
         </div>
+      )}
+      {isOwner && status && (
+        <p className="small lottery-quota" style={{ marginTop: 10 }}>
+          {status.freeLeft > 0 ? (
+            <>
+              今日免费 <b>{status.freeLeft}</b>/{status.dailyFree} 次，剩余 {status.freeLeft} 次后每次{" "}
+              <b>{status.price}</b> 币
+            </>
+          ) : (
+            <>
+              今日免费次数已用完，下次发起需 <b>{status.price}</b> 币
+            </>
+          )}
+        </p>
       )}
     </div>
   );

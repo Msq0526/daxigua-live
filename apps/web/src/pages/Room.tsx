@@ -7,7 +7,7 @@ import DanmakuLayer from "../components/DanmakuLayer";
 import GiftEffectLayer, { giftFxDuration, giftTier, type GiftFx } from "../components/GiftEffectLayer";
 import GiftPanel from "../components/GiftPanel";
 import LiveEvents from "../components/LiveEvents";
-import LotteryPanel, { type LotteryInfo } from "../components/LotteryPanel";
+import LotteryPanel, { type LotteryInfo, type LotteryStatus } from "../components/LotteryPanel";
 import MicPanel, { type MicInfo } from "../components/MicPanel";
 import MicTile from "../components/MicTile";
 import Modal from "../components/Modal";
@@ -78,6 +78,7 @@ export default function Room() {
   }, [roomId]);
   const [redpackets, setRedpackets] = useState<RedpacketItem[]>([]);
   const [lottery, setLottery] = useState<LotteryInfo | null>(null);
+  const [lotteryStatus, setLotteryStatus] = useState<LotteryStatus | null>(null);
   const [viewers, setViewers] = useState(0);
   const [giftFx, setGiftFx] = useState<GiftFx[]>([]);
   const [rewards, setRewards] = useState<RewardRecord[]>([]);
@@ -191,6 +192,11 @@ export default function Room() {
     get<LotteryInfo | null>(`/lottery/get?roomId=${roomId}`).then(setLottery).catch(() => undefined);
   }, [roomId]);
 
+  const loadLotteryStatus = useCallback(() => {
+    if (!user?.isSuperAdmin)
+      get<LotteryStatus | null>(`/lottery/status?roomId=${roomId}`).then(setLotteryStatus).catch(() => undefined);
+  }, [roomId, user?.isSuperAdmin]);
+
   const loadRewards = useCallback(() => {
     get<RewardRecord[]>(`/gift/room-rewards?roomId=${roomId}`).then(setRewards).catch(() => undefined);
   }, [roomId]);
@@ -299,6 +305,7 @@ export default function Room() {
     void loadGifts();
     void loadRedpackets();
     void loadLottery();
+    void loadLotteryStatus();
     void loadRewards();
     void loadModerators();
 
@@ -382,6 +389,7 @@ export default function Room() {
     const onLotteryEvent = (p: { roomId?: string }) => {
       if (p?.roomId && p.roomId !== roomId) return;
       loadLottery();
+      loadLotteryStatus();
     };
     // 开奖后服务端会清掉“当前抽奖”，重新拉取会变 null——直接用事件快照展示中奖结果
     const onLotteryDrawn = (p: {
@@ -476,7 +484,7 @@ export default function Room() {
       clearInterval(heartbeat);
       clearInterval(watchTimer);
     };
-  }, [roomId, appendMessage, showBanner, loadRoom, loadGifts, loadRedpackets, loadLottery, loadModerators, sendWatchHeartbeat, user?.id]);
+  }, [roomId, appendMessage, showBanner, loadRoom, loadGifts, loadRedpackets, loadLottery, loadLotteryStatus, loadModerators, sendWatchHeartbeat, user?.id]);
 
   const onSendDanmaku = async (content: string) => {
     try {
@@ -679,13 +687,14 @@ export default function Room() {
   const onCreateLottery = useCallback(
     async (title: string, winnerCount: number, durationSec: number) => {
       try {
-        await post("/lottery/create", { roomId, title, winnerCount, durationSec });
+        await post("/lottery/create", { roomId, title, winnerCount, durationSec, prize: "mic" });
         loadLottery();
+        loadLotteryStatus();
       } catch (e) {
         setError((e as Error).message);
       }
     },
-    [roomId, loadLottery],
+    [roomId, loadLottery, loadLotteryStatus],
   );
 
   if (needPassword) {
@@ -1045,6 +1054,7 @@ export default function Room() {
             {!user?.isSuperAdmin && (
               <LotteryPanel
                 lottery={lottery}
+                status={lotteryStatus}
                 isOwner={isOwner}
                 isLoggedIn={!!user}
                 onJoin={onJoinLottery}

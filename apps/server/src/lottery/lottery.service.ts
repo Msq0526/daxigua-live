@@ -6,6 +6,8 @@ import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
 import { redis, redisPipeline } from "../common/redis";
 import { getRoom } from "../common/room-store";
+import { exec, q1 } from "../common/mysql";
+import { getMicSettings } from "../mic/mic.settings";
 
 function shuffle<T>(arr: T[]): T[] {
   const a = [...arr];
@@ -16,6 +18,25 @@ function shuffle<T>(arr: T[]): T[] {
   return a;
 }
 
+/** 抽奖奖品类型：mic = 免费连麦 1 次（后续新增奖品在此扩枚举） */
+export type LotteryPrize = "mic";
+
+/** 房主每日免费发起抽奖次数（超出按连麦单价扣费） */
+const FREE_DAILY_CREATES = 3;
+
+/** 当日 0 点时间戳（房主免费次数按自然日重置） */
+function dayStart(now = Date.now()): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 房主今日已发起抽奖次数（含免费+付费） */
+async function countTodayCreates(ownerId: string): Promise<number> {
+  const raw = await redis().get(Keys.lotteryDailyCount(ownerId, dayStart()));
+  return Number(raw ?? 0);
+}
+
 @Injectable()
 export class LotteryService {
   async create(input: {
@@ -24,6 +45,7 @@ export class LotteryService {
     title: string;
     winnerCount: number;
     durationSec: number;
+    prize?: LotteryPrize;
   }) {
     const room = await getRoom(input.roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
@@ -37,6 +59,22 @@ export class LotteryService {
     const durationSec = Math.floor(input.durationSec);
     if (durationSec < 10 || durationSec > 3600) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "倒计时 10 秒 - 1 小时");
+    }
+    const prize: LotteryPrize = input.prize ?? "mic";
+
+    // 房主每日前 3 次发起免费；第 4 次起按连麦单价扣房主费用（无余额则拒绝）
+    const daily = await countTodayCreates(input.ownerId);
+    const free = daily < FREE_DAILY_CREATES;
+    const micPrice = (await getMicSettings()).price;
+    let charged = 0;
+    if (!free) {
+      if (micPrice <= 0) throw new BizException(ErrorCode.FORBIDDEN, "连麦抽奖未开启", 403);
+      const { getBalance } = await import("../common/wallet-store");
+      const bal = await getBalance(input.ownerId);
+      if (bal.coins < micPrice) {
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, `发起抽奖需 ${micPrice} 币（今日免费次数已用完），当前余额 ${bal.coins} 币`);
+      }
+      charged = micPrice;
     }
 
     const id = genId("lt_");
@@ -54,16 +92,28 @@ export class LotteryService {
     await redisPipeline((p) => {
       p.hset(Keys.lottery(id), {
         ...lottery,
+        prize,
         winnerCount: String(winnerCount),
         startedAt: String(now),
         endsAt: String(lottery.endsAt),
         drawn: "false",
       });
       p.set(Keys.roomActiveLottery(input.roomId), id);
+      // 每日计数：原子自增 + 隔天过期（24h 后自然失效，避免跨日残留）
+      const dailyKey = Keys.lotteryDailyCount(input.ownerId, dayStart(now));
+      p.incr(dailyKey);
+      p.expire(dailyKey, 86_400);
     });
 
-    publishEvent(EVT.LOTTERY_STARTED, { id, roomId: input.roomId, title: lottery.title, winnerCount, ts: now });
-    return { id, endsAt: lottery.endsAt };
+    // 付费发起：扣房主费用（第 4 次起），无收入（平台运营抽奖成本）
+    if (charged > 0) {
+      const { transferCoins } = await import("../common/wallet-store");
+      // 扣费到平台（owner 自掏腰包，不走房主收入）——用 transferCoins 到系统账户
+      await transferCoins(input.ownerId, "u_platform", charged, "lottery_fee", "lottery_income", id);
+    }
+
+    publishEvent(EVT.LOTTERY_STARTED, { id, roomId: input.roomId, title: lottery.title, winnerCount, prize, free, ts: now });
+    return { id, endsAt: lottery.endsAt, prize, free, charged };
   }
 
   async join(lotteryId: string, userId: string) {
@@ -97,6 +147,7 @@ export class LotteryService {
       const participants = await redis().smembers(Keys.lotteryParticipants(lotteryId));
       const winnerCount = Math.min(Number(raw.winnerCount), participants.length);
       const winners = shuffle(participants).slice(0, winnerCount);
+      const prize: LotteryPrize = (raw.prize as LotteryPrize) || "mic";
 
       // 中奖者解析为用户名，弹窗/面板直接可读（一次流水线批量取）
       const { getUsersByIds } = await import("../common/user-store");
@@ -106,9 +157,18 @@ export class LotteryService {
         return u?.name ?? u?.username ?? id;
       });
 
+      // 奖品发放：免费连麦 1 次 → 给中奖者充值等级表加免费次数（复用等级福利存储）
+      if (prize === "mic") {
+        const { grantFreeMic } = await import("../common/level-store");
+        for (const w of winners) {
+          await grantFreeMic(w).catch(() => undefined);
+        }
+      }
+
       await redisPipeline((p) => {
         p.hset(Keys.lottery(lotteryId), {
           drawn: "true",
+          prize,
           winners: JSON.stringify(winners),
           winnerNames: JSON.stringify(winnerNames),
         });
@@ -121,10 +181,11 @@ export class LotteryService {
         roomId: raw.roomId,
         winners,
         winnerNames,
+        prize,
         participants: participants.length,
         ts: Date.now(),
       });
-      return { winners, winnerNames };
+      return { winners, winnerNames, prize };
     } finally {
       await release();
     }
@@ -164,5 +225,15 @@ export class LotteryService {
         winners: r.winners ? JSON.parse(r.winners) : [],
         endsAt: Number(r.endsAt),
       }));
+  }
+
+  /** 房主抽奖状态：今日已发起次数/免费额度/扣费单价（前端提示用） */
+  async status(roomId: string, ownerId: string) {
+    const room = await getRoom(roomId);
+    if (!room || room.ownerId !== ownerId) return null;
+    const used = await countTodayCreates(ownerId);
+    const price = (await getMicSettings()).price;
+    const freeLeft = Math.max(0, FREE_DAILY_CREATES - used);
+    return { freeLeft, used, dailyFree: FREE_DAILY_CREATES, price, nextCost: used < FREE_DAILY_CREATES ? 0 : price };
   }
 }

@@ -10,7 +10,7 @@ export class LotteryController {
   @UseGuards(AuthGuard)
   create(
     @Req() req: AuthedRequest,
-    @Body() body: { roomId: string; title: string; winnerCount: number; durationSec: number },
+    @Body() body: { roomId: string; title: string; winnerCount: number; durationSec: number; prize?: "mic" },
   ) {
     return this.lottery.create({
       roomId: body.roomId,
@@ -18,6 +18,7 @@ export class LotteryController {
       title: body.title,
       winnerCount: body.winnerCount,
       durationSec: body.durationSec,
+      prize: body.prize ?? "mic",
     });
   }
 
@@ -31,6 +32,12 @@ export class LotteryController {
   @UseGuards(AuthGuard)
   draw(@Req() req: AuthedRequest, @Body() body: { lotteryId: string }) {
     return this.lottery.draw(body.lotteryId, req.user!.sub);
+  }
+
+  @Get("status")
+  @UseGuards(AuthGuard)
+  status(@Req() req: AuthedRequest, @Query("roomId") roomId: string) {
+    return this.lottery.status(roomId, req.user!.sub);
   }
 
   @Get("get")

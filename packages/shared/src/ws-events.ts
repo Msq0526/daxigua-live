@@ -120,6 +120,10 @@ export interface LotteryMessage {
   roomId: string;
   title: string;
   winnerCount: number;
+  /** 奖品类型：mic=免费连麦 1 次 */
+  prize?: "mic";
+  /** 本次是否免费发起（前 3 次/日） */
+  free?: boolean;
   ts: number;
 }
 
@@ -130,6 +134,8 @@ export interface LotteryDrawnMessage {
   /** 中奖者用户名（弹窗展示用） */
   winnerNames?: string[];
   participants?: number;
+  /** 奖品类型：mic=免费连麦 1 次 */
+  prize?: "mic";
   ts: number;
 }
 
