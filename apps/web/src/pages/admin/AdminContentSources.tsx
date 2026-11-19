@@ -743,13 +743,20 @@ function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
     setSubmitting(true);
     setFormErr("");
     try {
-      const r = await post<{ channelCount: number; imported: number; skipped: number }>("/tvbox/subs", {
+      const r = await post<{
+        channelCount: number;
+        imported: number;
+        skipped: number;
+        duplicated: number;
+      }>("/tvbox/subs", {
         name: name.trim(),
         subUrl: subUrl.trim(),
         tagIds,
       });
-      const skippedNote = r.skipped > 0 ? `，${r.skipped} 条不可达已跳过` : "";
-      flash(`订阅成功：导入 ${r.imported} 个频道到影视区${skippedNote}`);
+      const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
+      const dupNote =
+        r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
+      flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
       setModalOpen(false);
       reload();
     } catch (e) {
@@ -949,7 +956,8 @@ function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
           <p className="muted small" style={{ margin: "0 0 14px" }}>
             提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
             解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），大订阅（数百频道）全程约 2-3 分钟，
-            <strong>不可达的频道直接跳过不入库</strong>，导入完成后提示「导入 N 条 / 跳过 M 条不可达」。
+            <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重（同一频道多个源只保留先导入的），
+            导入完成后提示「导入 N 条 / 跳过 M 条不可达 / 去重合并 D 条重复频道」。
           </p>
           <div className="flex" style={{ gap: 10 }}>
             <button

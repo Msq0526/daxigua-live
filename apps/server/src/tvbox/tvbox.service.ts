@@ -25,6 +25,7 @@ import {
   type TvboxSub,
 } from "./tvbox-sub-store";
 import { fetchSubscriptionText, parseSubscription } from "./tvbox-sub-parser";
+import { ChannelDedupeIndex } from "./channel-dedupe";
 
 /** 平台名（直播源分组名，三个接口共用） */
 export const TVBOX_GROUP = "大西瓜直播";
@@ -193,9 +194,12 @@ export class TvboxService {
 
   /**
    * 摄入订阅源：拉取 → 解析（TXT/M3U/config.json 自动探测，单条失败跳过）→
-   * 每条频道**先预检**（5s 超时浏览器 UA，不可达跳过不入库）→ 批量创建 room_type=redirect
-   * 房间（归影视区 + 绑定所选标签）→ 登记订阅与映射。
-   * 返回 { imported, skipped, rooms }：imported=入库频道数，skipped=预检不可达跳过数。
+   * 每条频道**先预检**（5s 超时浏览器 UA，不可达跳过不入库）→ 跨订阅**去重**
+   * （归一名+地址，重复频道不建新房）→ 批量创建 room_type=redirect 房间
+   * （归影视区 + 绑定所选标签）→ 登记订阅与映射。
+   * 返回 { imported, skipped, duplicated, rooms }：
+   * imported=入库频道数，skipped=预检不可达跳过数，duplicated=重复去重合并数
+   * （同名同址跳过 + 同名不同址保留先入）。
    */
   async ingestSub(
     userId: string,
@@ -204,6 +208,7 @@ export class TvboxService {
     TvboxSub & {
       imported: number;
       skipped: number;
+      duplicated: number;
       rooms: { id: string; title: string; status: string }[];
     }
   > {
@@ -253,13 +258,31 @@ export class TvboxService {
       );
     }
 
+    // 跨订阅去重（用户需求：多订阅上传直播间不重复）。
+    // 索引 = 全局现存 redirect 房（title+playback_url），批内入库一条登记一条。
+    // 命中即跳过建新房：同归一名同址（已在库）与同归一名异址（保留先入）均计 duplicated。
+    const dedupe = new ChannelDedupeIndex();
+    const existingRooms = await q<{ title: string; playback_url: string | null }>(
+      `SELECT title, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
+    );
+    for (const r of existingRooms) {
+      if (r.playback_url) dedupe.add(r.title, r.playback_url);
+    }
+
     // 每条可达频道一个 redirect 观看房（归影视区）；单条失败跳过不阻断
     const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
     const createdRooms: { id: string; title: string; status: string }[] = [];
     const roomIds: string[] = [];
+    let duplicated = 0;
     for (const ch of importedChans) {
       // 频道名兜底清洗（解析层已清洗，防御性再过一遍）
       const title = (ch.name || "未命名频道").slice(0, 120);
+      // 已有同归一名频道：同址=已在库；异址=保留先入的。均不再建新房（只影响新导入，
+      // 不改动任何已存在频道），失败计入 duplicated
+      if (dedupe.match(title, ch.url)) {
+        duplicated += 1;
+        continue;
+      }
       const roomId = genId("room_");
       try {
         await createRedirectRoom({
@@ -274,14 +297,18 @@ export class TvboxService {
         // 单条失败（如 id 撞车）跳过，不阻断整体摄入
         continue;
       }
+      // 入库成功登记进去重索引：批内后续同归一名/同址频道直接判重
+      dedupe.add(title, ch.url);
       roomIds.push(roomId);
       // 标签绑定（可多选可不选）：tvbox_channel 口径按房间 id 记
       for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
       createdRooms.push({ id: roomId, title, status: "idle" });
     }
-    if (roomIds.length === 0) {
+    if (roomIds.length === 0 && duplicated === 0) {
       throw new BizException(ErrorCode.INTERNAL, "订阅频道全部创建失败");
     }
+    // roomIds 为空但 duplicated>0：全部频道与现有直播间重复——导入「成功」但零新增，
+    // 照常登记订阅行（channelCount=0）并返回三计数，前端提示「导入 0 条/去重合并 N 条」
 
     const sub = await createTvboxSub({
       id: genId("sub_"),
@@ -291,7 +318,13 @@ export class TvboxService {
       createdBy: userId,
     });
     await bindSubRooms(sub.id, roomIds);
-    return { ...sub, imported: roomIds.length, skipped, rooms: createdRooms };
+    return {
+      ...sub,
+      imported: roomIds.length,
+      skipped,
+      duplicated,
+      rooms: createdRooms,
+    };
   }
 
   /** 订阅列表 */

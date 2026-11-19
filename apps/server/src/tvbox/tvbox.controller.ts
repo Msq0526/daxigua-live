@@ -129,6 +129,7 @@ export class TvboxController {
       channels: result.channelCount,
       imported: result.imported,
       skipped: result.skipped,
+      duplicated: result.duplicated,
     });
     return result;
   }
