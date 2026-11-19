@@ -18,8 +18,11 @@ export interface TagRow {
 
 export const CONTENT_TYPES: ContentType[] = ["vod", "external", "tvbox_channel"];
 
-/** 内置标签：管理员不可删除/改名（改了会破坏前台筛选与预置语义） */
-export const BUILTIN_TAG_NAMES = ["电影", "电视剧", "综艺", "体育", "央视卫视", "港澳台"];
+/**
+ * 内置标签：已废弃——标签全动态（用户拍板：不再预置固定标签，添加源时自定义标签名）。
+ * 保留空数组以兼容 import（tags.controller 引用），builtin 恒 false。
+ */
+export const BUILTIN_TAG_NAMES: string[] = [];
 
 interface RawTag {
   id: string;

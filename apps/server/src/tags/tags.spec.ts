@@ -132,10 +132,10 @@ beforeEach(() => {
 describe("标签后台 CRUD（AdminTagsController）", () => {
   const ctrl = new AdminTagsController();
 
-  it("list：返回标签 + builtin 标记", async () => {
+  it("list：返回标签 + builtin 标记（标签全动态，builtin 恒 false）", async () => {
     const rows = (await ctrl.list()) as Array<{ id: string; name: string; builtin: boolean }>;
     expect(rows.map((r) => r.name)).toEqual(["电影", "电视剧"]);
-    expect(rows.every((r) => r.builtin === true)).toBe(true);
+    expect(rows.every((r) => r.builtin === false)).toBe(true);
   });
 
   it("create：成功建标签；重名 409", async () => {
@@ -145,26 +145,28 @@ describe("标签后台 CRUD（AdminTagsController）", () => {
     await expect(ctrl.create(adminReq, { name: "" })).rejects.toMatchObject({ code: ErrorCode.INVALID_AMOUNT });
   });
 
-  it("rename：改名成功；内置标签拒改；不存在 404", async () => {
+  it("rename：改名成功；重名 409；不存在 404", async () => {
     await ctrl.create(adminReq, { name: "短剧" });
     const row = (await ctrl.rename(adminReq, { id: "tag_n1", name: "微短剧" })) as { name: string };
     expect(row.name).toBe("微短剧");
-    await expect(ctrl.rename(adminReq, { id: "tag_movie", name: "大片" })).rejects.toMatchObject({
-      code: ErrorCode.FORBIDDEN,
-    });
+    // 全动态：原预置标签也可改名（无内置限制）
+    const movie = (await ctrl.rename(adminReq, { id: "tag_movie", name: "大片" })) as { name: string };
+    expect(movie.name).toBe("大片");
     await expect(ctrl.rename(adminReq, { id: "tag_none", name: "X" })).rejects.toMatchObject({
       code: ErrorCode.NOT_FOUND,
     });
   });
 
-  it("delete：删标签级联清映射；内置标签拒删", async () => {
+  it("delete：删标签级联清映射", async () => {
     await ctrl.create(adminReq, { name: "纪录片" });
     await setContentTags("vod", "vod_1", ["tag_n1"]);
     expect(db.state.contentTags).toHaveLength(1);
     const r = (await ctrl.remove(adminReq, { id: "tag_n1" })) as { ok: boolean };
     expect(r.ok).toBe(true);
     expect(db.state.contentTags).toHaveLength(0);
-    await expect(ctrl.remove(adminReq, { id: "tag_movie" })).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    // 全动态：原预置标签也可删除（无内置限制）
+    const movie = (await ctrl.remove(adminReq, { id: "tag_movie" })) as { ok: boolean };
+    expect(movie.ok).toBe(true);
   });
 });
 

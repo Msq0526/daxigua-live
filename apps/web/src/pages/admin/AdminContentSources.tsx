@@ -138,7 +138,7 @@ const DIRECT_EMPTY: DirectFormState = {
   tagIds: [],
 };
 
-function DirectLinksPanel({ tags: tagList }: { tags: TagRow[] }) {
+function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsChanged?: (tags: TagRow[]) => void }) {
   const [rows, setRows] = useState<VodRow[]>([]);
   const [lives, setLives] = useState<LiveRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -558,6 +558,7 @@ function DirectLinksPanel({ tags: tagList }: { tags: TagRow[] }) {
               selected={form.tagIds}
               onChange={(ids) => setForm({ ...form, tagIds: ids })}
               disabled={busy}
+              onTagsChanged={onTagsChanged}
             />
           </div>
 
@@ -689,7 +690,7 @@ interface TvboxSubRow {
   createdAt: number;
 }
 
-function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
+function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsChanged?: (tags: TagRow[]) => void }) {
   const [subs, setSubs] = useState<TvboxSubRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -950,7 +951,7 @@ function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
           {/* 所属标签：导入的频道批量绑标签（可多选可不选） */}
           <div className="field">
             <label>所属标签（导入频道统一挂上，可多选可不选）</label>
-            <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} />
+            <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} onTagsChanged={onTagsChanged} />
           </div>
 
           <p className="muted small" style={{ margin: "0 0 14px" }}>
@@ -1064,7 +1065,7 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
         <span style={{ fontSize: 18 }}>🏷</span>
         <span className="small">
           标签用于给直链内容（点播/直播/TVBox 频道）归类，用户在「影视」页和「精彩直播」里按标签筛选。
-          <strong>内置标签不可删除或改名</strong>；删除标签会级联解除内容关联，内容本身不受影响。
+          <strong>标签全动态</strong>——添加内容源时可直接新建标签；删除标签会级联解除内容关联，内容本身不受影响。
         </span>
       </div>
 
@@ -1118,7 +1119,6 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
                   ) : (
                     <>
                       <b style={{ fontSize: 14 }}>{t.name}</b>
-                      {t.builtin && <span className="badge">内置</span>}
                     </>
                   )}
                 </div>
@@ -1126,16 +1126,14 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
                   <div className="flex" style={{ gap: 8 }}>
                     <button
                       className="btn btn-sm"
-                      disabled={busy || t.builtin}
-                      title={t.builtin ? "内置标签不可改名" : undefined}
+                      disabled={busy}
                       onClick={() => startRename(t)}
                     >
                       重命名
                     </button>
                     <button
                       className="btn btn-sm btn-danger"
-                      disabled={busy || t.builtin}
-                      title={t.builtin ? "内置标签不可删除" : undefined}
+                      disabled={busy}
                       onClick={() => void remove(t)}
                     >
                       删除
@@ -1198,8 +1196,8 @@ export default function AdminContentSources() {
         ))}
       </div>
 
-      {tab === "direct" && <DirectLinksPanel tags={tags} />}
-      {tab === "tvbox" && <TvboxPanel tags={tags} />}
+      {tab === "direct" && <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />}
+      {tab === "tvbox" && <TvboxPanel tags={tags} onTagsChanged={reloadTags} />}
       {tab === "tags" && <TagManagePanel tags={tags} onChanged={reloadTags} />}
     </div>
   );

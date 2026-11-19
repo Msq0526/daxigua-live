@@ -4,7 +4,6 @@ import { writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
 import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
 import {
-  BUILTIN_TAG_NAMES,
   createTag,
   deleteTag,
   getTagByName,
@@ -30,7 +29,8 @@ export class AdminTagsController {
   @Get("list")
   async list() {
     const rows = await listTags();
-    return rows.map((t) => ({ ...t, builtin: BUILTIN_TAG_NAMES.includes(t.name) }));
+    // builtin 恒 false（标签全动态，无内置标签）
+    return rows.map((t) => ({ ...t, builtin: false }));
   }
 
   @Post("create")
@@ -50,9 +50,6 @@ export class AdminTagsController {
     if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
     const cur = await getTagById(id);
     if (!cur) throw new BizException(ErrorCode.NOT_FOUND, "标签不存在", 404);
-    if (BUILTIN_TAG_NAMES.includes(cur.name)) {
-      throw new BizException(ErrorCode.FORBIDDEN, "内置标签不可改名", 403);
-    }
     const name = validTagName(body?.name);
     if (name !== cur.name && (await getTagByName(name))) {
       throw new BizException(ErrorCode.CONFLICT, "标签名已存在", 409);
@@ -69,9 +66,6 @@ export class AdminTagsController {
     if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
     const cur = await getTagById(id);
     if (!cur) throw new BizException(ErrorCode.NOT_FOUND, "标签不存在", 404);
-    if (BUILTIN_TAG_NAMES.includes(cur.name)) {
-      throw new BizException(ErrorCode.FORBIDDEN, "内置标签不可删除", 403);
-    }
     await deleteTag(id);
     await writeAdminAuditLog("tags.delete", req.user!.sub, { id, name: cur.name });
     return { ok: true };

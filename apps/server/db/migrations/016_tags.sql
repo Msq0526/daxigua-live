@@ -1,7 +1,7 @@
--- 016_tags.sql：B方案标签体系（内容 ↔ 标签 多对多）
+-- 016_tags.sql：标签体系（内容 ↔ 标签 多对多）
 -- 执行：mysql -uroot starlive < apps/server/db/migrations/016_tags.sql
 -- 说明：
---   * tags：标签字典（管理员后台「🏷 标签管理」可增/改名/删除；预置 6 个内置标签不可删改）
+--   * tags：标签字典（管理员后台「🏷 标签管理」可增/改名/删除；**全动态**——添加内容源时可就地新建标签，无内置不可删改限制）
 --   * content_tags：内容↔标签映射，content_type 区分内容来源：
 --       vod           = 影视点播（vod_sources.id）
 --       external      = 免费直播源（external_sources.id）
