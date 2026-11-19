@@ -1,0 +1,118 @@
+import { useEffect, useRef, useState } from "react";
+import { get, post } from "../lib/api";
+
+/**
+ * 一键遍历B站直播面板（共享组件）：
+ *   - 管理后台「内容源管理 → 哔哩哔哩」tab 使用
+ *   - 前台「免费直播」页使用
+ * 点击后服务端后台任务自动：扫B站推荐列表 → 在线确认 → 解析建源 → 建 redirect 房
+ * → 建「哔哩哔哩」标签 → 自动推流；幂等跳过已接入；前端 2s 轮询进度。
+ */
+
+interface BiliScanStatus {
+  taskId: string;
+  state: "running" | "done" | "error";
+  scanned: number;
+  added: number;
+  skipped: number;
+  failed: number;
+  total?: number;
+  current?: string;
+  error?: string;
+}
+
+export default function BiliImportPanel({ onChanged }: { onChanged?: () => void }) {
+  const [running, setRunning] = useState(false);
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const [status, setStatus] = useState<BiliScanStatus | null>(null);
+  const [error, setError] = useState("");
+  const timer = useRef<number | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (timer.current !== null) window.clearInterval(timer.current);
+    };
+  }, []);
+
+  const stopPolling = () => {
+    if (timer.current !== null) {
+      window.clearInterval(timer.current);
+      timer.current = null;
+    }
+  };
+
+  const startPolling = (id: string) => {
+    stopPolling();
+    const poll = async () => {
+      try {
+        const st = await get<BiliScanStatus>(`/external/bili/auto-import/status?taskId=${encodeURIComponent(id)}`);
+        if (!mounted.current) return;
+        setStatus(st);
+        if (st.state === "done" || st.state === "error") {
+          stopPolling();
+          setRunning(false);
+          if (st.state === "error" && st.error) setError(st.error);
+          onChanged?.();
+        }
+      } catch (e) {
+        if (!mounted.current) return;
+        stopPolling();
+        setRunning(false);
+        setError((e as Error).message);
+      }
+    };
+    poll();
+    timer.current = window.setInterval(poll, 2000);
+  };
+
+  const start = async () => {
+    setError("");
+    setRunning(true);
+    setStatus(null);
+    try {
+      const r = await post<{ taskId: string }>("/external/bili/auto-import", {});
+      setTaskId(r.taskId);
+      startPolling(r.taskId);
+    } catch (e) {
+      setRunning(false);
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div style={{ display: "grid", gap: 12 }}>
+        <div className="flex" style={{ alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <h3 style={{ margin: 0 }}>📺 一键遍历B站直播</h3>
+          <button className="btn btn-sm btn-primary" onClick={start} disabled={running}>
+            {running ? "遍历中…" : "开始遍历B站"}
+          </button>
+        </div>
+        <div className="small" style={{ color: "var(--text-2)" }}>
+          自动扫描 B站推荐直播间列表，确认在线后自动建源/建直播间（自动归入「哔哩哔哩」标签）并推流；
+          已接入的房间自动跳过，可重复点击增量导入。
+        </div>
+        {error && <div style={{ color: "var(--danger, #e5484d)" }}>{error}</div>}
+        {(running || status) && (
+          <div className="small" style={{ display: "grid", gap: 4 }}>
+            {status && (
+              <div>
+                已扫描 <b>{status.scanned}</b> 个房间，新增 <b>{status.added}</b> 个，跳过{" "}
+                <b>{status.skipped}</b>（已存在/离线），失败 <b>{status.failed}</b> 个
+                {status.total ? ` / 总计 ${status.total}` : ""}
+                {status.current ? ` ｜ 当前处理中：${status.current}` : ""}
+                {status.state === "done" ? " ✅ 完成" : ""}
+                {status.state === "error" ? " ❌ 出错" : ""}
+              </div>
+            )}
+            {running && <div style={{ color: "var(--accent)" }}>正在遍历…</div>}
+            {taskId && <div style={{ opacity: 0.6 }}>任务ID：{taskId}</div>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
