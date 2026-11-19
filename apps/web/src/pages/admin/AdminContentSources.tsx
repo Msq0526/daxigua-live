@@ -948,7 +948,7 @@ function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
 
           <p className="muted small" style={{ margin: "0 0 14px" }}>
             提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
-            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时），
+            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），大订阅（数百频道）全程约 2-3 分钟，
             <strong>不可达的频道直接跳过不入库</strong>，导入完成后提示「导入 N 条 / 跳过 M 条不可达」。
           </p>
           <div className="flex" style={{ gap: 10 }}>
@@ -957,7 +957,7 @@ function TvboxPanel({ tags: tagList }: { tags: TagRow[] }) {
               disabled={submitting}
               onClick={() => void submit()}
             >
-              {submitting ? "拉取解析中…" : "添加订阅"}
+              {submitting ? "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）" : "添加订阅"}
             </button>
             <button className="btn" onClick={() => setModalOpen(false)}>
               取消
