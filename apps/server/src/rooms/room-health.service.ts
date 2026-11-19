@@ -242,22 +242,46 @@ export async function probePlayable(url: string, timeoutMs = 8000): Promise<bool
   if (!idx.ok || !idx.text || !idx.text.includes("#EXTM3U")) return false;
   const lines = idx.text.split(/\r?\n/);
   // media playlist：直接找 .ts/.m4s 分片；master playlist：先跟进首个子索引
-  let seg = lines.find((l) => l.trim() && !l.startsWith("#") && looksLikeSegment(l.trim()));
+  // 注意：直播 m3u8 分片滚动极快（B站 4s/个），必须取【最后一个】分片（最新，未滚出窗口），
+  // 取第一个会命中已过期的旧分片 → 404 → 误判不可达（auto-import 实测 61% 误杀）。
+  let seg = lastSegment(lines);
+  let segBase = idx.finalUrl;
   if (!seg) {
     const sub = lines.find((l) => l.trim() && !l.startsWith("#") && /\.m3u8?(\?|$)/i.test(l.trim()));
     if (!sub) return false;
     const subUrl = new URL(sub.trim(), idx.finalUrl).toString();
     const subIdx = await fetchPart(subUrl, "bytes=0-262143");
     if (!subIdx.ok || !subIdx.text) return false;
-    seg = subIdx.text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#") && looksLikeSegment(l.trim()));
+    seg = lastSegment(subIdx.text.split(/\r?\n/));
     if (!seg) return false;
-    const r = await fetchPart(new URL(seg!.trim(), subUrl).toString(), "bytes=0-65535");
-    return r.ok && r.bytes > 10 * 1024;
+    segBase = subUrl;
   }
-  const r = await fetchPart(new URL(seg!.trim(), idx.finalUrl).toString(), "bytes=0-65535");
-  return r.ok && r.bytes > 10 * 1024;
+  // 拉最新分片；分片滚动竞态 → 重拉 m3u8 一次取新分片再试（直播源分片 4s 滚一个，偶发命中刚滚走的）
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await fetchPart(new URL(seg!.trim(), segBase).toString(), "bytes=0-65535");
+    if (r.ok && r.bytes > 10 * 1024) return true;
+    if (attempt === 0) {
+      // 重拉最新 m3u8（media 或子流），取最新分片
+      const reIdx = await fetchPart(segBase, "bytes=0-262143");
+      if (!reIdx.ok || !reIdx.text) return false;
+      const reSeg = lastSegment(reIdx.text.split(/\r?\n/));
+      if (!reSeg || reSeg === seg) return false; // 无新分片 → 确属不可达
+      seg = reSeg;
+    }
+  }
+  return false;
 }
 
 function looksLikeSegment(line: string): boolean {
   return /\.(ts|m4s|mp4|aac)(\?|$)/i.test(line);
+}
+
+/** 取最后一个分片/媒体行（直播 m3u8 分片滚动快，最后一个最新、未过期） */
+function lastSegment(lines: string[]): string | undefined {
+  let found: string | undefined;
+  for (const l of lines) {
+    const t = l.trim();
+    if (t && !t.startsWith("#") && looksLikeSegment(t)) found = t;
+  }
+  return found;
 }

@@ -14,6 +14,7 @@ import {
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
 import { normalizeSourceUrl } from "./bili-resolver";
+import { discoverBiliRooms } from "./bili-discovery";
 import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
   createExternalSource,
@@ -38,6 +39,26 @@ interface PullJob {
   proc: ChildProcessWithoutNullStreams;
 }
 
+/** 一键遍历 B站自动接入：任务进度快照（内存态，前端轮询） */
+export interface AutoImportProgress {
+  taskId: string;
+  /** running | done | error（running 期间可重复查询，done/error 为终态） */
+  state: "running" | "done" | "error";
+  /** 已扫描的候选房间数 */
+  scanned: number;
+  /** 新增源数 */
+  added: number;
+  /** 幂等跳过数（已在库） */
+  skipped: number;
+  /** 处理失败数（单个失败不中断整体） */
+  failed: number;
+  /** 当前正在处理的房间名（空=空闲） */
+  current: string;
+  /** 本次共发现并确认在线的房间数 */
+  total: number;
+  error?: string;
+}
+
 /**
  * 免费直播源（外部直播源）：
  * 管理员填 名称+源地址+授权 → 服务端自动创建 room_type=redirect 观看房并拉流转推，
@@ -48,6 +69,8 @@ export class ExternalService implements OnModuleInit {
   private readonly logger = new Logger(ExternalService.name);
   /** sourceId -> ffmpeg 进程（重启即丢，onModuleInit 里把 DB 的 pulling 复位） */
   private readonly procs = new Map<string, PullJob>();
+  /** taskId -> 一键遍历进度（内存态；重启即清空，终态任务保留供轮询，最多保留 200 个） */
+  private readonly autoImportTasks = new Map<string, AutoImportProgress>();
 
   async onModuleInit(): Promise<void> {
     // 重启后 ffmpeg 进程已丢：把 pulling 复位 stopped，其 redirect 房间同步置 idle
@@ -299,6 +322,164 @@ export class ExternalService implements OnModuleInit {
     return { ok: true, removed: found.length, removedRooms: roomIds.length };
   }
 
+  /* ---------------- 一键遍历 B站自动接入 ---------------- */
+
+  /** 触发一键遍历：后台任务（不阻塞请求），立即返回 taskId，前端轮询 getAutoImportStatus */
+  startAutoImportBili(
+    userId: string,
+    opts: { pages?: number; concurrency?: number } = {},
+  ): { taskId: string } {
+    const taskId = genId("task_");
+    const progress: AutoImportProgress = {
+      taskId,
+      state: "running",
+      scanned: 0,
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      current: "",
+      total: 0,
+    };
+    this.autoImportTasks.set(taskId, progress);
+    // 内存上限保护：终态任务保留供轮询，最多留 200 个（FIFO 淘汰最旧）
+    if (this.autoImportTasks.size > 200) {
+      const oldest = this.autoImportTasks.keys().next().value;
+      if (oldest) this.autoImportTasks.delete(oldest);
+    }
+    void this.runAutoImportBili(taskId, userId, opts);
+    return { taskId };
+  }
+
+  /** 查询一键遍历进度（终态保留；未知 taskId 返回 null → 前端 404） */
+  getAutoImportStatus(taskId: string): AutoImportProgress | null {
+    return this.autoImportTasks.get(taskId) ?? null;
+  }
+
+  /** 后台执行体：发现 → 逐房间幂等接入（失败跳过不中断），写进度快照 */
+  private async runAutoImportBili(
+    taskId: string,
+    userId: string,
+    opts: { pages?: number; concurrency?: number },
+  ): Promise<void> {
+    const progress = this.autoImportTasks.get(taskId);
+    if (!progress) return;
+    try {
+      // 1) 发现在线房间（B站 API 有风控，内部已带重试+小并发）
+      const rooms = await discoverBiliRooms({
+        pages: opts.pages ?? 5,
+        concurrency: opts.concurrency ?? 3,
+      });
+      progress.total = rooms.length;
+      if (rooms.length === 0) {
+        progress.current = "";
+        progress.state = "done";
+        return;
+      }
+
+      // 2) 预载已接入源（幂等判定用）：源名（room 标题）+ sourceUrl 双重口径
+      const rows = await listAllExternalSources();
+      const existingTitles = new Set<string>();
+      const existingUrls = new Set<string>();
+      for (const s of rows) {
+        existingUrls.add(s.sourceUrl);
+        const room = await getRoom(s.roomId).catch(() => null);
+        if (room?.title) existingTitles.add(room.title);
+      }
+
+      // 3) 确保「哔哩哔哩」标签存在（全动态标签体系：不存在则新建）
+      const biliTagId = await this.ensureBiliTag();
+
+      // 4) 逐房间处理（并发上限信号量 + 限流延时）
+      // 关键：B站源走 libx264 转码（极耗 CPU），同时活跃转码进程数必须封顶，
+      // 否则 8 核机器跑 20+ 路转码 → Load 200 → 转码进程被饿死/批量失败。
+      // MAX_CONCURRENT_TRANSCODE = 同时最多接入(启动转码)的房间数，其余排队等待。
+      // ultrafast+720p 单路约 43% CPU，8 核可跑 18 路；上限 8 兼顾批量导入速度与安全余量。
+      const MAX_CONCURRENT_TRANSCODE = 8;
+      let active = 0;
+      const queue: (() => void)[] = [];
+      const acquire = () =>
+        new Promise<void>((resolve) => {
+          if (active < MAX_CONCURRENT_TRANSCODE) {
+            active++;
+            resolve();
+          } else {
+            queue.push(resolve);
+          }
+        });
+      const release = () => {
+        active--;
+        const next = queue.shift();
+        if (next) {
+          active++;
+          next();
+        }
+      };
+
+      for (const room of rooms) {
+        progress.scanned++;
+        progress.current = room.title || `B站-${room.roomId}`;
+        try {
+          // 幂等：源名（房间标题）或 sourceUrl 已含该房间号 → 跳过
+          if (existingTitles.has(room.title) || this.urlContainsRoomId(existingUrls, room.roomId)) {
+            progress.skipped++;
+            continue;
+          }
+          await acquire();
+          try {
+            // 复用现有 create() 逻辑：resolveBili→预检→建房→startPull(transcode=true)
+            const created = await this.create(userId, {
+              name: room.title || `B站-${room.roomId}`,
+              sourceUrl: room.roomId, // 纯数字房间号，normalizeSourceUrl 会解析成 m3u8
+              consent: true,
+              tagIds: biliTagId ? [biliTagId] : [],
+            });
+            progress.added++;
+            existingTitles.add(room.title);
+            existingUrls.add(created.sourceUrl);
+          } finally {
+            release();
+          }
+        } catch (e) {
+          progress.failed++;
+          this.logger.warn(
+            `[auto-import] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+        // 限流：逐房间 500-1000ms 延时（B站 API 风控严格）
+        await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 500)));
+      }
+      progress.current = "";
+      progress.state = "done";
+    } catch (e) {
+      progress.state = "error";
+      progress.error = e instanceof Error ? e.message : String(e);
+      this.logger.error(`[auto-import] 任务 ${taskId} 异常: ${progress.error}`);
+    }
+  }
+
+  /** 确保「哔哩哔哩」标签存在；失败返回 null（不阻断接入） */
+  private async ensureBiliTag(): Promise<string | null> {
+    try {
+      const { getTagByName, createTag } = await import("../tags/tag-store");
+      let tag = await getTagByName("哔哩哔哩");
+      if (!tag) {
+        tag = await createTag("哔哩哔哩").catch(() => null);
+      }
+      return tag?.id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** sourceUrl 是否已引用某 B站房间号（幂等兜底：cid 参数或裸房间号出现即视为已接入） */
+  private urlContainsRoomId(urls: Set<string>, roomId: string): boolean {
+    if (!roomId) return false;
+    for (const u of urls) {
+      if (u.includes(roomId)) return true;
+    }
+    return false;
+  }
+
   /** 启动 ffmpeg 拉流：外部源 -> 转 FLV 推回本机 MediaMTX 的 ext_<id> 路径；起流即置房间 live */
   private startPull(id: string, sourceUrl: string, roomId?: string, transcode = false): void {
     const target = `rtmp://127.0.0.1:1935/${svcName(id)}`;
@@ -315,7 +496,23 @@ export class ExternalService implements OnModuleInit {
       sourceUrl,
     ];
     if (transcode) {
-      args.push("-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-c:a", "aac", "-fps_mode", "cfr", "-f", "flv", target);
+      args.push(
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast", // 超快档：单路 CPU 43% vs veryfast 375%（降 88%），8 核可跑 18 路批量转码
+        "-vf",
+        "scale=-2:720", // 降分辨率到 720p（B站源多为 1080p/4K，直播转 720p 视觉差异小，CPU 大降）
+        "-tune",
+        "zerolatency",
+        "-c:a",
+        "aac",
+        "-fps_mode",
+        "cfr",
+        "-f",
+        "flv",
+        target,
+      );
     } else {
       args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
     }

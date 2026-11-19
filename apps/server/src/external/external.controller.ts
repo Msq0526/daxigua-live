@@ -113,4 +113,44 @@ export class ExternalController {
     await assertRateLimit(`ext-remove:${req.user!.sub}`, 20, 60, "操作太频繁，请稍后再试");
     return this.external.removeBatch(Array.isArray(body?.ids) ? body.ids : [], req.user!.sub);
   }
+
+  /**
+   * 一键遍历 B站自动接入：发现在线 B站直播间 → 逐房间自动建源/建房/建标签/自动推流。
+   * 后台任务执行（不阻塞），立即返回 {taskId}，前端轮询 /bili/auto-import/status?taskId= 拿进度。
+   * 守卫：登录 + external_source 权限（与添加源一致）。
+   */
+  @Post("bili/auto-import")
+  @UseGuards(AuthGuard)
+  async autoImportBili(
+    @Req() req: AuthedRequest,
+    @Body() body: { pages?: number; concurrency?: number },
+  ) {
+    await assertRateLimit(`ext-auto-import:${req.user!.sub}`, 3, 60, "操作太频繁，请稍后再试");
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(req.user!.sub, "external_source"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
+    }
+    const pages = Number(body?.pages ?? 5);
+    const concurrency = Number(body?.concurrency ?? 3);
+    return this.external.startAutoImportBili(req.user!.sub, {
+      pages: Number.isFinite(pages) && pages > 0 ? Math.min(pages, 20) : 5,
+      concurrency: Number.isFinite(concurrency) && concurrency > 0 ? Math.min(concurrency, 5) : 3,
+    });
+  }
+
+  /** 一键遍历进度轮询：{taskId} 未知 → 404 */
+  @Get("bili/auto-import/status")
+  @UseGuards(AuthGuard)
+  async autoImportBiliStatus(@Req() req: AuthedRequest, @Query("taskId") taskId: string) {
+    await assertRateLimit(`ext-auto-import-status:${req.user!.sub}`, 60, 60, "操作太频繁，请稍后再试");
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(req.user!.sub, "external_source"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
+    }
+    const progress = this.external.getAutoImportStatus(String(taskId ?? "").trim());
+    if (!progress) {
+      throw new BizException(ErrorCode.NOT_FOUND, "任务不存在或已过期", 404);
+    }
+    return progress;
+  }
 }

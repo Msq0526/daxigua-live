@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { get, post } from "../lib/api";
@@ -6,6 +6,16 @@ import { get, post } from "../lib/api";
 interface RoomItem {
   id: string;
   title: string;
+}
+
+interface BiliScanStatus {
+  state: "running" | "done" | "error";
+  scanned: number;
+  added: number;
+  skipped: number;
+  failed: number;
+  current?: string;
+  error?: string;
 }
 
 interface ExternalSource {
@@ -131,6 +141,72 @@ export default function ExternalSources() {
     setMsg("已复制播放地址");
   };
 
+  // ---- 一键遍历B站直播 ----
+  const [biliTaskId, setBiliTaskId] = useState<string | null>(null);
+  const [biliRunning, setBiliRunning] = useState(false);
+  const [biliStatus, setBiliStatus] = useState<BiliScanStatus | null>(null);
+  const biliTimer = useRef<number | null>(null);
+  const biliMounted = useRef(true);
+
+  useEffect(() => {
+    biliMounted.current = true;
+    return () => {
+      biliMounted.current = false;
+      if (biliTimer.current !== null) window.clearInterval(biliTimer.current);
+    };
+  }, []);
+
+  const stopBiliPolling = () => {
+    if (biliTimer.current !== null) {
+      window.clearInterval(biliTimer.current);
+      biliTimer.current = null;
+    }
+  };
+
+  const startBiliPolling = (taskId: string) => {
+    stopBiliPolling();
+    const poll = async () => {
+      try {
+        const st = await get<BiliScanStatus>(`/external/bili/auto-import/status?taskId=${encodeURIComponent(taskId)}`);
+        if (!biliMounted.current) return;
+        setBiliStatus(st);
+        if (st.state === "done" || st.state === "error") {
+          stopBiliPolling();
+          setBiliRunning(false);
+          if (st.state === "error" && st.error) setError(st.error);
+          // 完成后刷新源列表
+          loadSources(roomId);
+        }
+      } catch (e) {
+        if (!biliMounted.current) return;
+        stopBiliPolling();
+        setBiliRunning(false);
+        setError((e as Error).message);
+      }
+    };
+    poll();
+    biliTimer.current = window.setInterval(poll, 2000);
+  };
+
+  const startBiliScan = async () => {
+    setError("");
+    setMsg("");
+    if (!roomId) {
+      setError("请先选择房间");
+      return;
+    }
+    setBiliRunning(true);
+    setBiliStatus(null);
+    try {
+      const r = await post<{ taskId: string }>("/external/bili/auto-import", { roomId });
+      setBiliTaskId(r.taskId);
+      startBiliPolling(r.taskId);
+    } catch (e) {
+      setBiliRunning(false);
+      setError((e as Error).message);
+    }
+  };
+
   // 权限收口：仅管理员或持有 external_source 权限者可进入；其他人显示 403 卡片
   if (user && !isAdmin && !hasUserPerm("external_source")) {
     return (
@@ -157,6 +233,40 @@ export default function ExternalSources() {
         <b style={{ color: "var(--accent)" }}>B站</b>：可直接填直播间房间号（如 5050）或
         live.bilibili.com/5050 链接，平台自动解析成可播流。
       </p>
+
+      {/* 一键遍历B站直播 */}
+      <div className="card" style={{ marginBottom: 20 }}>
+        <div style={{ display: "grid", gap: 12 }}>
+          <div className="flex" style={{ alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <h3 style={{ margin: 0 }}>一键遍历B站直播</h3>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={startBiliScan}
+              disabled={biliRunning || !roomId}
+            >
+              {biliRunning ? "遍历中…" : "开始遍历B站"}
+            </button>
+          </div>
+          <div className="small" style={{ color: "var(--text-2)" }}>
+            自动扫描 B站推荐直播间列表，把在线房间自动建成源并推流；重复房间自动跳过。
+          </div>
+          {(biliRunning || biliStatus) && (
+            <div className="small" style={{ display: "grid", gap: 4 }}>
+              {biliStatus && (
+                <div>
+                  已扫描 <b>{biliStatus.scanned}</b> 个房间，新增 <b>{biliStatus.added}</b> 个，跳过{" "}
+                  <b>{biliStatus.skipped}</b>（已存在/离线），失败 <b>{biliStatus.failed}</b> 个
+                  {biliStatus.current ? ` ｜ 当前处理中：${biliStatus.current}` : ""}
+                  {biliStatus.state === "done" ? " ✅ 完成" : ""}
+                  {biliStatus.state === "error" ? " ❌ 出错" : ""}
+                </div>
+              )}
+              {biliRunning && <div className="small" style={{ color: "var(--accent)" }}>正在遍历…</div>}
+              {biliTaskId && <div style={{ opacity: 0.6 }}>任务ID：{biliTaskId}</div>}
+            </div>
+          )}
+        </div>
+      </div>
 
       {error && <div className="card" style={{ color: "var(--danger, #e5484d)" }}>{error}</div>}
       {msg && <div className="card">{msg}</div>}
