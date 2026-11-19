@@ -59,7 +59,7 @@ vi.mock("../common/audit", () => ({
 /** 探测桩：URL 含 dead → false，其余 true；记录每次探测的 URL */
 const probe = vi.hoisted(() => ({ calls: [] as string[] }));
 vi.mock("../rooms/room-health.service", () => ({
-  probeUrlOnce: vi.fn(async (url: string) => {
+  probePlayable: vi.fn(async (url: string) => {
     probe.calls.push(url);
     return !url.includes("dead");
   }),
@@ -264,7 +264,7 @@ describe("预检：tvbox ingestSub 逐条预检", () => {
     const imported: typeof chans = [];
     let skipped = 0;
     for (const ch of chans) {
-      if (await probeUrlOnce(ch.url)) imported.push(ch);
+      if (await probePlayable(ch.url)) imported.push(ch);
       else skipped += 1;
     }
     expect(imported.map((c) => c.name)).toEqual(["好台1", "好台2"]);
@@ -280,7 +280,7 @@ describe("预检：tvbox ingestSub 逐条预检", () => {
     ];
     const alive: Array<{ url: string }> = [];
     for (const ch of all) {
-      if (await probeUrlOnce(ch.url)) alive.push(ch);
+      if (await probePlayable(ch.url)) alive.push(ch);
     }
     expect(alive).toHaveLength(0);
     // 该分支应抛业务异常而非写库：构造同样的谓词断言
@@ -301,7 +301,7 @@ describe("预检：tvbox ingestSub 逐条预检", () => {
       if (url.includes("sub.example.com")) {
         return new Response(subText, { status: 200 });
       }
-      // 探测路径：与 probeUrlOnce 桩同口径（dead → 404）
+      // 探测路径：与 probePlayable 桩同口径（dead → 404）
       return new Response(url.includes("dead") ? "no" : "ok", {
         status: url.includes("dead") ? 404 : 200,
       });
@@ -328,4 +328,4 @@ describe("预检：tvbox ingestSub 逐条预检", () => {
   });
 });
 
-import { probeUrlOnce } from "../rooms/room-health.service";
+import { probePlayable } from "../rooms/room-health.service";

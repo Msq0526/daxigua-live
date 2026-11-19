@@ -3,7 +3,7 @@ import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
 import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
 import { BizException } from "../common/errors";
-import { probeUrlOnce } from "../rooms/room-health.service";
+import { probePlayable } from "../rooms/room-health.service";
 import { VipService } from "../vip/vip.service";
 import {
   createVodSource,
@@ -37,7 +37,7 @@ export class AdminVodController {
     // 添加前预检（用户核心需求）：点播直链不可达 → 拒绝创建（http/https 才有探测意义，
     // rtmp(s) 播放器走流媒体协议、HTTP 探测不通属正常，跳过预检）
     if (/^https?:\/\//i.test(input.url)) {
-      const reachable = await probeUrlOnce(input.url, 5000);
+      const reachable = await probePlayable(input.url, 8000);
       if (!reachable) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消添加");
       }

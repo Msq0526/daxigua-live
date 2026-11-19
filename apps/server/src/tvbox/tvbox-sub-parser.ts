@@ -78,7 +78,9 @@ export function parseM3u(text: string): ParsedChannel[] {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.toUpperCase().startsWith("#EXTINF")) {
-      const commaIdx = line.indexOf(",");
+      // 名称 = 最后一个逗号之后的内容：属性段（tvg-name/logo 等）可能含逗号，
+      // 且部分源写作「#EXTINF:-1,tvg-id=...」(逗号紧跟 -1)，取首个逗号会把属性当名称
+      const commaIdx = line.lastIndexOf(",");
       pendingName = commaIdx >= 0 ? cleanName(line.slice(commaIdx + 1)) : "";
       continue;
     }

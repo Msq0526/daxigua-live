@@ -12,7 +12,7 @@ import {
   setRoomField,
   setRoomStatus,
 } from "../common/room-store";
-import { probeUrlOnce } from "../rooms/room-health.service";
+import { probePlayable } from "../rooms/room-health.service";
 import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
   createExternalSource,
@@ -94,7 +94,7 @@ export class ExternalService implements OnModuleInit {
     }
 
     // 添加前预检（用户核心需求）：源不可达 → 拒绝创建（防止死链房上架后才暴露）
-    const reachable = await probeUrlOnce(sourceUrl, 5000);
+    const reachable = await probePlayable(sourceUrl, 8000);
     if (!reachable) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消添加");
     }
@@ -212,7 +212,7 @@ export class ExternalService implements OnModuleInit {
     let updated = source;
     if (sourceUrl) {
       // 改地址同样先预检：新地址不可达 → 拒绝修改（保留旧地址可用状态）
-      const reachable = await probeUrlOnce(sourceUrl, 5000);
+      const reachable = await probePlayable(sourceUrl, 8000);
       if (!reachable) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消修改");
       }

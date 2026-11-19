@@ -11,7 +11,7 @@ import {
   getRoom,
   setRoomStatus,
 } from "../common/room-store";
-import { probeUrlOnce } from "../rooms/room-health.service";
+import { probePlayable } from "../rooms/room-health.service";
 import { addContentTag } from "../tags/tag-store";
 import { MixService } from "../mix/mix.service";
 import {
@@ -238,7 +238,7 @@ export class TvboxService {
       const results = await Promise.all(
         batch.map(async (ch) => ({
           ch,
-          ok: await probeUrlOnce(ch.url, 5000).catch(() => false),
+          ok: await probePlayable(ch.url, 8000).catch(() => false),
         })),
       );
       for (const r of results) {

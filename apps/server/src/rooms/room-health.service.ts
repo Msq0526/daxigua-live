@@ -194,3 +194,70 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
     return this.runRound("manual");
   }
 }
+
+/**
+ * 深度探测（添加预检专用）：不只查索引 2xx，还要拉首个视频分片验证内容真实可播。
+ * 空转源（索引 200 但分片只有几字节）会被拦下——「等待直播信号」的根源。
+ * m3u8：解析索引取首个分片 URL（相对路径按索引地址补全），拉前 64KB 判断 > 10KB；
+ * mp4/其他直链：Range 拉 64KB 判断 > 10KB。
+ */
+export async function probePlayable(url: string, timeoutMs = 8000): Promise<boolean> {
+  const fetchPart = async (u: string, range: string): Promise<{ ok: boolean; bytes: number; text?: string; finalUrl: string }> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      let cur = u;
+      for (let i = 0; i < 4; i++) {
+        const res = await fetch(cur, {
+          redirect: "manual",
+          signal: ctrl.signal,
+          headers: { "User-Agent": PROBE_UA, Accept: "*/*", Range: range },
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("location");
+          if (!loc) return { ok: false, bytes: 0, finalUrl: cur };
+          cur = new URL(loc, cur).toString();
+          continue;
+        }
+        if (res.status < 200 || res.status >= 300) return { ok: false, bytes: 0, finalUrl: cur };
+        const buf = await res.arrayBuffer();
+        return { ok: true, bytes: buf.byteLength, text: new TextDecoder().decode(buf.slice(0, 65536)), finalUrl: cur };
+      }
+      return { ok: false, bytes: 0, finalUrl: cur };
+    } catch {
+      return { ok: false, bytes: 0, finalUrl: u };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const isPlaylist = /\.m3u8?(\?|$)/i.test(url);
+  if (!isPlaylist) {
+    // mp4/flv 等直链：Range 拉头部，>10KB 视为有内容
+    const r = await fetchPart(url, "bytes=0-65535");
+    return r.ok && r.bytes > 10 * 1024;
+  }
+  // m3u8 索引：拉全文
+  const idx = await fetchPart(url, "bytes=0-262143");
+  if (!idx.ok || !idx.text || !idx.text.includes("#EXTM3U")) return false;
+  const lines = idx.text.split(/\r?\n/);
+  // media playlist：直接找 .ts/.m4s 分片；master playlist：先跟进首个子索引
+  let seg = lines.find((l) => l.trim() && !l.startsWith("#") && looksLikeSegment(l.trim()));
+  if (!seg) {
+    const sub = lines.find((l) => l.trim() && !l.startsWith("#") && /\.m3u8?(\?|$)/i.test(l.trim()));
+    if (!sub) return false;
+    const subUrl = new URL(sub.trim(), idx.finalUrl).toString();
+    const subIdx = await fetchPart(subUrl, "bytes=0-262143");
+    if (!subIdx.ok || !subIdx.text) return false;
+    seg = subIdx.text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#") && looksLikeSegment(l.trim()));
+    if (!seg) return false;
+    const r = await fetchPart(new URL(seg!.trim(), subUrl).toString(), "bytes=0-65535");
+    return r.ok && r.bytes > 10 * 1024;
+  }
+  const r = await fetchPart(new URL(seg!.trim(), idx.finalUrl).toString(), "bytes=0-65535");
+  return r.ok && r.bytes > 10 * 1024;
+}
+
+function looksLikeSegment(line: string): boolean {
+  return /\.(ts|m4s|mp4|aac)(\?|$)/i.test(line);
+}
