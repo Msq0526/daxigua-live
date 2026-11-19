@@ -101,6 +101,15 @@ export default function TopBar() {
                 </span>
                 <span className="small">
                   {user.name}
+                  {user.isSuperAdmin && (
+                    <span
+                      title="管理员（平台最高权限）"
+                      style={{ marginLeft: 6, padding: "1px 6px", borderRadius: 4, fontSize: 11, background: "var(--accent)", color: "#fff", cursor: "default" }}
+                      aria-label="管理员"
+                    >
+                      管理员
+                    </span>
+                  )}
                   {user.levelBadge && (
                     <span
                       title="充值等级（累计充值定级）"
@@ -128,10 +137,10 @@ export default function TopBar() {
                   {!isSuperAdmin && hasUserPerm("external_source") && (
                     <NavLink to="/admin/content" onClick={() => setMenuOpen(false)}>免费直播源管理</NavLink>
                   )}
-                  {/* 充值/提现/等级：从主导航瘦身移到用户下拉，路由保留 */}
-                  <NavLink to="/recharge" onClick={() => setMenuOpen(false)}>充值</NavLink>
+                  {/* 充值/提现/等级：从主导航瘦身移到用户下拉，路由保留；admin 不消费不充值，隐藏资金类入口 */}
+                  {!isSuperAdmin && <NavLink to="/recharge" onClick={() => setMenuOpen(false)}>充值</NavLink>}
                   {!isSuperAdmin && <NavLink to="/withdrawal" onClick={() => setMenuOpen(false)}>提现</NavLink>}
-                  <NavLink to="/levels" onClick={() => setMenuOpen(false)}>充值等级</NavLink>
+                  {!isSuperAdmin && <NavLink to="/levels" onClick={() => setMenuOpen(false)}>充值等级</NavLink>}
                   <NavLink to="/profile" onClick={() => setMenuOpen(false)}>个人中心</NavLink>
                   <button
                     className="topbar-menu-logout"

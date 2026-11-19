@@ -56,6 +56,15 @@ export class GiftService {
     }
     const toUserId = room.ownerId;
 
+    // admin（超管）为纯管理角色：不消费——禁止赠送礼物（资金流只属于普通用户）
+    {
+      const { resolveAdmin } = await import("../common/admin");
+      const admin = await resolveAdmin(input.userId).catch(() => null);
+      if (admin?.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "管理员账号不支持赠送礼物", 403);
+      }
+    }
+
     const release = await acquireLock(`balance:${input.userId}`, 15000);
     if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
     try {

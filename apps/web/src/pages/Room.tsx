@@ -1018,10 +1018,10 @@ export default function Room() {
             </div>
           )}
 
-          {/* 互动面板：填充播放器下方区域（观看房仅观看：隐藏礼物/连麦） */}
+          {/* 互动面板：填充播放器下方区域（观看房仅观看：隐藏礼物/连麦；admin 纯管理角色：不消费，隐藏礼物/红包/抽奖） */}
           <div className="room-widgets">
-            {!viewOnly && <GiftPanel gifts={gifts} onSend={onSendGift} />}
-            {!viewOnly && (
+            {!viewOnly && !user?.isSuperAdmin && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {!viewOnly && !user?.isSuperAdmin && (
               <MicPanel
                 mic={mic}
                 isLoggedIn={!!user}
@@ -1034,20 +1034,24 @@ export default function Room() {
               />
             )}
             <RankPanel rewards={rewards} />
-            <RedpacketPanel
-              redpackets={redpackets}
-              isLoggedIn={!!user}
-              onClaim={onClaimRedpacket}
-              onCreate={onCreateRedpacket}
-            />
-            <LotteryPanel
-              lottery={lottery}
-              isOwner={isOwner}
-              isLoggedIn={!!user}
-              onJoin={onJoinLottery}
-              onDraw={onDrawLottery}
-              onCreate={onCreateLottery}
-            />
+            {!user?.isSuperAdmin && (
+              <RedpacketPanel
+                redpackets={redpackets}
+                isLoggedIn={!!user}
+                onClaim={onClaimRedpacket}
+                onCreate={onCreateRedpacket}
+              />
+            )}
+            {!user?.isSuperAdmin && (
+              <LotteryPanel
+                lottery={lottery}
+                isOwner={isOwner}
+                isLoggedIn={!!user}
+                onJoin={onJoinLottery}
+                onDraw={onDrawLottery}
+                onCreate={onCreateLottery}
+              />
+            )}
           </div>
         </div>
 

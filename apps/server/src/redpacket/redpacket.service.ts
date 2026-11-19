@@ -47,6 +47,15 @@ export class RedpacketService {
     const room = await getRoom(input.roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
 
+    // admin（超管）为纯管理角色：不消费——禁止发红包
+    {
+      const { resolveAdmin } = await import("../common/admin");
+      const admin = await resolveAdmin(input.senderId).catch(() => null);
+      if (admin?.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "管理员账号不支持发红包", 403);
+      }
+    }
+
     const release = await acquireLock(`balance:${input.senderId}`, 15000);
     if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
     try {
