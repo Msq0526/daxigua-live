@@ -18,6 +18,32 @@ async function requireSuperAdmin(userId: string): Promise<void> {
 export class ExternalController {
   constructor(private readonly external: ExternalService) {}
 
+  /** 解析源地址：支持 B站房间号/链接 → 返回真实可播 m3u8（预览用）；普通 URL 原样返回 */
+  @Post("resolve")
+  @UseGuards(AuthGuard)
+  async resolve(@Req() req: AuthedRequest, @Body() body: { sourceUrl?: string }) {
+    await assertRateLimit(`ext-resolve:${req.user!.sub}`, 30, 60, "操作太频繁，请稍后再试");
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(req.user!.sub, "external_source"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
+    }
+    const raw = (body?.sourceUrl ?? "").trim();
+    if (!raw) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入源地址");
+    const { normalizeSourceUrl } = await import("./bili-resolver");
+    const { probePlayable } = await import("../rooms/room-health.service");
+    const normalized = await normalizeSourceUrl(raw);
+    const reachable = await probePlayable(normalized.sourceUrl, 8000);
+    return {
+      ...normalized,
+      reachable,
+      message: reachable
+        ? normalized.platform === "bilibili"
+          ? "B站解析成功，源可达"
+          : "源可达"
+        : "源不可达（可能未开播或地址失效）",
+    };
+  }
+
   /** 添加免费直播源（需 external_source 权限，管理员恒可）：服务端自动创建观看房间并拉流 */
   @Post("sources")
   @UseGuards(AuthGuard)

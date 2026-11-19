@@ -34,6 +34,14 @@ export default function ExternalSources() {
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [resolved, setResolved] = useState<{
+    sourceUrl: string;
+    platform?: string;
+    roomId?: string;
+    reachable?: boolean;
+    message?: string;
+  } | null>(null);
+  const [resolving, setResolving] = useState(false);
 
   useEffect(() => {
     get<RoomItem[]>("/room/list?mine=true")
@@ -57,6 +65,31 @@ export default function ExternalSources() {
   useEffect(() => {
     loadSources(roomId);
   }, [roomId]);
+
+  const resolve = async () => {
+    setError("");
+    setMsg("");
+    setResolved(null);
+    if (!sourceUrl.trim()) {
+      setError("请输入源地址");
+      return;
+    }
+    setResolving(true);
+    try {
+      const r = await post<{
+        sourceUrl: string;
+        platform?: string;
+        roomId?: string;
+        reachable?: boolean;
+        message?: string;
+      }>("/external/resolve", { sourceUrl: sourceUrl.trim() });
+      setResolved(r);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setResolving(false);
+    }
+  };
 
   const submit = async () => {
     setError("");
@@ -120,6 +153,9 @@ export default function ExternalSources() {
       <h2 style={{ marginBottom: 16 }}>免费直播</h2>
       <p className="small" style={{ color: "var(--text-2)", marginBottom: 20 }}>
         把其他平台正在直播的视频源地址填到下面，平台会自动拉流转推到你自己的房间。
+        <br />
+        <b style={{ color: "var(--accent)" }}>B站</b>：可直接填直播间房间号（如 5050）或
+        live.bilibili.com/5050 链接，平台自动解析成可播流。
       </p>
 
       {error && <div className="card" style={{ color: "var(--danger, #e5484d)" }}>{error}</div>}
@@ -149,11 +185,49 @@ export default function ExternalSources() {
             <div className="small" style={{ marginBottom: 6 }}>源地址（http/https 或 rtmp 拉流地址）</div>
             <input
               className="input"
-              placeholder="例如 https://example.com/live/stream.m3u8 或 rtmp://..."
+              placeholder="例如 B站房间号 5050、https://.../live.m3u8 或 rtmp://..."
               value={sourceUrl}
               onChange={(e) => setSourceUrl(e.target.value)}
             />
           </label>
+          <div className="flex" style={{ gap: 8 }}>
+            <button className="btn btn-sm" onClick={resolve} disabled={resolving || !sourceUrl.trim()}>
+              {resolving ? "解析中…" : "解析预览"}
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={submit}
+              disabled={submitting || !consent || !roomId || !sourceUrl.trim()}
+            >
+              {submitting ? "提交中…" : "开始拉流"}
+            </button>
+          </div>
+          {resolved && (
+            <div
+              className="small"
+              style={{
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: resolved.reachable ? "rgba(46,160,67,0.08)" : "rgba(229,72,77,0.08)",
+                color: resolved.reachable ? "var(--green, #2ea043)" : "var(--danger, #e5484d)",
+                border: `1px solid ${resolved.reachable ? "rgba(46,160,67,0.3)" : "rgba(229,72,77,0.3)"}`,
+              }}
+            >
+              <div>
+                {resolved.platform === "bilibili" ? (
+                  <>
+                    B站房间 <b>{resolved.roomId}</b> 解析成功
+                  </>
+                ) : (
+                  <>普通源地址</>
+                )}
+                ：{resolved.reachable ? "可达 ✅" : "不可达 ❌"} — {resolved.message}
+              </div>
+              <div style={{ wordBreak: "break-all", marginTop: 4, opacity: 0.75 }}>
+                {resolved.sourceUrl.slice(0, 90)}…
+              </div>
+            </div>
+          )}
           <label className="small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input
               type="checkbox"
@@ -162,15 +236,6 @@ export default function ExternalSources() {
             />
             本人自愿上传自己的直播源
           </label>
-          <div>
-            <button
-              className="btn btn-primary"
-              onClick={submit}
-              disabled={submitting || !consent || !roomId || !sourceUrl.trim()}
-            >
-              {submitting ? "提交中…" : "开始拉流"}
-            </button>
-          </div>
         </div>
       </div>
 

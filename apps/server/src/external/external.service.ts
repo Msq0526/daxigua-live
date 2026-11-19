@@ -13,6 +13,7 @@ import {
   setRoomStatus,
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
+import { normalizeSourceUrl } from "./bili-resolver";
 import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
   createExternalSource,
@@ -85,16 +86,19 @@ export class ExternalService implements OnModuleInit {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "请填写源名称（≤120 字）");
     }
     const sourceUrl = (input.sourceUrl ?? "").trim();
-    // 其他平台直播源通常是 http(s) 的 HLS/FLV，也可能是 rtmp(s) 拉流地址
-    if (!/^(https?|rtmps?):\/\//i.test(sourceUrl)) {
+    // 支持 B站直播间号/链接：自动解析成真实 m3u8（其余 http(s)/rtmp 原样）
+    const normalized = await normalizeSourceUrl(sourceUrl);
+    const resolvedUrl = normalized.sourceUrl;
+    if (!/^(https?|rtmps?):\/\//i.test(resolvedUrl)) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址必须以 http(s):// 或 rtmp(s):// 开头");
     }
-    if (sourceUrl.length > 512) {
+    // B站解析出的 m3u8 带签名参数可能 >512 字；上限放宽到 2048（仅对解析后的地址）
+    if (resolvedUrl.length > 2048) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址过长");
     }
 
     // 添加前预检（用户核心需求）：源不可达 → 拒绝创建（防止死链房上架后才暴露）
-    const reachable = await probePlayable(sourceUrl, 8000);
+    const reachable = await probePlayable(resolvedUrl, 8000);
     if (!reachable) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消添加");
     }
@@ -113,7 +117,7 @@ export class ExternalService implements OnModuleInit {
     const source = await createExternalSource({
       id,
       roomId,
-      sourceUrl,
+      sourceUrl: resolvedUrl,
       consent: true,
       createdBy: userId,
     });
@@ -122,7 +126,7 @@ export class ExternalService implements OnModuleInit {
     for (const t of tagIds) await addContentTag("external", id, t);
     for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
 
-    this.startPull(source.id, sourceUrl, roomId);
+    this.startPull(source.id, resolvedUrl, roomId, normalized.platform === "bilibili");
     return { ...source, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
   }
 
@@ -197,9 +201,14 @@ export class ExternalService implements OnModuleInit {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源名称必填且 ≤120 字");
     }
     const sourceUrl = (input?.sourceUrl ?? "").trim();
+    let resolvedUrl = sourceUrl;
+    let normalized: { sourceUrl: string; platform?: "bilibili"; roomId?: string } = { sourceUrl };
     if (input?.sourceUrl !== undefined) {
-      if (!/^(https?|rtmps?):\/\//i.test(sourceUrl) || sourceUrl.length > 512) {
-        throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址必须以 http(s):// 或 rtmp(s):// 开头且 ≤512 字");
+      // 支持 B站房间号/链接：解析成真实 m3u8（其余原样）
+      normalized = await normalizeSourceUrl(sourceUrl);
+      resolvedUrl = normalized.sourceUrl;
+      if (!/^(https?|rtmps?):\/\//i.test(resolvedUrl) || resolvedUrl.length > 2048) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址必须以 http(s):// 或 rtmp(s):// 开头且 ≤2048 字");
       }
     }
 
@@ -212,15 +221,15 @@ export class ExternalService implements OnModuleInit {
     let updated = source;
     if (sourceUrl) {
       // 改地址同样先预检：新地址不可达 → 拒绝修改（保留旧地址可用状态）
-      const reachable = await probePlayable(sourceUrl, 8000);
+      const reachable = await probePlayable(resolvedUrl, 8000);
       if (!reachable) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消修改");
       }
       this.killProc(id);
-      updated = (await updateExternalSource(id, { sourceUrl })) ?? source;
+      updated = (await updateExternalSource(id, { sourceUrl: resolvedUrl })) ?? source;
       // 重新拉流：仅当原状态为 pulling（用户主动停止的不自动重启）
       if (source.status === "pulling") {
-        this.startPull(id, sourceUrl, source.roomId);
+        this.startPull(id, resolvedUrl, source.roomId, normalized.platform === "bilibili");
       }
     }
     return { ...updated, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
@@ -291,10 +300,11 @@ export class ExternalService implements OnModuleInit {
   }
 
   /** 启动 ffmpeg 拉流：外部源 -> 转 FLV 推回本机 MediaMTX 的 ext_<id> 路径；起流即置房间 live */
-  private startPull(id: string, sourceUrl: string, roomId?: string): void {
+  private startPull(id: string, sourceUrl: string, roomId?: string, transcode = false): void {
     const target = `rtmp://127.0.0.1:1935/${svcName(id)}`;
-    // 伪装浏览器头：部分源（尤其 m3u8）校验 Referer/UA，缺失直接 403
-    const proc = spawn(config.ffmpegPath, [
+    // B站等带 B 帧的 HLS 源：-c copy 直拷会让 MediaMTX HLS muxer 报「unable to extract DTS: too many reordered frames」
+    // → 视频转码（libx264）彻底消除 DTS 重排；普通源仍 -c copy 零转码省 CPU。
+    const args = [
       "-loglevel",
       "warning",
       "-user_agent",
@@ -303,12 +313,13 @@ export class ExternalService implements OnModuleInit {
       sourceUrl,
       "-i",
       sourceUrl,
-      "-c",
-      "copy",
-      "-f",
-      "flv",
-      target,
-    ]) as ChildProcessWithoutNullStreams;
+    ];
+    if (transcode) {
+      args.push("-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-c:a", "aac", "-fps_mode", "cfr", "-f", "flv", target);
+    } else {
+      args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
+    }
+    const proc = spawn(config.ffmpegPath, args) as ChildProcessWithoutNullStreams;
 
     this.procs.set(id, { pid: proc.pid ?? 0, proc });
     this.logger.log(`[${id}] ffmpeg 拉流启动 pid=${proc.pid} -> ${target}`);
