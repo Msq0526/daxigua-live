@@ -184,7 +184,11 @@ export class RoomsService {
       ...room,
       status,
       ...counts,
-      whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey),
+      // redirect 房（外部拉流源）：ffmpeg 转码 RTMP 入流的 WHEP 会话不稳定且冷路径必 404，
+      // 前端先试 WHEP 失败再回落 HLS 白等 1.5s+ → 直接不给 whepUrl，前端走纯 HLS 起播更快。
+      ...(room.roomType === "redirect"
+        ? {}
+        : { whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey) }),
       // WHIP 推流地址仅房主/管理员可见（streamKey 对外人隐藏时同样删除）
       whipUrl: buildWhipUrl(room.playbackId ?? room.streamKey),
     };

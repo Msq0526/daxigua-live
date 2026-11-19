@@ -135,6 +135,8 @@ export default function Player({
         const hls = new HlsCls({
           lowLatencyMode: true,
           liveDurationInfinity: true,
+          // 直播贴边起播：3 个分片目标延迟（LL-HLS part 模式下约 2-3s 出画），比默认 6+ 快一倍
+          liveSyncDurationCount: 3,
           manifestLoadingMaxRetry: 2,
           fragLoadingMaxRetry: 3,
         });

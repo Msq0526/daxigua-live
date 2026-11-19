@@ -25,12 +25,35 @@ export default function BiliImportPanel({ onChanged }: { onChanged?: () => void 
   const [running, setRunning] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [status, setStatus] = useState<BiliScanStatus | null>(null);
+  const [stats, setStats] = useState<{ total: number; pulling: number; error: number } | null>(null);
   const [error, setError] = useState("");
   const timer = useRef<number | null>(null);
   const mounted = useRef(true);
 
+  const loadLast = async () => {
+    try {
+      const r = await get<{
+        last: BiliScanStatus | null;
+        stats: { total: number; pulling: number; error: number } | null;
+      }>("/external/bili/auto-import/last");
+      if (!mounted.current) return;
+      setStats(r.stats);
+      if (r.last && r.last.taskId) {
+        setTaskId(r.last.taskId);
+        setStatus(r.last);
+        if (r.last.state === "running") {
+          setRunning(true);
+          startPolling(r.last.taskId);
+        }
+      }
+    } catch {
+      /* 首次使用无记录/无权限时静默 */
+    }
+  };
+
   useEffect(() => {
     mounted.current = true;
+    void loadLast();
     return () => {
       mounted.current = false;
       if (timer.current !== null) window.clearInterval(timer.current);
@@ -56,6 +79,7 @@ export default function BiliImportPanel({ onChanged }: { onChanged?: () => void 
           setRunning(false);
           if (st.state === "error" && st.error) setError(st.error);
           onChanged?.();
+          void refreshStats();
         }
       } catch (e) {
         if (!mounted.current) return;
@@ -82,6 +106,17 @@ export default function BiliImportPanel({ onChanged }: { onChanged?: () => void 
     }
   };
 
+  const refreshStats = async () => {
+    try {
+      const r = await get<{ stats: { total: number; pulling: number; error: number } | null }>(
+        "/external/bili/auto-import/last",
+      );
+      if (mounted.current && r.stats) setStats(r.stats);
+    } catch {
+      /* 静默 */
+    }
+  };
+
   return (
     <div className="card">
       <div style={{ display: "grid", gap: 12 }}>
@@ -100,6 +135,7 @@ export default function BiliImportPanel({ onChanged }: { onChanged?: () => void 
           <div className="small" style={{ display: "grid", gap: 4 }}>
             {status && (
               <div>
+                {status.state === "running" ? "上次任务进行中：" : "上次任务："}
                 已扫描 <b>{status.scanned}</b> 个房间，新增 <b>{status.added}</b> 个，跳过{" "}
                 <b>{status.skipped}</b>（已存在/离线），失败 <b>{status.failed}</b> 个
                 {status.total ? ` / 总计 ${status.total}` : ""}
@@ -110,6 +146,14 @@ export default function BiliImportPanel({ onChanged }: { onChanged?: () => void 
             )}
             {running && <div style={{ color: "var(--accent)" }}>正在遍历…</div>}
             {taskId && <div style={{ opacity: 0.6 }}>任务ID：{taskId}</div>}
+          </div>
+        )}
+        {stats && (
+          <div className="small" style={{ color: "var(--text-2)" }}>
+            当前已接入：<b>{stats.total}</b> 个直播间（推流中 <b>{stats.pulling}</b> / 离线 <b>
+              {stats.error}
+            </b>
+            ）。离线直播间会在源恢复后自动重拉。
           </div>
         )}
       </div>

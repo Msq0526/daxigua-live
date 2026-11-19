@@ -130,15 +130,15 @@ export class ExternalController {
     if (!(await hasPerm(req.user!.sub, "external_source"))) {
       throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
     }
-    const pages = Number(body?.pages ?? 5);
+    const pages = Number(body?.pages ?? 10);
     const concurrency = Number(body?.concurrency ?? 3);
     return this.external.startAutoImportBili(req.user!.sub, {
-      pages: Number.isFinite(pages) && pages > 0 ? Math.min(pages, 20) : 5,
+      pages: Number.isFinite(pages) && pages > 0 ? Math.min(pages, 50) : 10,
       concurrency: Number.isFinite(concurrency) && concurrency > 0 ? Math.min(concurrency, 5) : 3,
     });
   }
 
-  /** 一键遍历进度轮询：{taskId} 未知 → 404 */
+  /** 一键遍历进度轮询：{taskId} 未知 → 404；内存 miss 回落 Redis 快照（重启后仍可查最近任务） */
   @Get("bili/auto-import/status")
   @UseGuards(AuthGuard)
   async autoImportBiliStatus(@Req() req: AuthedRequest, @Query("taskId") taskId: string) {
@@ -147,10 +147,28 @@ export class ExternalController {
     if (!(await hasPerm(req.user!.sub, "external_source"))) {
       throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
     }
-    const progress = this.external.getAutoImportStatus(String(taskId ?? "").trim());
+    const id = String(taskId ?? "").trim();
+    const progress = this.external.getAutoImportStatus(id) ?? (await this.external.getLastAutoImportById(id));
     if (!progress) {
       throw new BizException(ErrorCode.NOT_FOUND, "任务不存在或已过期", 404);
     }
     return progress;
+  }
+
+  /**
+   * 最近一次一键遍历任务 + 当前已接入源统计：
+   * 重新打开页面时恢复展示（任务是否完成/成功多少），无需记住 taskId。
+   */
+  @Get("bili/auto-import/last")
+  @UseGuards(AuthGuard)
+  async autoImportBiliLast(@Req() req: AuthedRequest) {
+    await assertRateLimit(`ext-auto-import-last:${req.user!.sub}`, 30, 60, "操作太频繁，请稍后再试");
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(req.user!.sub, "external_source"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
+    }
+    const last = await this.external.getLastAutoImport();
+    const stats = await this.external.getBiliImportStats();
+    return { last, stats };
   }
 }

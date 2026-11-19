@@ -71,6 +71,8 @@ export class ExternalService implements OnModuleInit {
   private readonly procs = new Map<string, PullJob>();
   /** taskId -> 一键遍历进度（内存态；重启即清空，终态任务保留供轮询，最多保留 200 个） */
   private readonly autoImportTasks = new Map<string, AutoImportProgress>();
+  /** 断流自动重拉计数（源 id → 已重试次数；startPull 成功启动即清零） */
+  private readonly pullRetries = new Map<string, number>();
 
   async onModuleInit(): Promise<void> {
     // 重启后 ffmpeg 进程已丢：把 pulling 复位 stopped，其 redirect 房间同步置 idle
@@ -346,8 +348,61 @@ export class ExternalService implements OnModuleInit {
       const oldest = this.autoImportTasks.keys().next().value;
       if (oldest) this.autoImportTasks.delete(oldest);
     }
+    // 快照持久化：server 重启后前端仍能看到最近一次任务（问题：重开 tab 后进度消失）
+    void this.persistLastImport(progress);
     void this.runAutoImportBili(taskId, userId, opts);
     return { taskId };
+  }
+
+  /** 最近一次遍历任务快照写入 Redis（永久保留，重启可恢复展示） */
+  private async persistLastImport(p: AutoImportProgress): Promise<void> {
+    try {
+      const { redis } = await import("../common/redis");
+      const { Keys } = await import("@starlive/shared");
+      await redis().set(Keys.biliAutoImportLast(), JSON.stringify(p));
+    } catch {
+      /* Redis 不可用不影响主流程 */
+    }
+  }
+
+  /** 最近一次遍历任务（内存终态优先，重启后回落 Redis 快照） */
+  async getLastAutoImport(): Promise<AutoImportProgress | null> {
+    // 取内存中最新终态/运行态任务（Map 按插入序，取最后一个）
+    const mem = [...this.autoImportTasks.values()].at(-1) ?? null;
+    if (mem) return mem;
+    try {
+      const { redis } = await import("../common/redis");
+      const { Keys } = await import("@starlive/shared");
+      const raw = await redis().get(Keys.biliAutoImportLast());
+      return raw ? (JSON.parse(raw) as AutoImportProgress) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 按 taskId 查任务（内存 miss 回落 Redis 快照，重启后轮询旧 taskId 仍有效） */
+  async getLastAutoImportById(taskId: string): Promise<AutoImportProgress | null> {
+    if (!taskId) return null;
+    try {
+      const { redis } = await import("../common/redis");
+      const { Keys } = await import("@starlive/shared");
+      const raw = await redis().get(Keys.biliAutoImportLast());
+      if (!raw) return null;
+      const snap = JSON.parse(raw) as AutoImportProgress;
+      return snap.taskId === taskId ? snap : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 已接入 B站源统计：总数/推流中/异常（供前端恢复展示「当前共有多少直播间」） */
+  async getBiliImportStats(): Promise<{ total: number; pulling: number; error: number }> {
+    const rows = await listAllExternalSources();
+    return {
+      total: rows.length,
+      pulling: rows.filter((r) => r.status === "pulling").length,
+      error: rows.filter((r) => r.status === "error").length,
+    };
   }
 
   /** 查询一键遍历进度（终态保留；未知 taskId 返回 null → 前端 404） */
@@ -363,16 +418,19 @@ export class ExternalService implements OnModuleInit {
   ): Promise<void> {
     const progress = this.autoImportTasks.get(taskId);
     if (!progress) return;
+    // 进度变化写 Redis（每房间一次，量小无害；server 重启后仍可展示最近任务）
+    const saveSnap = (): void => void this.persistLastImport(progress);
     try {
       // 1) 发现在线房间（B站 API 有风控，内部已带重试+小并发）
       const rooms = await discoverBiliRooms({
-        pages: opts.pages ?? 5,
+        pages: opts.pages ?? 10,
         concurrency: opts.concurrency ?? 3,
       });
       progress.total = rooms.length;
       if (rooms.length === 0) {
         progress.current = "";
         progress.state = "done";
+        saveSnap();
         return;
       }
 
@@ -394,7 +452,10 @@ export class ExternalService implements OnModuleInit {
       // 否则 8 核机器跑 20+ 路转码 → Load 200 → 转码进程被饿死/批量失败。
       // MAX_CONCURRENT_TRANSCODE = 同时最多接入(启动转码)的房间数，其余排队等待。
       // ultrafast+720p 单路约 43% CPU，8 核可跑 18 路；上限 8 兼顾批量导入速度与安全余量。
-      const MAX_CONCURRENT_TRANSCODE = 8;
+      const MAX_CONCURRENT_TRANSCODE = 6;
+      // 总量熔断：每路转码约 43% CPU，常驻进程会累积——8 核机器 12 路已接近满载
+      // （实测 20 路 → Load 200+）。达到上限后剩余候选全部按跳过处理，下轮遍历再补。
+      const MAX_TOTAL_PULLS = 12;
       let active = 0;
       const queue: (() => void)[] = [];
       const acquire = () =>
@@ -418,10 +479,18 @@ export class ExternalService implements OnModuleInit {
       for (const room of rooms) {
         progress.scanned++;
         progress.current = room.title || `B站-${room.roomId}`;
+        saveSnap();
         try {
           // 幂等：源名（房间标题）或 sourceUrl 已含该房间号 → 跳过
           if (existingTitles.has(room.title) || this.urlContainsRoomId(existingUrls, room.roomId)) {
             progress.skipped++;
+            saveSnap();
+            continue;
+          }
+          // 总量熔断：活跃拉流(含其他任务/手动添加的)达到机器容量上限 → 剩余不再新增
+          if (this.procs.size >= MAX_TOTAL_PULLS) {
+            progress.skipped++;
+            saveSnap();
             continue;
           }
           await acquire();
@@ -445,15 +514,18 @@ export class ExternalService implements OnModuleInit {
             `[auto-import] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
           );
         }
+        saveSnap();
         // 限流：逐房间 500-1000ms 延时（B站 API 风控严格）
         await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 500)));
       }
       progress.current = "";
       progress.state = "done";
+      saveSnap();
     } catch (e) {
       progress.state = "error";
       progress.error = e instanceof Error ? e.message : String(e);
       this.logger.error(`[auto-import] 任务 ${taskId} 异常: ${progress.error}`);
+      saveSnap();
     }
   }
 
@@ -488,6 +560,16 @@ export class ExternalService implements OnModuleInit {
     const args = [
       "-loglevel",
       "warning",
+      // 断流自保：源断/签名过期/CDN 抖动时快速退出（默认无超时会永久挂死 → 状态 pulling 但无流）
+      "-rw_timeout",
+      "15000000", // 15s 读写超时（微秒）
+      // HLS 输入断线自动重连（签名内的分片地址有效期内网络抖动可自愈）
+      "-reconnect",
+      "1",
+      "-reconnect_streamed",
+      "1",
+      "-reconnect_delay_max",
+      "2",
       "-user_agent",
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
       "-referer",
@@ -519,6 +601,7 @@ export class ExternalService implements OnModuleInit {
     const proc = spawn(config.ffmpegPath, args) as ChildProcessWithoutNullStreams;
 
     this.procs.set(id, { pid: proc.pid ?? 0, proc });
+    this.pullRetries.delete(id); // 成功启动即清零重试计数
     this.logger.log(`[${id}] ffmpeg 拉流启动 pid=${proc.pid} -> ${target}`);
 
     let stderrTail = "";
@@ -540,11 +623,38 @@ export class ExternalService implements OnModuleInit {
       if (!had) return;
       // 拉流退出/失败即「下线自动关房」：源置 error + redirect 房间立即置 idle
       // （广场对 normal 房只显示 active，下线房随即从「娱乐直播」消失；Reconciler 仍有对账兜底）
-      void setExternalSourceStatus(id, "error").then(() => {
-        if (roomId) void setRoomStatus(roomId, "idle").catch(() => undefined);
-        this.logger.warn(
-          `[${id}] ffmpeg 退出 code=${code} tail=${stderrTail.slice(-300)}`,
-        );
+      void setExternalSourceStatus(id, "error").then(async () => {
+        if (roomId) await setRoomStatus(roomId, "idle").catch(() => undefined);
+        this.logger.warn(`[${id}] ffmpeg 退出 code=${code} tail=${stderrTail.slice(-300)}`);
+        // 自动重拉：B站 m3u8 签名约 1h 过期 / CDN 偶发断流，重 resolve 新签名即可恢复；
+        // 指数退避（30s/90s）最多 2 次，仍失败则停留 error（下轮遍历/手动可再拉起）。
+        const retries = this.pullRetries.get(id) ?? 0;
+        if (retries >= 2) {
+          this.pullRetries.delete(id);
+          return;
+        }
+        this.pullRetries.set(id, retries + 1);
+        const delay = retries === 0 ? 30_000 : 90_000;
+        this.logger.log(`[${id}] ${delay / 1000}s 后自动重拉（第 ${retries + 1}/2 次）`);
+        setTimeout(() => {
+          void (async () => {
+            const cur = await getExternalSource(id).catch(() => null);
+            if (!cur || cur.status !== "error") return; // 期间被删/手动处理 → 放弃
+            let url = cur.sourceUrl;
+            // B站源重解析拿新签名（旧签名可能已过期）
+            try {
+              const { normalizeSourceUrl } = await import("./bili-resolver");
+              const n = await normalizeSourceUrl(url);
+              url = n.sourceUrl;
+              if (url !== cur.sourceUrl) await updateExternalSource(id, { sourceUrl: url });
+            } catch {
+              /* 解析失败则用旧地址直接试 */
+            }
+            const still = await getExternalSource(id).catch(() => null);
+            if (!still || still.status !== "error") return;
+            this.startPull(id, url, roomId, transcode);
+          })();
+        }, delay);
       });
     });
 

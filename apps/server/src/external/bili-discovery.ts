@@ -132,7 +132,8 @@ export async function discoverBiliRooms(opts: {
   pageSize?: number;
   concurrency?: number;
 } = {}): Promise<BiliDiscoveredRoom[]> {
-  const pages = Math.max(1, Math.min(opts.pages ?? 5, 20));
+  // 深页实测有效（page=50 仍返回满页 12 个）；默认 10 页 ≈ 100+ 候选（去重/在线过滤前）
+  const pages = Math.max(1, Math.min(opts.pages ?? 10, 50));
   const concurrency = Math.max(1, opts.concurrency ?? 3);
   // pageSize 保留在签名中（分页语义；getList 单页数量由 B站服务端决定，前端无法控制，
   // 这里保留参数用于未来扩展/测试断言 URL 构造）。

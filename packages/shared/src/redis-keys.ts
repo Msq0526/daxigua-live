@@ -51,6 +51,9 @@ export const Keys = {
   // 房主每日抽奖发起计数（键按自然日；TTL 隔天过期）
   lotteryDailyCount: (ownerId: string, dayStart: number) => `lottery:daily:${ownerId}:${dayStart}`,
 
+  // B站一键遍历最近任务快照（重启可恢复展示）
+  biliAutoImportLast: () => "ext:bili:autoimport:last",
+
   // 红包
   redpacket: (id: string) => `redpacket:${id}`,
   redpacketClaims: (id: string) => `redpacket:claims:${id}`,
