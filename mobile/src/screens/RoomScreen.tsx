@@ -390,7 +390,9 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       <ScrollView contentContainerStyle={{ paddingBottom: 16 }}>
         <View>
           <WhepPlayer
-            whepUrl={normalizeWhep(room.whepUrl)}
+            // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS：
+            // 外部转码源 WHEP 冷路径首次必失败（白等 1.5s+ 试错）才回落，与 Web 端一致直接 HLS 起播
+            whepUrl={room.roomType === "redirect" ? undefined : normalizeWhep(room.whepUrl)}
             hlsUrl={normalizeMediaUrl(room.playbackUrl)}
             live={room.status === "active"}
             onTransport={setTransport}

@@ -107,4 +107,18 @@ export const config = {
   emailVerifyExpireMinutes: envInt("EMAIL_VERIFY_EXPIRE_MINUTES", 10),
   // 开发旁路：无 SMTP 时验证码直接返回给前端展示（仅限开发，生产禁用）
   emailVerifyDevBypass: env("EMAIL_VERIFY_DEV_BYPASS", "false") === "true",
+
+  // ── 外部源转码档位（服务器性能远强于本地，不可拿本机性能把质量定死）──
+  // low    = ultrafast + 720p（单路约 43% CPU，8 核本机可 12-18 路；本地/低配默认）
+  // high   = veryfast + 1080p（画质/帧率优先，服务器多核可支撑；生产推荐）
+  // copy   = 不转码直拷（仅无 B 帧的普通源；B站等带 B 帧源必须转码否则 DTS 报错）
+  transcodeProfile: env("TRANSCODE_PROFILE", "low") as "low" | "high" | "copy",
+  // 目标帧率（fps），按档位：low=25 / high=30（服务器可调更高）
+  transcodeFps: envInt("TRANSCODE_FPS", 25),
+  // 目标高度（像素），low=720 / high=1080；档位未命中时用该值
+  transcodeHeight: envInt("TRANSCODE_HEIGHT", 720),
+  // B站源批量导入并发上限（路）：8 核本机 6；服务器多核可调大（每路约 43%/43%/30% CPU 随档位）
+  biliImportConcurrency: envInt("BILI_IMPORT_CONCURRENCY", 6),
+  // 活跃拉流总量熔断（路）：8 核本机 12；服务器多核可调大（转码常驻进程会累积）
+  maxTotalPulls: envInt("MAX_TOTAL_PULLS", 12),
 } as const;

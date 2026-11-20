@@ -387,6 +387,19 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
       <div className="flex between" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <span className="badge">{loading ? "加载中…" : `${items.length} 条直链内容（${rows.length} 点播 / ${lives.length} 直播）`}</span>
         <span className="flex" style={{ gap: 8 }}>
+          {lives.length > 0 && (
+            <button
+              className="btn"
+              onClick={() =>
+                setSelectedLiveIds((prev) =>
+                  prev.length === lives.length ? [] : lives.map((s) => s.id),
+                )
+              }
+              title={validSelected.length === lives.length ? "清空勾选" : "勾选全部直播源"}
+            >
+              {validSelected.length === lives.length ? "清空全选" : "全选"}
+            </button>
+          )}
           {validSelected.length > 0 && (
             <button
               className="btn btn-danger"

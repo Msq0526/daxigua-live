@@ -451,11 +451,12 @@ export class ExternalService implements OnModuleInit {
       // 关键：B站源走 libx264 转码（极耗 CPU），同时活跃转码进程数必须封顶，
       // 否则 8 核机器跑 20+ 路转码 → Load 200 → 转码进程被饿死/批量失败。
       // MAX_CONCURRENT_TRANSCODE = 同时最多接入(启动转码)的房间数，其余排队等待。
-      // ultrafast+720p 单路约 43% CPU，8 核可跑 18 路；上限 8 兼顾批量导入速度与安全余量。
-      const MAX_CONCURRENT_TRANSCODE = 6;
-      // 总量熔断：每路转码约 43% CPU，常驻进程会累积——8 核机器 12 路已接近满载
-      // （实测 20 路 → Load 200+）。达到上限后剩余候选全部按跳过处理，下轮遍历再补。
-      const MAX_TOTAL_PULLS = 12;
+      // 档位化：本机 low(ultrafast 720p) 单路约 43% CPU 可 6 路；服务器 high/multi-core 经
+      // config.biliImportConcurrency 调大。默认 6 兼顾本地安全与导入速度。
+      const MAX_CONCURRENT_TRANSCODE = config.biliImportConcurrency;
+      // 总量熔断：每路转码常驻进程会累积——本机 12 路已接近满载（实测 20 路 → Load 200+）。
+      // 服务器多核经 config.maxTotalPulls 调大。达到上限后剩余候选全部按跳过处理，下轮遍历再补。
+      const MAX_TOTAL_PULLS = config.maxTotalPulls;
       let active = 0;
       const queue: (() => void)[] = [];
       const acquire = () =>
@@ -578,23 +579,36 @@ export class ExternalService implements OnModuleInit {
       sourceUrl,
     ];
     if (transcode) {
-      args.push(
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast", // 超快档：单路 CPU 43% vs veryfast 375%（降 88%），8 核可跑 18 路批量转码
-        "-vf",
-        "scale=-2:720", // 降分辨率到 720p（B站源多为 1080p/4K，直播转 720p 视觉差异小，CPU 大降）
-        "-tune",
-        "zerolatency",
-        "-c:a",
-        "aac",
-        "-fps_mode",
-        "cfr",
-        "-f",
-        "flv",
-        target,
-      );
+      // 转码档位（config.transcodeProfile）：low=ultrafast+720p / high=veryfast+1080p / copy=直拷
+      // 服务器多核跑 high 画质帧率优先；本地跑 low 控 CPU。B站源必须转码（B 帧 DTS 重排）。
+      const prof = config.transcodeProfile;
+      const preset = prof === "high" ? "veryfast" : "ultrafast";
+      const height = prof === "high" ? 1080 : prof === "low" ? 720 : config.transcodeHeight;
+      const fps = prof === "high" ? 30 : prof === "low" ? 25 : config.transcodeFps;
+      if (prof === "copy") {
+        // copy 档：仅直拷（适用无 B 帧源；B站等带 B 帧源禁用此档，否则 DTS 报错）
+        args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
+      } else {
+        args.push(
+          "-c:v",
+          "libx264",
+          "-preset",
+          preset, // low=ultrafast（43% CPU） / high=veryfast（画质优）
+          "-vf",
+          `scale=-2:${height}`, // low=720p / high=1080p
+          "-r",
+          String(fps), // low=25fps / high=30fps（服务器可调更高）
+          "-tune",
+          "zerolatency",
+          "-c:a",
+          "aac",
+          "-fps_mode",
+          "cfr",
+          "-f",
+          "flv",
+          target,
+        );
+      }
     } else {
       args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
     }

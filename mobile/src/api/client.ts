@@ -217,6 +217,20 @@ export const roomApi = {
     ),
 };
 
+/* ---------------- 标签（全动态，对齐 Web 端 /tags/list） ---------------- */
+
+/** 动态标签行（与 Web 端 TagRow 一致） */
+export interface TagRow {
+  id: string;
+  name: string;
+  /** 是否内置（全动态体系下恒 false） */
+  builtin?: boolean;
+}
+
+export const tagsApi = {
+  list: () => api.get<TagRow[]>("/tags/list"),
+};
+
 /* ---------------- 广场（四标签聚合，对齐 Web 端） ---------------- */
 
 /** 广场标签：全部 / 娱乐直播 / 热门直播 / 精彩直播（与 Web 一致） */
@@ -242,9 +256,15 @@ export type PlazaTabParam = PlazaTab | "";
  * 服务端未上线时由调用方降级（ListScreen 兜底走 /room/list 派生同口径数据）。
  */
 export const plazaApi = {
-  page: async (tab: PlazaTabParam, page = 1, pageSize = 50): Promise<PlazaPage> => {
+  page: async (
+    tab: PlazaTabParam,
+    page = 1,
+    pageSize = 50,
+    tag?: string,
+  ): Promise<PlazaPage> => {
     const sp = new URLSearchParams();
     if (tab) sp.set("tab", tab);
+    if (tag) sp.set("tag", tag);
     sp.set("page", String(page));
     sp.set("pageSize", String(pageSize));
     const data = await api.get<PlazaPage | PlazaRoom[]>(`/room/plaza?${sp.toString()}`);

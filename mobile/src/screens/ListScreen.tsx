@@ -16,10 +16,12 @@ import {
   plazaApi,
   roomApi,
   systemApi,
+  tagsApi,
   vodApi,
   type PlazaPage,
   type PlazaRoom,
   type RoomListItem,
+  type TagRow,
 } from "../api/client";
 
 interface Props {
@@ -78,6 +80,10 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
   const [wondLoadingMore, setWondLoadingMore] = useState(false);
   const wondReqId = useRef(0); // 竞态防护：切标签/翻页过期响应丢弃
 
+  // 精彩直播标签二级筛选（全动态，对齐 Web 端：/tags/list 拉取，wonderful tab 下 chips 展示）
+  const [tagList, setTagList] = useState<TagRow[]>([]);
+  const [wondTag, setWondTag] = useState<string>(""); // "" = 全部
+
   const [query, setQuery] = useState("");
   const [searchText, setSearchText] = useState("");
   const [hotVods, setHotVods] = useState<VodHotCard[]>([]);
@@ -99,6 +105,18 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
         /* 保持默认分区 */
       });
   }, []);
+
+  // 动态标签（全动态体系）：/tags/list 拉取，精彩直播 tab 下 chips 二级筛选
+  // 挂载时拉一次 + 切到精彩直播时重拉（登录态就绪后重试，避免启动早于 token 导致 401 空列表）
+  useEffect(() => {
+    if (tab !== "wonderful") return;
+    tagsApi
+      .list()
+      .then((tags) => setTagList(Array.isArray(tags) ? tags : []))
+      .catch(() => {
+        /* 标签不可用则不出 chips（仅四标签） */
+      });
+  }, [tab]);
 
   /** 「热门影视」分区：拉影片播放量 top100（不请求房间列表） */
   const loadHotVods = useCallback(async () => {
@@ -176,7 +194,8 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
         setPlazaDegraded(true);
       } else {
         try {
-          result = await plazaApi.page(tab, 1, WOND_PAGE_SIZE);
+          // 精彩直播 tab 带标签筛选（wondTag="" 为全部，接口 tag 参数仅 wonderful 生效）
+          result = await plazaApi.page(tab, 1, WOND_PAGE_SIZE, wondTag || undefined);
           setPlazaDegraded(false);
         } catch {
           // plaza 未上线/失败：降级 /room/list 同口径派生
@@ -197,7 +216,7 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
     } finally {
       if (myReq === wondReqId.current) setLoading(false);
     }
-  }, [tab, query, legacyCategory, loadHotVods, deriveFromList]);
+  }, [tab, query, legacyCategory, loadHotVods, deriveFromList, wondTag]);
 
   useEffect(() => {
     void load();
@@ -217,7 +236,7 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
     try {
       let result: { rooms: PlazaRoom[]; hasMore: boolean };
       try {
-        result = await plazaApi.page("wonderful", next, WOND_PAGE_SIZE);
+        result = await plazaApi.page("wonderful", next, WOND_PAGE_SIZE, wondTag || undefined);
         setPlazaDegraded(false);
       } catch {
         result = await deriveFromList("wonderful", next);
@@ -259,6 +278,8 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
 
   const pickTab = (key: TabKey) => {
     setLegacyCategory(null);
+    // 切走精彩直播时清标签筛选（重进重拉）
+    if (key !== "wonderful") setWondTag("");
     setTab(key);
   };
 
@@ -385,6 +406,35 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
             ))}
         </ScrollView>
       </View>
+
+      {/* 精彩直播标签二级筛选 chips（全动态：/tags/list，仅 wonderful tab 显示） */}
+      {legacyCategory === null && tab === "wonderful" && tagList.length > 0 ? (
+        <View style={styles.catsWrap}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.catsRow}
+          >
+            <Pressable
+              style={[styles.catBtn, wondTag === "" && styles.catBtnActive]}
+              onPress={() => setWondTag("")}
+            >
+              <Text style={[styles.catText, wondTag === "" && styles.catTextActive]}>全部</Text>
+            </Pressable>
+            {tagList.map((tg) => (
+              <Pressable
+                key={tg.id}
+                style={[styles.catBtn, wondTag === tg.id && styles.catBtnActive]}
+                onPress={() => setWondTag(tg.id)}
+              >
+                <Text style={[styles.catText, wondTag === tg.id && styles.catTextActive]}>
+                  {tg.name}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
 
       {plazaDegraded && legacyCategory === null ? (
         <Text style={styles.degradedTip}>广场服务升级中，已切换本地排序</Text>

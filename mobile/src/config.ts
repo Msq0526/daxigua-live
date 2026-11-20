@@ -26,7 +26,11 @@ export function normalizeWhep(url?: string): string | undefined {
 /** HLS 等播放地址：后端默认返回 http://127.0.0.1:3000/xxx，模拟器/真机要换成本机可访问的主机 */
 export function normalizeMediaUrl(url?: string): string | undefined {
   if (!url) return undefined;
-  return url.replace(/\/\/(localhost|127\.0\.0\.1)(?=[:/])/g, `//${MEDIA_HOST}`);
+  if (/^https?:\/\//i.test(url)) {
+    return url.replace(/\/(localhost|127\.0\.0\.1)(?=[:/])/g, `//${MEDIA_HOST}`);
+  }
+  // 相对路径（如 /hls/ext_xxx/index.m3u8）：补全 host（NestJS 3000 反代 MediaMTX HLS），否则 RN 无法播放
+  return `http://${MEDIA_HOST}:3000${url.startsWith("/") ? url : `/${url}`}`;
 }
 
 /** 静态资源（/assets/xxx）也要指向后端 */
