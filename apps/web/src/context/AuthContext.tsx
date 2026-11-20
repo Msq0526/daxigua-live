@@ -91,7 +91,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
   }, []);
 
-  const isAdmin = !!user?.isSuperAdmin || (user?.permissions?.length ?? 0) > 0;
+  // 后台管理权限点（RBAC 分配的 9 点）；用户业务权限（broadcast / external_source）
+  // 混在同一个 permissions 数组里下发，判定「能否进管理后台」必须排除业务权限，
+  // 否则有开播权限的普通用户会被误判为管理员
+  const USER_PERMS = new Set(["broadcast", "external_source"]);
+  const adminPerms = (user?.permissions ?? []).filter((p) => !USER_PERMS.has(p));
+  const isAdmin = !!user?.isSuperAdmin || adminPerms.length > 0;
   const isSuperAdmin = !!user?.isSuperAdmin;
   // 用户级权限键（broadcast / external_source）由后端 /auth/me 合并进 permissions 下发
   const hasUserPerm = (perm: string): boolean =>
