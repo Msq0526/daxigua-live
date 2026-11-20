@@ -469,13 +469,13 @@ export default function AdminUsers() {
                 {u.isSuperAdmin ? (
                   <span className="badge badge-ok">全部（超管）</span>
                 ) : (userPerms[u.id] ?? []).length > 0 ? (
-                  <div className="flex" style={{ flexWrap: "wrap", gap: 4 }}>
-                    {(userPerms[u.id] ?? []).map((p) => (
-                      <span className="badge" key={p}>
-                        {permissionLabel(p)}
-                      </span>
-                    ))}
-                  </div>
+                  <span
+                    className="badge"
+                    title={(userPerms[u.id] ?? []).map((p) => permissionLabel(p)).join("、")}
+                    style={{ cursor: "help" }}
+                  >
+                    {(userPerms[u.id] ?? []).length} 项权限
+                  </span>
                 ) : (
                   <span className="muted">—</span>
                 )}

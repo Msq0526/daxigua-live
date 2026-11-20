@@ -21,11 +21,15 @@ export async function resolveAdmin(userId: string): Promise<AdminContext> {
     return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
   }
   return cached(`admin:ctx:${userId}`, 10_000, async () => {
-    const user = await q1<{ role_id: string | null; is_super_admin: number }>(
-      "SELECT role_id, is_super_admin FROM users WHERE id = ? LIMIT 1",
+    const user = await q1<{ role_id: string | null; is_super_admin: number; disabled: number }>(
+      "SELECT role_id, is_super_admin, disabled FROM users WHERE id = ? LIMIT 1",
       [userId],
     );
     if (!user) return { isSuperAdmin: false, permissions: [] };
+    // 被禁用/封禁的账号：立即收回全部管理权限（已登录会话下次请求即失效）
+    if (Number(user.disabled) === 1) {
+      return { isSuperAdmin: false, permissions: [] };
+    }
     if (Number(user.is_super_admin) === 1 || user.role_id === "super_admin") {
       return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
     }
