@@ -2,6 +2,7 @@ import { config } from "../config/config";
 import { cached, invalidateCache } from "./cache";
 import { q1 } from "./mysql";
 import { DEFAULT_ADMIN_PERMISSIONS } from "./permissions";
+import { getUserAdminPerms } from "./user-admin-perms";
 
 export interface AdminContext {
   isSuperAdmin: boolean;
@@ -10,7 +11,9 @@ export interface AdminContext {
 
 /**
  * 解析管理员上下文（P1：改读 MySQL，Redis 重启不再丢权限）
- * 优先级：环境变量 ADMIN_USER_IDS > users.is_super_admin / role_id='super_admin' > roles.permissions
+ * 优先级：环境变量 ADMIN_USER_IDS > users.is_super_admin / role_id='super_admin'
+ *        > 账号级权限（user_admin_permissions，直接勾选）
+ *        > users.role_id → roles.permissions（角色，兼容旧数据）
  * 进程内缓存 10s；角色变更调用 invalidateAdminContext() 立即失效。
  */
 export async function resolveAdmin(userId: string): Promise<AdminContext> {
@@ -26,6 +29,13 @@ export async function resolveAdmin(userId: string): Promise<AdminContext> {
     if (Number(user.is_super_admin) === 1 || user.role_id === "super_admin") {
       return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
     }
+
+    // 账号级权限优先（直接勾选），非空即生效
+    const userPerms = await getUserAdminPerms(userId);
+    if (userPerms.length > 0) {
+      return { isSuperAdmin: false, permissions: userPerms };
+    }
+
     if (!user.role_id) return { isSuperAdmin: false, permissions: [] };
 
     const role = await q1<{ permissions: unknown }>(

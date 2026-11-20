@@ -10,6 +10,7 @@ import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
 import { getUserById, setUserField } from "../common/user-store";
+import { getUserAdminPerms, setUserAdminPerms, clearUserAdminPerms } from "../common/user-admin-perms";
 import { recordingWorkerAlive } from "../common/recording-config";
 import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { ModerationService } from "../moderation/moderation.service";
@@ -325,8 +326,58 @@ export class AdminService {
     if (!user.isSuperAdmin) {
       throw new BizException(ErrorCode.FORBIDDEN, "仅管理员账号可启用/禁用", 403);
     }
+    // 权限锁：禁用超管时，须保留至少 1 个启用中的最高权限账号（即需 ≥2 超管才能关掉最后一个）
+    if (!enabled) {
+      const activeSupers = await q1<{ n: string | number }>(
+        `SELECT COUNT(*) AS n FROM users
+         WHERE is_super_admin = 1 OR role_id = 'super_admin'`,
+      );
+      const total = Number(activeSupers?.n ?? 0);
+      const otherActive = total - (user.disabled === "true" ? 0 : 1);
+      if (otherActive < 1) {
+        throw new BizException(
+          ErrorCode.FORBIDDEN,
+          "系统至少需保留 1 个启用中的最高权限账号，无法禁用最后一个超管",
+          403,
+        );
+      }
+    }
     await setUserField(userId, "disabled", enabled ? "false" : "true");
     await writeAdminAuditLog(`user_${enabled ? "enabled" : "disabled"}`, adminId, { userId });
+    invalidateAdminContext(userId);
+    return { ok: true };
+  }
+
+  /** 读取账号级后台权限（RBAC 页勾选展示用） */
+  async getUserPerms(userId: string): Promise<{ perms: string[] }> {
+    const user = await getUserById(userId);
+    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    const perms = await getUserAdminPerms(userId);
+    return { perms };
+  }
+
+  /** 覆盖保存账号级后台权限（RBAC 页勾选保存） */
+  async setUserPerms(userId: string, perms: string[], adminId: string) {
+    const user = await getUserById(userId);
+    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    if (user.isSuperAdmin) {
+      throw new BizException(ErrorCode.FORBIDDEN, "超管账号恒有全部权限，无需分配", 403);
+    }
+    await setUserAdminPerms(userId, perms, adminId);
+    await writeAdminAuditLog(`user_admin_perms_set`, adminId, { userId, perms });
+    invalidateAdminContext(userId);
+    return { ok: true };
+  }
+
+  /** 清空账号级后台权限（回落角色/无权限） */
+  async clearUserPerms(userId: string, adminId: string) {
+    const user = await getUserById(userId);
+    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    if (user.isSuperAdmin) {
+      throw new BizException(ErrorCode.FORBIDDEN, "超管账号恒有全部权限，无需清除", 403);
+    }
+    await clearUserAdminPerms(userId);
+    await writeAdminAuditLog(`user_admin_perms_clear`, adminId, { userId });
     invalidateAdminContext(userId);
     return { ok: true };
   }

@@ -4,7 +4,7 @@ import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
 import { get, post } from "../../lib/api";
 import { downloadCsv } from "../../lib/csv";
 import { batchResultText, useSelection, type BatchResult } from "../../lib/use-selection";
-import { ROLE_LABELS, roleLabel } from "./permission-labels";
+import { ROLE_LABELS, permissionLabel, roleLabel } from "./permission-labels";
 
 const PAGE_SIZE = 20;
 
@@ -255,9 +255,37 @@ export default function AdminUsers() {
   const [batchMsg, setBatchMsg] = useState("");
   const [userRoles, setUserRoles] = useState<Record<string, string>>({});
   const [roleNames, setRoleNames] = useState<Record<string, string>>({});
+  const [userPerms, setUserPerms] = useState<Record<string, string[]>>({});
   const { selected, toggle, toggleAll, clear, allChecked } = useSelection();
 
-  const load = () => get<AdminUser[]>("/admin/users").then(setUsers).catch(() => undefined);
+  /** 权限列数据：逐账号 GET /admin/user-perms?userId= 拿账号级后台权限（超管恒有全部，跳过） */
+  const loadPerms = (users: AdminUser[]) => {
+    Promise.all(
+      users
+        .filter((u) => !u.isSuperAdmin)
+        .map((u) =>
+          get<{ perms: string[] }>(`/admin/user-perms?userId=${u.id}`)
+            .then((r) => ({ id: u.id, perms: r.perms }))
+            .catch(() => ({ id: u.id, perms: [] })),
+        ),
+    )
+      .then((list) => {
+        const map: Record<string, string[]> = {};
+        list.forEach((item) => {
+          map[item.id] = item.perms;
+        });
+        setUserPerms(map);
+      })
+      .catch(() => undefined);
+  };
+
+  const load = () =>
+    get<AdminUser[]>("/admin/users")
+      .then((users) => {
+        setUsers(users);
+        loadPerms(users);
+      })
+      .catch(() => undefined);
 
   /** 角色列数据：GET /admin/roles 做 id->名映射，GET /admin/user-roles 做 userId->roleId 映射 */
   const loadRoles = () => {
@@ -393,6 +421,7 @@ export default function AdminUsers() {
             <th>邮箱</th>
             <th>余额</th>
             <th>角色</th>
+            <th>权限</th>
             <th>状态</th>
             <th>注册时间</th>
             <th>操作</th>
@@ -401,7 +430,7 @@ export default function AdminUsers() {
         <tbody>
           {shown.length === 0 && (
             <tr>
-              <td className="table-empty" colSpan={8}>
+              <td className="table-empty" colSpan={9}>
                 没有匹配的用户
               </td>
             </tr>
@@ -432,6 +461,21 @@ export default function AdminUsers() {
               <td>
                 {userRoles[u.id] ? (
                   <span className="badge">{roleNames[userRoles[u.id]] ?? roleLabel(userRoles[u.id])}</span>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
+              <td>
+                {u.isSuperAdmin ? (
+                  <span className="badge badge-ok">全部（超管）</span>
+                ) : (userPerms[u.id] ?? []).length > 0 ? (
+                  <div className="flex" style={{ flexWrap: "wrap", gap: 4 }}>
+                    {(userPerms[u.id] ?? []).map((p) => (
+                      <span className="badge" key={p}>
+                        {permissionLabel(p)}
+                      </span>
+                    ))}
+                  </div>
                 ) : (
                   <span className="muted">—</span>
                 )}

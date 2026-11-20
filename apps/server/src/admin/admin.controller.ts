@@ -61,6 +61,30 @@ export class AdminController {
     return this.admin.setUserEnabled(body.userId, body.enabled, req.user!.sub);
   }
 
+  /** 读取账号级后台权限（RBAC 页勾选展示） */
+  @Get("user-perms")
+  @UseGuards(SuperAdminGuard)
+  getUserPerms(@Query("userId") userId: string) {
+    return this.admin.getUserPerms(userId);
+  }
+
+  /** 覆盖保存账号级后台权限（RBAC 页勾选保存） */
+  @Post("user-perms-set")
+  @UseGuards(SuperAdminGuard)
+  setUserPerms(
+    @Req() req: AuthedRequest,
+    @Body() body: { userId: string; perms: string[] },
+  ) {
+    return this.admin.setUserPerms(body.userId, body.perms, req.user!.sub);
+  }
+
+  /** 清空账号级后台权限（回落角色/无权限） */
+  @Post("user-perms-clear")
+  @UseGuards(SuperAdminGuard)
+  clearUserPerms(@Req() req: AuthedRequest, @Body() body: { userId: string }) {
+    return this.admin.clearUserPerms(body.userId, req.user!.sub);
+  }
+
   /** 批量封禁/禁言 */
   @Post("users-batch-flag")
   usersBatchFlag(
