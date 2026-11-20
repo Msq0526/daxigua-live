@@ -52,8 +52,8 @@ export const config = {
   // ── redirect 房死链健康检查（room-health）──────────────
   // 定时探测 redirect 房 playback_url；连续 2 次不可达标记 last_check_failed=1（广场不返回）
   roomHealthEnabled: env("ROOM_HEALTH_ENABLED", "true") === "true",
-  // 探测轮询间隔（毫秒），默认 3 分钟（连续 2 次不可达 ≈ 6 分钟内下线，用户拍板提速）
-  roomHealthIntervalMs: envInt("ROOM_HEALTH_INTERVAL_MS", 180_000),
+  // 探测轮询间隔（毫秒），默认 45s（连续 2 次不可达 ≈ 90s 内下线；僵死/等待信号房快速摘除出广场）
+  roomHealthIntervalMs: envInt("ROOM_HEALTH_INTERVAL_MS", 45_000),
   // 单条探测超时（毫秒）
   roomHealthTimeoutMs: envInt("ROOM_HEALTH_TIMEOUT_MS", 5000),
   // 首轮/每轮并发数

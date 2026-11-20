@@ -58,6 +58,14 @@ vi.mock("../common/room-store", async (orig) => {
       const r = db.state.rooms.find((x) => x.id === roomId);
       if (r) r.last_check_failed = failed ? 1 : 0;
     },
+    getRoom: async (roomId: string) => {
+      const r = db.state.rooms.find((x) => x.id === roomId);
+      return r ? { id: r.id, status: "active" as const } : null;
+    },
+    setRoomStatus: async (roomId: string, status: string) => {
+      const r = db.state.rooms.find((x) => x.id === roomId);
+      if (r) r.status = status;
+    },
   };
 });
 
@@ -68,7 +76,7 @@ vi.mock("../common/audit", () => ({
   }),
 }));
 
-/** fetch 桩：dead:url 前缀 → 404；redirect-a: → 302 跳 final:；其余 → 200 */
+/** fetch 桩：dead:url 前缀 → 404；segfail: → 索引 200 但分片仅几字节；ok: → 索引+大分片；slow: 挂起；redirect-a: 302 */
 let fetchCalls: string[] = [];
 vi.stubGlobal(
   "fetch",
@@ -77,6 +85,13 @@ vi.stubGlobal(
     fetchCalls.push(url);
     if (url.includes("dead:")) {
       return new Response("nope", { status: 404 });
+    }
+    if (url.includes("segfail.example")) {
+      // 索引 200 但视频分片仅 512B（<10KB）→ 深探测应判不可达（「等待信号/僵死」房）
+      if (/\.m3u8/i.test(url)) {
+        return new Response("#EXTM3U\n#EXTINF:4,\nseg1.ts\n", { status: 200 });
+      }
+      return new Response(new Uint8Array(512), { status: 200 });
     }
     if (url.includes("slow.")) {
       // 挂到 init.signal 上：probeUrlOnce 的 AbortController 超时会 abort 它
@@ -95,7 +110,11 @@ vi.stubGlobal(
         headers: { location: "https://final.example/x.m3u8" },
       });
     }
-    return new Response("ok", { status: 200 });
+    // 默认 ok：m3u8 索引 + 大分片（>10KB）→ 深探测通过
+    if (/\.m3u8/i.test(url)) {
+      return new Response("#EXTM3U\n#EXTINF:4,\nseg1.ts\n", { status: 200 });
+    }
+    return new Response(new Uint8Array(64 * 1024), { status: 200 });
   }),
 );
 
@@ -172,6 +191,22 @@ describe("RoomHealthService.runRound：连续 2 次标记 / 恢复清除", () =>
     const svc = new RoomHealthService();
     const s = await svc.runRound("manual");
     expect(s.total).toBe(1);
-    expect(fetchCalls).toEqual(["https://ok.example/x.m3u8"]);
+    expect(s.alive).toBe(1);
+    // 深探测：先拉索引（m3u8），再拉分片（.ts）——首调用必须是索引
+    expect(fetchCalls[0]).toBe("https://ok.example/x.m3u8");
+    expect(fetchCalls.some((u) => u.includes(".ts"))).toBe(true);
+  });
+
+  it("索引 200 但分片 <10KB（僵死/等待信号）→ 深探测判死，两轮后下线", async () => {
+    seed("stale", "https://segfail.example/live.m3u8");
+    const svc = new RoomHealthService();
+    const s1 = await svc.runRound("manual");
+    expect(s1.dead).toBe(1);
+    expect(s1.alive).toBe(0);
+    expect(db.state.rooms[0].last_check_failed).toBe(0); // 第一轮挂起
+    const s2 = await svc.runRound("manual");
+    expect(s2.markedDead).toBe(1);
+    expect(db.state.rooms[0].last_check_failed).toBe(1);
+    expect(db.state.rooms[0].status).toBe("idle"); // 无流房已下线
   });
 });

@@ -1,8 +1,10 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import {
+  getRoom,
   getRoomCheckFailed,
   listRedirectRoomUrls,
   setRoomCheckFailed,
+  setRoomStatus,
 } from "../common/room-store";
 import { writeAdminAuditLog } from "../common/audit";
 import { config } from "../config/config";
@@ -129,7 +131,11 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
           const absolute = /^https?:\/\//i.test(url)
             ? url
             : `${(config.appBaseUrl ?? "").replace(/\/+$/, "")}${url.startsWith("/") ? "" : "/"}${url}`;
-          ok = await probeUrlOnce(absolute, config.roomHealthTimeoutMs);
+          // 深探测：轻探测(HTTP 200)过不掉「索引 cached 200 但流已断」的僵死房——
+          // 那类房状态 active 却拉不到分片，观众点开永久转圈。probePlayable 取最新分片验证
+          // （>10KB 视为真有流），对自托管 MediaMTX 路径开销可控（本机回环 + 20s 缓存不了也才一帧）。
+          const light = await probeUrlOnce(absolute, config.roomHealthTimeoutMs);
+          ok = light ? await probePlayable(absolute, config.roomHealthTimeoutMs) : false;
         } else {
           // 无播放地址：直接视为不可达，不消耗网络探测
           ok = false;
@@ -144,11 +150,18 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
           return;
         }
         stats.dead += 1;
-        if (wasMarked) return; // 持续失败：保持标记不重写
+        if (wasMarked) {
+          // 持续失败：保持标记不重写；并确保房间下线（僵死 ffmpeg 不退出时状态滞留 active → 广场挂着无流房）
+          const room = await getRoom(roomId).catch(() => null);
+          if (room?.status === "active") await setRoomStatus(roomId, "idle").catch(() => undefined);
+          return;
+        }
         const prev = this.pendingFail.get(roomId) ?? 0;
         if (prev + 1 >= 2) {
           stats.markedDead += 1;
           await setRoomCheckFailed(roomId, true);
+          // 同步置 idle：广场/列表立刻摘除（不能看的不展示）
+          await setRoomStatus(roomId, "idle").catch(() => undefined);
           this.pendingFail.delete(roomId);
         } else {
           this.pendingFail.set(roomId, prev + 1);
