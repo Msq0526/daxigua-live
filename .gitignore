@@ -40,3 +40,4 @@ mobile/*.apk
 infra/bin/mediamtx
 infra/bin/*.tar.gz
 apps/web/public/downloads/*.apk
+.hermes-tmp.*
