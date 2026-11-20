@@ -95,6 +95,10 @@ export class GiftService {
         }),
       ]);
 
+      // 累加到当前直播场次收益（无 live 场次则忽略）
+      const { addGiftToLiveSession } = await import("../common/live-session-store");
+      await addGiftToLiveSession(input.roomId, total).catch(() => undefined);
+
       const msg: GiftMessage = {
         id: rewardId,
         roomId: input.roomId,

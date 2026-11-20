@@ -24,6 +24,22 @@ export class RoomsController {
     private readonly thumbs: ThumbnailService,
   ) {}
 
+  /** 主播我的直播场次收益（每场一条，按开始时间倒序） */
+  @Get("my-sessions")
+  @UseGuards(AuthGuard)
+  async mySessions(
+    @Req() req: AuthedRequest,
+    @Query("page") page?: string,
+    @Query("pageSize") pageSize?: string,
+  ) {
+    const { listLiveSessions } = await import("../common/live-session-store");
+    const { items, total } = await listLiveSessions(req.user!.sub, {
+      page: page ? Number(page) : 1,
+      pageSize: pageSize ? Number(pageSize) : 20,
+    });
+    return { code: 0, data: { items, total } };
+  }
+
   /** 自建房间直播封面（ffmpeg 截帧），失败/未开播返回 404，前端回退占位图 */
   @Get("thumbnail")
   async thumbnail(@Query("roomId") roomId: string, @Res() res: Response) {

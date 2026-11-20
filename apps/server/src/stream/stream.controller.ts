@@ -34,9 +34,16 @@ export class StreamController {
             if (!(await hasPerm(room.ownerId, "broadcast"))) {
               return { allowed: false };
             }
+            // 开播：全局录播开关 + 房间级 record_enabled 都开启才入队录制
+            await this.enqueueRecordingIfEnabled(roomId, path);
+            // 开播：建直播场次（收益按场次聚合）
+            const { startLiveSession } = await import("../common/live-session-store");
+            await startLiveSession(roomId, room.ownerId, room.title ?? undefined).catch(() => undefined);
           }
-          // 开播：全局录播开关 + 房间级 record_enabled 都开启才入队录制
-          await this.enqueueRecordingIfEnabled(roomId, path);
+        } else {
+          // 关播：封盘当前场次（结束时间 + 累计收益定格）
+          const { endLiveSession } = await import("../common/live-session-store");
+          await endLiveSession(roomId).catch(() => undefined);
         }
         await setRoomStatus(roomId, action === "publish" ? "active" : "idle");
       }
@@ -62,9 +69,9 @@ export class StreamController {
   }
 
   /** 房间 → 房主（mic_* / ext_* 非房间路径查不到房间，直接放行） */
-  private async roomOwner(roomId: string): Promise<{ ownerId: string } | null> {
+  private async roomOwner(roomId: string): Promise<{ ownerId: string; title?: string } | null> {
     const { getRoom } = await import("../common/room-store");
     const room = await getRoom(roomId);
-    return room ? { ownerId: room.ownerId } : null;
+    return room ? { ownerId: room.ownerId, title: room.title } : null;
   }
 }

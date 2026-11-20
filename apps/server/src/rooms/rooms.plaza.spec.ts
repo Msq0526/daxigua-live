@@ -157,14 +157,14 @@ describe("RoomsService.plaza 广场四标签聚合", () => {
     expect(p3.hasMore).toBe(false);
   });
 
-  it("all：normal active 排最前，redirect 殿后", async () => {
+  it("all：normal active 排最前，redirect 殿后（idle 未开播房自动下架）", async () => {
     db.state.rooms = [
       roomRow("r_red", { room_type: "redirect", created_at: 100 }),
       roomRow("n_active", { status: "active", created_at: 50 }),
       roomRow("n_idle", { status: "idle", created_at: 10 }),
     ];
     const out = await svc.plaza({ tab: "all" });
-    expect(out.rooms.map((r) => r.id)).toEqual(["n_active", "n_idle", "r_red"]);
+    expect(out.rooms.map((r) => r.id)).toEqual(["n_active", "r_red"]);
   });
 
   it("默认 tab 缺省为 all", async () => {

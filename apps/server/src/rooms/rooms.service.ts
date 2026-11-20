@@ -352,17 +352,17 @@ export class RoomsService {
         return { rooms: await this.enrich(pageRows, "list"), hasMore };
       }
       default: {
-        // all：所有直播房间，娱乐直播（normal）排最前 —— normal active → normal idle → redirect
+        // all：只显示正在直播的房间 —— normal active 在前，redirect 房随后
+        // （关播的 normal 房自动从广场下架；redirect 房按健康检查摘除死链）
         // 分开查 normal / redirect，避免大量 redirect 房（501+）把 normal 房挤出 LIMIT
         const [normalRows, redirectRows] = await Promise.all([
-          listRooms({ publicOnly: true, roomType: "normal" }),
+          listRooms({ publicOnly: true, roomType: "normal", status: "active" }),
           listRooms({ publicOnly: true, roomType: "redirect", excludeCheckFailed: true, limit: 2000 }),
         ]);
         const enriched = await this.enrich([...normalRows, ...redirectRows], "list");
         const normalActive = enriched.filter((r) => r.roomType !== "redirect" && r.status === "active");
-        const normalIdle = enriched.filter((r) => r.roomType !== "redirect" && r.status !== "active");
         const redirects = enriched.filter((r) => r.roomType === "redirect");
-        return { rooms: [...normalActive, ...normalIdle, ...redirects], hasMore: false };
+        return { rooms: [...normalActive, ...redirects], hasMore: false };
       }
     }
   }
