@@ -51,6 +51,16 @@ export class AdminController {
     return this.admin.setUserFlag(body.userId, body.field, body.value, req.user!.sub);
   }
 
+  /** 管理员账号启用/禁用（超管专用开关） */
+  @Post("user-enable")
+  @UseGuards(SuperAdminGuard)
+  setUserEnabled(
+    @Req() req: AuthedRequest,
+    @Body() body: { userId: string; enabled: boolean },
+  ) {
+    return this.admin.setUserEnabled(body.userId, body.enabled, req.user!.sub);
+  }
+
   /** 批量封禁/禁言 */
   @Post("users-batch-flag")
   usersBatchFlag(

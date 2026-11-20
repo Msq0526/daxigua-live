@@ -16,6 +16,9 @@ export interface UserRecord {
   avatarUrl?: string;
   banned?: string;
   muted?: string;
+  disabled?: string;
+  roleId?: string | null;
+  isSuperAdmin?: boolean;
   createdAt?: string;
 }
 
@@ -30,6 +33,7 @@ interface UserRow {
   oauth_name: string | null;
   banned: number;
   muted: number;
+  disabled: number;
   role_id: string | null;
   is_super_admin: number;
   created_at: string | number;
@@ -45,6 +49,9 @@ function rowToRecord(r: UserRow): UserRecord {
     avatarUrl: r.avatar_url ?? undefined,
     banned: r.banned ? "true" : "false",
     muted: r.muted ? "true" : "false",
+    disabled: r.disabled ? "true" : "false",
+    roleId: r.role_id,
+    isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
     createdAt: String(r.created_at),
   };
 }
@@ -122,6 +129,7 @@ const FIELD_MAP: Record<string, string> = {
   oauthName: "oauth_name",
   banned: "banned",
   muted: "muted",
+  disabled: "disabled",
   roleId: "role_id",
   isSuperAdmin: "is_super_admin",
 };
@@ -131,7 +139,7 @@ export async function setUserField(id: string, field: string, value: string): Pr
   if (!column) throw new Error(`setUserField: 不支持的字段 ${field}`);
 
   let v: unknown = value;
-  if (field === "banned" || field === "muted" || field === "isSuperAdmin") {
+  if (field === "banned" || field === "muted" || field === "disabled" || field === "isSuperAdmin") {
     v = value === "true" || value === "1" ? 1 : 0;
   }
   await exec(`UPDATE users SET ${column} = ?, updated_at = ? WHERE id = ?`, [v, Date.now(), id]);

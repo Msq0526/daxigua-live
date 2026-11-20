@@ -214,6 +214,9 @@ export class AuthService {
     if (user.banned === "true" || user.banned === "1") {
       throw new BizException(ErrorCode.BANNED, "账号已被封禁", 403);
     }
+    if (user.disabled === "true" || user.disabled === "1") {
+      throw new BizException(ErrorCode.BANNED, "账号已被禁用", 403);
+    }
     const admin = await resolveAdmin(user.id);
     const token = await signJwt({
       sub: user.id,

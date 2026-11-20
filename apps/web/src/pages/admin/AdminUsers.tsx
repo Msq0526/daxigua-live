@@ -16,6 +16,8 @@ interface AdminUser {
   avatarUrl?: string;
   banned: boolean;
   muted: boolean;
+  disabled: boolean;
+  isSuperAdmin: boolean;
   coins: number;
   createdAt: number;
 }
@@ -281,6 +283,12 @@ export default function AdminUsers() {
     load();
   };
 
+  /** 管理员账号启用/禁用开关（超管专用，替代封禁/禁言） */
+  const setEnabled = async (userId: string, enabled: boolean) => {
+    await post("/admin/user-enable", { userId, enabled });
+    load();
+  };
+
   const batchFlag = async (field: "banned" | "muted", value: boolean, label: string) => {
     if (!confirm(`确认对选中的 ${selected.size} 个用户执行「${label}」？`)) return;
     try {
@@ -401,7 +409,12 @@ export default function AdminUsers() {
           {paged.map((u) => (
             <tr key={u.id}>
               <td>
-                <input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} />
+                <input
+                  type="checkbox"
+                  disabled={u.isSuperAdmin}
+                  checked={selected.has(u.id)}
+                  onChange={() => toggle(u.id)}
+                />
               </td>
               <td>
                 <div className="flex" style={{ gap: 10 }}>
@@ -424,9 +437,19 @@ export default function AdminUsers() {
                 )}
               </td>
               <td>
-                {u.banned && <span className="badge badge-live">封禁</span>}
-                {u.muted && <span className="badge badge-warn">禁言</span>}
-                {!u.banned && !u.muted && <span className="badge badge-ok">正常</span>}
+                {u.isSuperAdmin ? (
+                  u.disabled ? (
+                    <span className="badge badge-warn">已禁用</span>
+                  ) : (
+                    <span className="badge badge-ok">管理员</span>
+                  )
+                ) : (
+                  <>
+                    {u.banned && <span className="badge badge-live">封禁</span>}
+                    {u.muted && <span className="badge badge-warn">禁言</span>}
+                    {!u.banned && !u.muted && <span className="badge badge-ok">正常</span>}
+                  </>
+                )}
               </td>
               <td className="muted">{new Date(u.createdAt).toLocaleDateString()}</td>
               <td>
@@ -434,18 +457,33 @@ export default function AdminUsers() {
                   <button className="btn btn-sm" onClick={() => setEditing(u)}>
                     编辑
                   </button>
-                  <button
-                    className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
-                    onClick={() => flag(u.id, "banned", !u.banned)}
-                  >
-                    {u.banned ? "解封" : "封禁"}
-                  </button>
-                  <button className="btn btn-sm" onClick={() => flag(u.id, "muted", !u.muted)}>
-                    {u.muted ? "解除禁言" : "禁言"}
-                  </button>
+                  {u.isSuperAdmin ? (
+                    <button
+                      className={`btn btn-sm ${u.disabled ? "btn-danger" : ""}`}
+                      onClick={() => setEnabled(u.id, u.disabled)}
+                    >
+                      {u.disabled ? "启用" : "禁用"}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
+                        onClick={() => flag(u.id, "banned", !u.banned)}
+                      >
+                        {u.banned ? "解封" : "封禁"}
+                      </button>
+                      <button className="btn btn-sm" onClick={() => flag(u.id, "muted", !u.muted)}>
+                        {u.muted ? "解除禁言" : "禁言"}
+                      </button>
+                    </>
+                  )}
                 </div>
                 <div className="muted small" style={{ marginTop: 4, maxWidth: 190 }}>
-                  直播平台只封不删，账号封禁后不可登录，但数据保留
+                  {u.isSuperAdmin
+                    ? u.disabled
+                      ? "管理员账号已禁用，无法登录；点「启用」恢复"
+                      : "管理员账号不可封禁/禁言，可用「禁用」整体停用"
+                    : "直播平台只封不删，账号封禁后不可登录，但数据保留"}
                 </div>
               </td>
             </tr>

@@ -277,11 +277,12 @@ export class AdminService {
       avatar_url: string | null;
       banned: number;
       muted: number;
+      disabled: number;
       role_id: string | null;
       is_super_admin: number;
       created_at: string | number;
     }>(
-      `SELECT id, name, username, email, avatar_url, banned, muted, role_id, is_super_admin, created_at
+      `SELECT id, name, username, email, avatar_url, banned, muted, disabled, role_id, is_super_admin, created_at
        FROM users ORDER BY created_at DESC`,
     );
     // 余额仍从 Redis 哈希读，读不到给 0
@@ -296,6 +297,8 @@ export class AdminService {
       avatarUrl: r.avatar_url ?? "",
       banned: !!r.banned,
       muted: !!r.muted,
+      disabled: !!r.disabled,
+      isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
       coins: Number(coins[i] ?? 0),
       createdAt: Number(r.created_at ?? 0),
     }));
@@ -305,8 +308,26 @@ export class AdminService {
     // 校验存在，避免对不存在的 id 盲写出脏 hash（批量操作尤其容易带入无效 id）
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    // 超管（admin）账号不能被封禁/禁言：封禁超管会把管理员锁死在登录外
+    if (user.isSuperAdmin && (field === "banned" || field === "muted") && value) {
+      throw new BizException(ErrorCode.FORBIDDEN, "管理员账号不可封禁/禁言", 403);
+    }
     await setUserField(userId, field, value ? "true" : "false");
     await writeAdminAuditLog(`user_${field}_${value}`, adminId, { userId });
+    return { ok: true };
+  }
+
+  /** 管理员账号启用/禁用（超管专用开关，封禁/禁言之外的整体启停） */
+  async setUserEnabled(userId: string, enabled: boolean, adminId: string) {
+    const user = await getUserById(userId);
+    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    // 仅超管账号可走启停开关（普通账号用封禁/禁言）
+    if (!user.isSuperAdmin) {
+      throw new BizException(ErrorCode.FORBIDDEN, "仅管理员账号可启用/禁用", 403);
+    }
+    await setUserField(userId, "disabled", enabled ? "false" : "true");
+    await writeAdminAuditLog(`user_${enabled ? "enabled" : "disabled"}`, adminId, { userId });
+    invalidateAdminContext(userId);
     return { ok: true };
   }
 
