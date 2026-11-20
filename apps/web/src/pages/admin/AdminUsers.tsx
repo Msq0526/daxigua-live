@@ -4,6 +4,7 @@ import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
 import { get, post } from "../../lib/api";
 import { downloadCsv } from "../../lib/csv";
 import { batchResultText, useSelection, type BatchResult } from "../../lib/use-selection";
+import { ROLE_LABELS, roleLabel } from "./permission-labels";
 
 const PAGE_SIZE = 20;
 
@@ -250,11 +251,29 @@ export default function AdminUsers() {
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [page, setPage] = useState(1);
   const [batchMsg, setBatchMsg] = useState("");
+  const [userRoles, setUserRoles] = useState<Record<string, string>>({});
+  const [roleNames, setRoleNames] = useState<Record<string, string>>({});
   const { selected, toggle, toggleAll, clear, allChecked } = useSelection();
 
   const load = () => get<AdminUser[]>("/admin/users").then(setUsers).catch(() => undefined);
+
+  /** 角色列数据：GET /admin/roles 做 id->名映射，GET /admin/user-roles 做 userId->roleId 映射 */
+  const loadRoles = () => {
+    get<{ roleId: string }[]>("/admin/roles")
+      .then((rs) => {
+        const map: Record<string, string> = { super_admin: ROLE_LABELS.super_admin };
+        rs.forEach((r) => {
+          map[r.roleId] = roleLabel(r.roleId);
+        });
+        setRoleNames(map);
+      })
+      .catch(() => undefined);
+    get<Record<string, string>>("/admin/user-roles").then(setUserRoles).catch(() => undefined);
+  };
+
   useEffect(() => {
     void load();
+    void loadRoles();
   }, []);
 
   const flag = async (userId: string, field: "banned" | "muted", value: boolean) => {
@@ -365,6 +384,7 @@ export default function AdminUsers() {
             <th>用户</th>
             <th>邮箱</th>
             <th>余额</th>
+            <th>角色</th>
             <th>状态</th>
             <th>注册时间</th>
             <th>操作</th>
@@ -373,7 +393,7 @@ export default function AdminUsers() {
         <tbody>
           {shown.length === 0 && (
             <tr>
-              <td className="table-empty" colSpan={7}>
+              <td className="table-empty" colSpan={8}>
                 没有匹配的用户
               </td>
             </tr>
@@ -397,6 +417,13 @@ export default function AdminUsers() {
               <td className="muted">{u.email || "—"}</td>
               <td>⭐ {u.coins}</td>
               <td>
+                {userRoles[u.id] ? (
+                  <span className="badge">{roleNames[userRoles[u.id]] ?? roleLabel(userRoles[u.id])}</span>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
+              <td>
                 {u.banned && <span className="badge badge-live">封禁</span>}
                 {u.muted && <span className="badge badge-warn">禁言</span>}
                 {!u.banned && !u.muted && <span className="badge badge-ok">正常</span>}
@@ -416,6 +443,9 @@ export default function AdminUsers() {
                   <button className="btn btn-sm" onClick={() => flag(u.id, "muted", !u.muted)}>
                     {u.muted ? "解除禁言" : "禁言"}
                   </button>
+                </div>
+                <div className="muted small" style={{ marginTop: 4, maxWidth: 190 }}>
+                  直播平台只封不删，账号封禁后不可登录，但数据保留
                 </div>
               </td>
             </tr>

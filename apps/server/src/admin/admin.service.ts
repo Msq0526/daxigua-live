@@ -268,27 +268,37 @@ export class AdminService {
   }
 
   async listUsers() {
-    const ids = await redis().smembers(Keys.usersSet);
-    const rows = await redisPipeline<Record<string, string>>((p) => {
-      for (const id of ids) p.hgetall(Keys.user(id));
-    });
+    // 用户列表改查 MySQL（原实现从 Redis users:set 读 ID，但全库无任何写入该集合，列表恒为空）
+    const rows = await q<{
+      id: string;
+      name: string | null;
+      username: string;
+      email: string | null;
+      avatar_url: string | null;
+      banned: number;
+      muted: number;
+      role_id: string | null;
+      is_super_admin: number;
+      created_at: string | number;
+    }>(
+      `SELECT id, name, username, email, avatar_url, banned, muted, role_id, is_super_admin, created_at
+       FROM users ORDER BY created_at DESC`,
+    );
+    // 余额仍从 Redis 哈希读，读不到给 0
     const coins = await redisPipeline<string | null>((p) => {
-      for (const id of ids) p.hget(Keys.userBalance(id), "coins");
+      for (const r of rows) p.hget(Keys.userBalance(r.id), "coins");
     });
-    return rows
-      .map((u, i) => ({ u, coins: Number(coins[i] ?? 0) }))
-      .filter(({ u }) => u && u.id)
-      .map(({ u, coins: c }) => ({
-        id: u.id,
-        name: u.name ?? u.username,
-        username: u.username,
-        email: u.email,
-        avatarUrl: u.avatarUrl,
-        banned: u.banned === "true",
-        muted: u.muted === "true",
-        coins: c,
-        createdAt: Number(u.createdAt ?? 0),
-      }));
+    return rows.map((r, i) => ({
+      id: r.id,
+      name: r.name ?? r.username,
+      username: r.username,
+      email: r.email ?? "",
+      avatarUrl: r.avatar_url ?? "",
+      banned: !!r.banned,
+      muted: !!r.muted,
+      coins: Number(coins[i] ?? 0),
+      createdAt: Number(r.created_at ?? 0),
+    }));
   }
 
   async setUserFlag(userId: string, field: "banned" | "muted", value: boolean, adminId: string) {
@@ -621,6 +631,22 @@ export class AdminService {
        ON DUPLICATE KEY UPDATE permissions = VALUES(permissions)`,
       [roleId, roleId, JSON.stringify(perms), Date.now()],
     );
+    invalidateAdminContext();
+    return { ok: true };
+  }
+
+  async deleteRole(roleId: string) {
+    if (roleId === "super_admin") {
+      throw new BizException(ErrorCode.CONFLICT, "不能删除超管角色");
+    }
+    const bound = await q1<{ n: string | number }>(
+      "SELECT COUNT(*) AS n FROM users WHERE role_id = ?",
+      [roleId],
+    );
+    if (Number(bound?.n ?? 0) > 0) {
+      throw new BizException(ErrorCode.CONFLICT, "该角色下仍有用户，请先解除用户角色");
+    }
+    await exec("DELETE FROM roles WHERE id = ?", [roleId]);
     invalidateAdminContext();
     return { ok: true };
   }

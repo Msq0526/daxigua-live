@@ -213,6 +213,12 @@ export class AdminController {
     return this.admin.updateRole(body.roleId, body.permissions);
   }
 
+  @Post("role-delete")
+  @UseGuards(SuperAdminGuard)
+  roleDelete(@Body() body: { roleId: string }) {
+    return this.admin.deleteRole(body.roleId);
+  }
+
   @Get("user-roles")
   @UseGuards(SuperAdminGuard)
   userRoles() {
