@@ -38,6 +38,15 @@ export default function Publisher({
 
   const whipUrl = streamKey && whipBaseUrl ? `${whipBaseUrl}/${streamKey}/whip` : undefined;
 
+  // 本地预览：video 元素在 state 变 live/error 后才挂载，故在 effect 里挂 srcObject
+  // （原 bug：start() 里提前赋值时 video 尚未渲染，videoRef 为 null → 黑屏）
+  useEffect(() => {
+    if ((state === "live" || state === "error") && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      void videoRef.current.play().catch(() => {});
+    }
+  }, [state]);
+
   const teardown = useCallback(() => {
     const url = sessionUrlRef.current;
     if (url) {
@@ -103,11 +112,7 @@ export default function Publisher({
         sessionUrlRef.current = new URL(loc, whipUrl).toString();
       }
 
-      // 本地预览
-      if (videoRef.current) {
-        videoRef.current.srcObject = media;
-        await videoRef.current.play().catch(() => {});
-      }
+      // 本地预览由上方 useEffect 在 state 变 live 后挂载（video 元素此时才渲染）
 
       pc.addEventListener("iceconnectionstatechange", () => {
         if (["failed", "disconnected", "closed"].includes(pc.iceConnectionState)) {
