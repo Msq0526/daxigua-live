@@ -13,7 +13,8 @@ import {
   setRoomStatus,
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
-import { normalizeSourceUrl } from "./bili-resolver";
+import { normalizeSourceUrl, needsTranscode } from "./stream-resolver";
+import type { SourcePlatform } from "./stream-resolver";
 import { discoverBiliRooms } from "./bili-discovery";
 import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
@@ -37,6 +38,12 @@ function svcName(id: string): string {
 interface PullJob {
   pid: number;
   proc: ChildProcessWithoutNullStreams;
+  /** 源平台（bilibili/huya/douyu/douyin），决定转码策略与 Referer */
+  platform?: SourcePlatform;
+  /** 源平台对应的 Referer（普通源用源地址本身） */
+  referer?: string;
+  /** huya/douyu 首次 -c copy 触发 DTS 重排报错后置 true，重拉时升级为转码 */
+  upgradeTranscode?: boolean;
 }
 
 /** 一键遍历 B站自动接入：任务进度快照（内存态，前端轮询） */
@@ -151,7 +158,7 @@ export class ExternalService implements OnModuleInit {
     for (const t of tagIds) await addContentTag("external", id, t);
     for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
 
-    this.startPull(source.id, resolvedUrl, roomId, normalized.platform === "bilibili");
+    this.startPull(source.id, resolvedUrl, roomId, normalized.platform, normalized.referer);
     return { ...source, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
   }
 
@@ -227,7 +234,12 @@ export class ExternalService implements OnModuleInit {
     }
     const sourceUrl = (input?.sourceUrl ?? "").trim();
     let resolvedUrl = sourceUrl;
-    let normalized: { sourceUrl: string; platform?: "bilibili"; roomId?: string } = { sourceUrl };
+    let normalized: {
+      sourceUrl: string;
+      platform?: SourcePlatform;
+      roomId?: string;
+      referer?: string;
+    } = { sourceUrl };
     if (input?.sourceUrl !== undefined) {
       // 支持 B站房间号/链接：解析成真实 m3u8（其余原样）
       normalized = await normalizeSourceUrl(sourceUrl);
@@ -254,7 +266,7 @@ export class ExternalService implements OnModuleInit {
       updated = (await updateExternalSource(id, { sourceUrl: resolvedUrl })) ?? source;
       // 重新拉流：仅当原状态为 pulling（用户主动停止的不自动重启）
       if (source.status === "pulling") {
-        this.startPull(id, resolvedUrl, source.roomId, normalized.platform === "bilibili");
+        this.startPull(id, resolvedUrl, source.roomId, normalized.platform, normalized.referer);
       }
     }
     return { ...updated, playbackUrl: this.playbackUrl(id), whepUrl: this.whepUrl(id) };
@@ -553,11 +565,24 @@ export class ExternalService implements OnModuleInit {
     return false;
   }
 
-  /** 启动 ffmpeg 拉流：外部源 -> 转 FLV 推回本机 MediaMTX 的 ext_<id> 路径；起流即置房间 live */
-  private startPull(id: string, sourceUrl: string, roomId?: string, transcode = false): void {
+  /**
+   * 启动 ffmpeg 拉流：外部源 -> 转 FLV 推回本机 MediaMTX 的 ext_<id> 路径；起流即置房间 live。
+   * 转码策略按平台：B站/抖音带 B 帧必须转码（否则 MediaMTX HLS muxer 报 DTS 重排）；
+   * 虎牙/斗鱼先试 -c copy，若 stderr 出现 DTS 重排报错 → 自动升级转码重拉。
+   */
+  private startPull(
+    id: string,
+    sourceUrl: string,
+    roomId?: string,
+    platform?: SourcePlatform,
+    referer?: string,
+  ): void {
     const target = `rtmp://127.0.0.1:1935/${svcName(id)}`;
-    // B站等带 B 帧的 HLS 源：-c copy 直拷会让 MediaMTX HLS muxer 报「unable to extract DTS: too many reordered frames」
-    // → 视频转码（libx264）彻底消除 DTS 重排；普通源仍 -c copy 零转码省 CPU。
+    const existing = this.procs.get(id);
+    const upgrade = existing?.upgradeTranscode === true;
+    // B站/抖音必须转码；虎牙/斗鱼首次 -c copy，DTS 报错后升级
+    const transcode = upgrade || needsTranscode(platform);
+    const effReferer = referer || sourceUrl;
     const args = [
       "-loglevel",
       "warning",
@@ -574,19 +599,19 @@ export class ExternalService implements OnModuleInit {
       "-user_agent",
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
       "-referer",
-      sourceUrl,
+      effReferer,
       "-i",
       sourceUrl,
     ];
     if (transcode) {
       // 转码档位（config.transcodeProfile）：low=ultrafast+720p / high=veryfast+1080p / copy=直拷
-      // 服务器多核跑 high 画质帧率优先；本地跑 low 控 CPU。B站源必须转码（B 帧 DTS 重排）。
+      // 服务器多核跑 high 画质帧率优先；本地跑 low 控 CPU。B站/抖音源必须转码（B 帧 DTS 重排）。
       const prof = config.transcodeProfile;
       const preset = prof === "high" ? "veryfast" : "ultrafast";
       const height = prof === "high" ? 1080 : prof === "low" ? 720 : config.transcodeHeight;
       const fps = prof === "high" ? 30 : prof === "low" ? 25 : config.transcodeFps;
       if (prof === "copy") {
-        // copy 档：仅直拷（适用无 B 帧源；B站等带 B 帧源禁用此档，否则 DTS 报错）
+        // copy 档：仅直拷（适用无 B 帧源；B站/抖音等带 B 帧源禁用此档，否则 DTS 报错）
         args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
       } else {
         args.push(
@@ -614,9 +639,11 @@ export class ExternalService implements OnModuleInit {
     }
     const proc = spawn(config.ffmpegPath, args) as ChildProcessWithoutNullStreams;
 
-    this.procs.set(id, { pid: proc.pid ?? 0, proc });
+    this.procs.set(id, { pid: proc.pid ?? 0, proc, platform, referer: effReferer });
     this.pullRetries.delete(id); // 成功启动即清零重试计数
-    this.logger.log(`[${id}] ffmpeg 拉流启动 pid=${proc.pid} -> ${target}`);
+    this.logger.log(
+      `[${id}] ffmpeg 拉流启动 pid=${proc.pid} -> ${target} (${platform ?? "普通源"}, ${transcode ? "转码" : "直拷"})`,
+    );
 
     let stderrTail = "";
     proc.stderr.on("data", (chunk: Buffer) => {
@@ -640,6 +667,25 @@ export class ExternalService implements OnModuleInit {
       void setExternalSourceStatus(id, "error").then(async () => {
         if (roomId) await setRoomStatus(roomId, "idle").catch(() => undefined);
         this.logger.warn(`[${id}] ffmpeg 退出 code=${code} tail=${stderrTail.slice(-300)}`);
+        // DTS 重排升级：虎牙/斗鱼首次 -c copy 若报 DTS 错 → 标记升级并立即重拉（不占重试额度）
+        if (!transcode && /unable to extract DTS|too many reordered frames/i.test(stderrTail)) {
+          this.logger.warn(`[${id}] 检测到 DTS 重排（${platform ?? "源"} 带 B 帧），升级为转码重拉`);
+          this.procs.set(id, {
+            pid: 0,
+            proc: proc as ChildProcessWithoutNullStreams,
+            platform,
+            referer: effReferer,
+            upgradeTranscode: true,
+          });
+          setTimeout(() => {
+            void (async () => {
+              const cur = await getExternalSource(id).catch(() => null);
+              if (!cur || cur.status !== "error") return;
+              this.startPull(id, cur.sourceUrl, roomId, platform, referer);
+            })();
+          }, 1000);
+          return;
+        }
         // 自动重拉：B站 m3u8 签名约 1h 过期 / CDN 偶发断流，重 resolve 新签名即可恢复；
         // 指数退避（30s/90s）最多 2 次，仍失败则停留 error（下轮遍历/手动可再拉起）。
         const retries = this.pullRetries.get(id) ?? 0;
@@ -655,9 +701,9 @@ export class ExternalService implements OnModuleInit {
             const cur = await getExternalSource(id).catch(() => null);
             if (!cur || cur.status !== "error") return; // 期间被删/手动处理 → 放弃
             let url = cur.sourceUrl;
-            // B站源重解析拿新签名（旧签名可能已过期）
+            // 平台源重解析拿新签名（旧签名可能已过期）
             try {
-              const { normalizeSourceUrl } = await import("./bili-resolver");
+              const { normalizeSourceUrl } = await import("./stream-resolver");
               const n = await normalizeSourceUrl(url);
               url = n.sourceUrl;
               if (url !== cur.sourceUrl) await updateExternalSource(id, { sourceUrl: url });
@@ -666,7 +712,7 @@ export class ExternalService implements OnModuleInit {
             }
             const still = await getExternalSource(id).catch(() => null);
             if (!still || still.status !== "error") return;
-            this.startPull(id, url, roomId, transcode);
+            this.startPull(id, url, roomId, platform, referer);
           })();
         }, delay);
       });

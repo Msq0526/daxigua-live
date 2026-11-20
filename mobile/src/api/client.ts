@@ -201,15 +201,29 @@ export interface RoomListItem {
   roomType?: "normal" | "redirect";
 }
 
+/** 建房入参（对齐 Web /room/create，服务端仅需要 title；其余可选） */
+export interface CreateRoomInput {
+  title: string;
+  customRoomId?: string;
+  announcement?: string;
+  isPublic?: boolean;
+  password?: string;
+  category?: string;
+  tags?: string[];
+}
+
 export const roomApi = {
-  list: (params?: { q?: string; category?: string }) => {
+  list: (params?: { q?: string; category?: string; mine?: boolean }) => {
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);
     if (params?.category) sp.set("category", params.category);
+    if (params?.mine) sp.set("mine", "true");
     const qs = sp.toString();
     return api.get<RoomListItem[]>(`/room/list${qs ? `?${qs}` : ""}`);
   },
   get: (roomId: string) => api.get<RoomListItem & { streamKey?: string }>(`/room/get?roomId=${roomId}`),
+  /** 创建直播间（需 broadcast 权限；一账号一房，重复建房 403） */
+  create: (input: CreateRoomInput) => api.post<RoomListItem & { streamKey?: string }>("/room/create", input),
   heartbeat: (roomId: string) => api.post(`/room/${roomId}/heartbeat`, {}),
   online: (roomId: string) =>
     api.get<{ users: { id: string; name: string; avatarUrl?: string }[]; guestCount: number }>(

@@ -29,7 +29,7 @@ export class ExternalController {
     }
     const raw = (body?.sourceUrl ?? "").trim();
     if (!raw) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入源地址");
-    const { normalizeSourceUrl } = await import("./bili-resolver");
+    const { normalizeSourceUrl } = await import("./stream-resolver");
     const { probePlayable } = await import("../rooms/room-health.service");
     const normalized = await normalizeSourceUrl(raw);
     const reachable = await probePlayable(normalized.sourceUrl, 8000);
@@ -37,8 +37,8 @@ export class ExternalController {
       ...normalized,
       reachable,
       message: reachable
-        ? normalized.platform === "bilibili"
-          ? "B站解析成功，源可达"
+        ? normalized.platform
+          ? "平台源解析成功，源可达"
           : "源可达"
         : "源不可达（可能未开播或地址失效）",
     };

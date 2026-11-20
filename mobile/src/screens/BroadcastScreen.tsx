@@ -31,7 +31,7 @@ import BeautyPanel from "../components/BeautyPanel";
 registerGlobals();
 
 interface Props {
-  /** 从路由参数直接带进来的房间 id（优先使用） */
+  /** 从路由参数直接带进来的房间 id（优先使用，锁定该房间直接开播） */
   roomId?: string | null;
   /** 结束直播后回调（返回上一页） */
   onDone?: () => void;
@@ -43,6 +43,34 @@ const whipUrlFor = (streamKey: string) =>
   `http://${MEDIA_HOST}:8889/${streamKey}/whip`;
 
 type Phase = "idle" | "connecting" | "live" | "error";
+
+/** 把底层异常翻译成用户能看懂的话（WHIP 失败 / 权限拒绝 / 网络不可达） */
+function friendlyError(e: unknown): string {
+  const msg = (e as Error)?.message || String(e);
+  if (msg.includes("未拿到 streamKey")) return "你不是该房间的房主，无法开播（仅房主可见推流密钥）";
+  if (msg.includes("WHIP 推流失败")) {
+    const code = msg.match(/\d+/)?.[0];
+    return `推流失败：MediaMTX 未就绪或推流地址错误${code ? `（HTTP ${code}）` : ""}，请确认后端已启动`;
+  }
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes("permission") ||
+    lower.includes("denied") ||
+    lower.includes("notallowed") ||
+    lower.includes("用户拒绝")
+  ) {
+    return "摄像头/麦克风权限被拒绝，请在系统设置中允许后重试";
+  }
+  if (
+    lower.includes("network") ||
+    lower.includes("failed to fetch") ||
+    lower.includes("网络错误") ||
+    lower.includes("network request")
+  ) {
+    return "网络错误：无法连接服务器，请检查网络或后端地址";
+  }
+  return msg;
+}
 
 /**
  * 主播推流页：react-native-webrtc 采集摄像头/麦克风，走 WHIP 推到 MediaMTX。
@@ -60,10 +88,23 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [connState, setConnState] = useState("");
 
+  // ---- 选房/建房（仅当未从路由带房间 id 进入时展示）----
+  const [myRooms, setMyRooms] = useState<RoomListItem[] | null>(null);
+  const [setupLoading, setSetupLoading] = useState(false);
+  const [setupError, setSetupError] = useState("");
+  const [createTitle, setCreateTitle] = useState("");
+  const [creating, setCreating] = useState(false);
+
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const sessionRef = useRef(0);
   const busy = phase === "connecting";
+
+  // phase 同步到 ref，供 onconnectionstatechange（回调闭包）读取当前是否在直播中
+  const phaseRef = useRef<Phase>("idle");
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
 
   // ---- 美颜：仅 Android 有原生 GPU 处理器（BeautyProcessor 挂 videoEffects 管道）----
   const beautySupported = Platform.OS === "android";
@@ -105,10 +146,59 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
 
   useEffect(() => () => stop(), [stop]);
 
+  /** 加载「我的直播间」（/room/list?mine=true，本人视角含 streamKey） */
+  const loadMyRooms = useCallback(async () => {
+    setSetupLoading(true);
+    setSetupError("");
+    try {
+      const rooms = await roomApi.list({ mine: true });
+      setMyRooms(rooms ?? []);
+    } catch (e) {
+      setSetupError((e as Error).message || "加载我的直播间失败");
+    } finally {
+      setSetupLoading(false);
+    }
+  }, []);
+
+  // 无路由 roomId 时进页即拉我的房间；有 roomId 则直接锁定
+  useEffect(() => {
+    if (!roomIdProp) void loadMyRooms();
+  }, [roomIdProp, loadMyRooms]);
+
+  /** 选中已有房间准备开播 */
+  const selectRoom = useCallback((r: RoomListItem) => {
+    setRoomId(r.id);
+    setRoom(r);
+    setError("");
+    setSetupError("");
+  }, []);
+
+  /** 创建直播间（服务端一账号一房，重复会 403）→ 直接选中准备开播 */
+  const createRoom = useCallback(async () => {
+    const title = createTitle.trim();
+    if (!title) {
+      setSetupError("请输入房间标题");
+      return;
+    }
+    setCreating(true);
+    setSetupError("");
+    try {
+      const created = await roomApi.create({ title, isPublic: true });
+      setRoomId(created.id);
+      setRoom(created);
+      setError("");
+      setMyRooms((prev) => (prev ? [created, ...prev] : [created]));
+    } catch (e) {
+      setSetupError((e as Error).message || "创建直播间失败");
+    } finally {
+      setCreating(false);
+    }
+  }, [createTitle]);
+
   const start = useCallback(async () => {
     const rid = roomId.trim();
     if (!rid) {
-      setError("请先填写房间 ID");
+      setError("请先选择一个直播间或创建新房间");
       return;
     }
     setError("");
@@ -154,7 +244,15 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       // 3. 建连：轨道以 sendonly 方式加入
       pc = new RTCPeerConnection({ iceServers: [] });
       pcRef.current = pc;
-      pc.onconnectionstatechange = () => setConnState(pcRef.current?.connectionState ?? "");
+      pc.onconnectionstatechange = () => {
+        const s = pcRef.current?.connectionState ?? "";
+        setConnState(s);
+        // 直播中连接失败（网络抖动/服务端断开）：清理并给出友好提示
+        if (s === "failed" && phaseRef.current === "live") {
+          setError("推流连接已断开，请检查网络后重试");
+          stop();
+        }
+      };
       stream.getTracks().forEach((track) => pc!.addTrack(track, stream));
 
       // 3.5 视频编码偏好 H264（MediaMTX 的 HLS muxer 对 VP8 不出视频变体，
@@ -211,7 +309,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       setPhase("live"); // 具体 connectionState 由 onconnectionstatechange 持续更新
     } catch (e) {
       if (sessionRef.current !== sid) return;
-      setError((e as Error).message || String(e));
+      setError(friendlyError(e));
       setPhase("error");
       // 清理本次会话资源（不动 sessionRef，避免误伤下一次尝试）
       pc?.close();
@@ -220,7 +318,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       streamRef.current = null;
       setPreviewUrl(null);
     }
-  }, [roomId]);
+  }, [roomId, stop]);
 
   const end = useCallback(() => {
     stop();
@@ -274,30 +372,106 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
     );
   }
 
+  // ---- 空闲/错误态：选房/建房 或 锁定房间直接开播 ----
   return (
     <ScrollView style={styles.wrap} contentContainerStyle={styles.form}>
       <Text style={styles.heading}>开播</Text>
-      <Text style={styles.hint}>
-        输入自己是房主的房间 ID，拿到 streamKey 后摄像头画面会经 WHIP 推到 MediaMTX
-      </Text>
-      <Text style={styles.inputLabel}>房间 ID</Text>
-      <TextInput
-        value={roomId}
-        onChangeText={setRoomId}
-        placeholder="例如 room_mwemod9k3c093425"
-        placeholderTextColor="#475569"
-        autoCapitalize="none"
-        autoCorrect={false}
-        style={styles.input}
-      />
+
+      {roomIdProp ? (
+        // 路由带房间 id：锁定该房间直接开播（无需选房/建房）
+        <View>
+          <Text style={styles.hint}>
+            房间 <Text style={styles.hintStrong}>{roomId}</Text>：点击下方按钮，摄像头画面会经
+            WHIP 推到 MediaMTX
+          </Text>
+        </View>
+      ) : (
+        <View>
+          <Text style={styles.hint}>选择你自己的直播间开播，或创建一个新的</Text>
+
+          {setupLoading ? (
+            <View style={styles.centerRow}>
+              <ActivityIndicator color="#60a5fa" />
+            </View>
+          ) : null}
+
+          {/* 我的直播间列表 */}
+          {!setupLoading && myRooms && myRooms.length > 0 ? (
+            <View style={styles.roomList}>
+              <Text style={styles.sectionLabel}>我的直播间</Text>
+              {myRooms.map((r) => (
+                <Pressable
+                  key={r.id}
+                  style={[styles.roomCard, r.id === roomId && styles.roomCardActive]}
+                  onPress={() => selectRoom(r)}
+                >
+                  <View style={styles.roomCardRow}>
+                    <Text style={styles.roomTitle} numberOfLines={1}>
+                      {r.title}
+                    </Text>
+                    {r.status === "active" ? (
+                      <Text style={styles.roomLive}>🔴 直播中</Text>
+                    ) : null}
+                  </View>
+                  <Text style={styles.roomIdText} numberOfLines={1}>
+                    {r.id}
+                  </Text>
+                  {r.id === roomId ? (
+                    <Text style={styles.roomSelected}>✓ 已选中</Text>
+                  ) : null}
+                </Pressable>
+              ))}
+              <Pressable style={styles.refreshLink} onPress={() => void loadMyRooms()}>
+                <Text style={styles.refreshText}>↻ 刷新列表</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {/* 无房时建房表单（服务端一账号一房，有房后不再展示） */}
+          {!setupLoading && (!myRooms || myRooms.length === 0) ? (
+            <View style={styles.createBox}>
+              <Text style={styles.sectionLabel}>创建直播间</Text>
+              <TextInput
+                value={createTitle}
+                onChangeText={setCreateTitle}
+                placeholder="房间标题（必填）"
+                placeholderTextColor="#475569"
+                autoCapitalize="none"
+                maxLength={60}
+                style={styles.input}
+              />
+              <Pressable
+                style={[styles.btn, creating && styles.btnDisabled]}
+                disabled={creating}
+                onPress={() => void createRoom()}
+              >
+                <Text style={styles.btnText}>{creating ? "创建中…" : "创建并开播"}</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {setupError ? <Text style={styles.error}>{setupError}</Text> : null}
+        </View>
+      )}
+
       {error ? <Text style={styles.error}>{error}</Text> : null}
-      <Pressable
-        style={[styles.btn, busy && styles.btnDisabled]}
-        disabled={busy}
-        onPress={start}
-      >
-        <Text style={styles.btnText}>{busy ? "连接中…" : "开始直播"}</Text>
-      </Pressable>
+
+      {/* 已选定房间（路由带入 或 列表选中/新建）→ 开始直播 */}
+      {roomId ? (
+        <Pressable
+          style={[styles.btn, busy && styles.btnDisabled]}
+          disabled={busy}
+          onPress={start}
+        >
+          <Text style={styles.btnText}>{busy ? "连接中…" : "开始直播"}</Text>
+        </Pressable>
+      ) : null}
+
+      {!roomIdProp ? (
+        <Pressable style={styles.backLink} onPress={onDone}>
+          <Text style={styles.backText}>‹ 返回</Text>
+        </Pressable>
+      ) : null}
     </ScrollView>
   );
 }
@@ -307,9 +481,11 @@ const styles = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: "#0b0f17" },
   form: { padding: 16, paddingBottom: 40 },
   center: { alignItems: "center", justifyContent: "center" },
+  centerRow: { paddingVertical: 20, alignItems: "center" },
   heading: { color: "#e5e7eb", fontSize: 20, fontWeight: "700", marginBottom: 8 },
   hint: { color: "#64748b", fontSize: 12, lineHeight: 18, marginBottom: 16 },
-  inputLabel: { color: "#8b97a8", fontSize: 13, marginBottom: 6 },
+  hintStrong: { color: "#94a3b8", fontWeight: "700" },
+  sectionLabel: { color: "#8b97a8", fontSize: 13, marginBottom: 8, marginTop: 4 },
   input: {
     backgroundColor: "#141a24",
     color: "#e5e7eb",
@@ -366,4 +542,24 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   meta: { color: "#475569", fontSize: 12, textAlign: "center", paddingBottom: 12 },
+  roomList: { marginBottom: 8 },
+  roomCard: {
+    backgroundColor: "#141a24",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#26314a",
+    padding: 12,
+    marginBottom: 8,
+  },
+  roomCardActive: { borderColor: "#dc2626", backgroundColor: "#1a1420" },
+  roomCardRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  roomTitle: { color: "#e5e7eb", fontSize: 14, fontWeight: "600", flex: 1 },
+  roomLive: { color: "#f87171", fontSize: 11, marginLeft: 8 },
+  roomIdText: { color: "#64748b", fontSize: 11, marginTop: 4 },
+  roomSelected: { color: "#34d399", fontSize: 11, marginTop: 4, fontWeight: "600" },
+  refreshLink: { alignSelf: "flex-start", paddingVertical: 4 },
+  refreshText: { color: "#60a5fa", fontSize: 12 },
+  createBox: { marginTop: 8 },
+  backLink: { alignSelf: "flex-start", marginTop: 16, paddingVertical: 6 },
+  backText: { color: "#64748b", fontSize: 14 },
 });
