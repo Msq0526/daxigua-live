@@ -50,24 +50,7 @@ function EditUserModal({ user, onClose, onSaved }: { user: AdminUser; onClose: (
   const [reason, setReason] = useState("");
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
-  const [roles, setRoles] = useState<string[] | null>(null);
-  const [roleId, setRoleId] = useState("");
   const [txs, setTxs] = useState<Tx[] | null>(null);
-
-  useEffect(() => {
-    // 角色列表（仅超管可见，403 时隐藏该区块）
-    Promise.all([
-      get<{ roleId: string }[]>("/admin/roles"),
-      get<Record<string, string>>("/admin/user-roles"),
-    ])
-      .then(([rs, userRoles]) => {
-        const ids = rs.map((r) => r.roleId);
-        if (!ids.includes("super_admin")) ids.unshift("super_admin");
-        setRoles(ids);
-        setRoleId(userRoles[user.id] ?? "");
-      })
-      .catch(() => setRoles(null));
-  }, [user.id]);
 
   const run = async (fn: () => Promise<unknown>, okMsg: string) => {
     setError("");
@@ -178,33 +161,6 @@ function EditUserModal({ user, onClose, onSaved }: { user: AdminUser; onClose: (
         </p>
       </div>
 
-      {roles && (
-        <div className="modal-section">
-          <h4>🔐 管理角色</h4>
-          <div className="flex">
-            <select className="select" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
-              <option value="">无（普通用户）</option>
-              {roles.map((r) => (
-                <option key={r} value={r}>
-                  {r === "super_admin" ? "超级管理员" : r}
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn btn-sm"
-              onClick={() =>
-                run(
-                  () => post("/admin/user-role-set", { userId: user.id, roleId: roleId || null }),
-                  "角色已更新（用户重新登录后生效）",
-                )
-              }
-            >
-              保存
-            </button>
-          </div>
-        </div>
-      )}
-
       <div className="modal-section">
         <h4>🧾 最近流水</h4>
         {txs === null ? (
@@ -313,8 +269,12 @@ export default function AdminUsers() {
 
   /** 管理员账号启用/禁用开关（超管专用，替代封禁/禁言） */
   const setEnabled = async (userId: string, enabled: boolean) => {
-    await post("/admin/user-enable", { userId, enabled });
-    load();
+    try {
+      await post("/admin/user-enable", { userId, enabled });
+      load();
+    } catch (e) {
+      alert((e as Error).message || "操作失败");
+    }
   };
 
   const batchFlag = async (field: "banned" | "muted", value: boolean, label: string) => {
