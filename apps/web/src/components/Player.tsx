@@ -6,6 +6,9 @@ type Status = "connecting" | "waiting" | "playing" | "paused";
 const RETRY_MS = 4000;
 const AUTO_LEVEL = -1;
 
+type MpegtsModule = typeof import("mpegts.js");
+type MpegtsPlayer = ReturnType<MpegtsModule["default"]["createPlayer"]>;
+
 // hls.js 模块级单例加载：保持独立 chunk 懒加载，但断流重试/换源
 // 反复调用 start() 时只解析一次动态 import，不重复走模块解析。
 // 加载失败（弱网 chunk 拉取失败）时清空单例，下次重试重新 import，
@@ -17,6 +20,24 @@ function loadHls(): Promise<typeof import("hls.js")> {
     throw err;
   });
   return hlsModule;
+}
+
+// mpegts.js：HTTP-FLV 直播流播放（聚合站/外部源多为 flv 直链，hls.js 解析不了 flv 容器）
+let mpegtsModule: Promise<MpegtsModule["default"]> | null = null;
+function loadMpegts(): Promise<MpegtsModule["default"]> {
+  mpegtsModule ??= import("mpegts.js")
+    .then((m) => m.default)
+    .catch((err) => {
+      mpegtsModule = null;
+      throw err;
+    });
+  return mpegtsModule;
+}
+
+/** flv 直链判定（query 之前的路径扩展名） */
+function isFlvSrc(src: string): boolean {
+  const p = (src || "").split("?")[0].split("#")[0];
+  return /\.flv$/i.test(p);
 }
 
 interface PlayerProps {
@@ -47,6 +68,22 @@ export default function Player({
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const mpegtsRef = useRef<MpegtsPlayer | null>(null);
+
+  /** 销毁 mpegts 播放器实例（换源/重试/卸载共用） */
+  const destroyMpegts = useCallback(() => {
+    const p = mpegtsRef.current;
+    if (!p) return;
+    mpegtsRef.current = null;
+    try {
+      p.pause();
+      p.unload();
+      p.detachMediaElement();
+      p.destroy();
+    } catch {
+      /* 已销毁的实例重复 destroy 会抛错，忽略 */
+    }
+  }, []);
   const sessionRef = useRef(0);
   const retryRef = useRef<ReturnType<typeof setTimeout>>();
   const hideRef = useRef<ReturnType<typeof setTimeout>>();
@@ -118,6 +155,7 @@ export default function Player({
     hlsRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
+    destroyMpegts();
     video.srcObject = null;
 
     const scheduleRetry = () => {
@@ -126,6 +164,30 @@ export default function Player({
       clearTimeout(retryRef.current);
       retryRef.current = setTimeout(start, RETRY_MS);
     };
+
+    // HTTP-FLV 直播流：mpegts.js 播放（hls.js 解析不了 flv 容器；flv 源无 WHEP）
+    if (isFlvSrc(src)) {
+      void loadMpegts()
+        .then((Mts) => {
+          if (sessionRef.current !== sid) return;
+          const player = Mts.createPlayer(
+            { type: "flv", isLive: true, url: src },
+            // 直播追帧 + 关闭 stash 缓冲降低延迟（聚合站 flv 流延迟大，缓冲会越积越多）
+            { enableStashBuffer: false, liveBufferLatencyChasing: true },
+          );
+          player.on("error", () => {
+            if (sessionRef.current !== sid) return;
+            destroyMpegts();
+            scheduleRetry();
+          });
+          player.attachMediaElement(video);
+          player.load();
+          void video.play().catch(() => undefined);
+          mpegtsRef.current = player;
+        })
+        .catch(() => scheduleRetry());
+      return;
+    }
 
     // chunk 加载失败（如弱网）时同样进入自动重试，而非停在 connecting
     const startWithHls = loadHls().then(({ default: HlsCls }) => {
@@ -212,7 +274,10 @@ export default function Player({
     return () => {
       pcRef.current?.close();
       pcRef.current = null;
+      destroyMpegts();
     };
+    // destroyMpegts 为 useCallback 稳定引用，卸载时销毁 mpegts 实例
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {

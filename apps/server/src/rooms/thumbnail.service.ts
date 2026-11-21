@@ -20,8 +20,12 @@ export class ThumbnailService {
 
   async capture(roomId: string): Promise<Buffer> {
     const room = await getRoom(roomId);
-    // Mux 房间由前端直连 image.mux.com，本接口仅服务自建流
-    if (!room || room.status !== "active" || room.provider === "mux") {
+    // Mux 房间由前端直连 image.mux.com，本接口仅服务自建流；
+    // redirect 频道房（TVBox/聚合站导入）恒为 idle 但流可截——不参与 active 检查
+    if (!room || room.provider === "mux") {
+      throw new BizException(ErrorCode.NOT_FOUND, "房间未开播", 404);
+    }
+    if (room.roomType !== "redirect" && room.status !== "active") {
       throw new BizException(ErrorCode.NOT_FOUND, "房间未开播", 404);
     }
 
@@ -30,12 +34,19 @@ export class ThumbnailService {
 
     let job = this.pending.get(roomId);
     if (!job) {
-      // 截帧源：自建房用 streamKey；redirect 房（外部拉流/B站/TVBox）用 playbackUrl
-      // （其 HLS 在 MediaMTX 上是同一路流的索引，本机 ffmpeg 直接抓帧即可）
-      const src =
-        room.roomType === "redirect" && room.playbackUrl
-          ? `${(config.appBaseUrl ?? "http://127.0.0.1:3000").replace(/\/+$/, "")}${room.playbackUrl}`
-          : `${config.hlsProxyTarget}/${room.streamKey}/index.m3u8`;
+      // 截帧源：
+      // - redirect 房 playbackUrl 为绝对直链（TVBox/聚合站导入：flv/m3u8 源站地址）→ 直接抓源，
+      //   「appBaseUrl + playbackUrl」的拼接只适用于 external 房的 /hls 相对路径，对绝对直链
+      //   会拼出无效地址导致封面恒 404；
+      // - 自建房用 MediaMTX 的 HLS 索引。
+      let src: string;
+      if (room.roomType === "redirect" && room.playbackUrl) {
+        src = /^https?:\/\//i.test(room.playbackUrl)
+          ? room.playbackUrl
+          : `${(config.appBaseUrl ?? "http://127.0.0.1:3000").replace(/\/+$/, "")}${room.playbackUrl}`;
+      } else {
+        src = `${config.hlsProxyTarget}/${room.streamKey}/index.m3u8`;
+      }
       job = this.grab(src)
         .then((buf) => {
           if (this.cache.size >= MAX_CACHE) {
