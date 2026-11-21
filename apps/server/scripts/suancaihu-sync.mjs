@@ -261,11 +261,19 @@ async function main() {
   fs.mkdirSync(profileDir, { recursive: true });
   fs.mkdirSync(path.join(ROOT, "logs"), { recursive: true });
 
+  // Linux 上以 root 运行时 Chrome 强制要求 --no-sandbox（服务器部署常见 root）
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
   const browser = await puppeteer.launch({
     executablePath: chromePath,
     headless: HEADLESS ? "new" : false,
     userDataDir: profileDir,
-    args: ["--window-size=1100,760", "--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"],
+    args: [
+      "--window-size=1100,760",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-blink-features=AutomationControlled",
+      ...(isRoot ? ["--no-sandbox"] : []),
+    ],
     defaultViewport: null,
   });
   const page = (await browser.pages())[0] || (await browser.newPage());
