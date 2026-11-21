@@ -261,36 +261,46 @@ export class TvboxService {
       channels: { name: string; url: string }[];
       tagIds?: string[];
       probeTimeoutMs?: number;
+      /**
+       * 跳过管道内预检（txt 导入专用：探活已在 txt-import.service 内置完成，
+       * 不再重复探测一遍；此时传入的 channels 即已验活的存活列表）
+       */
+      skipProbe?: boolean;
     },
   ): Promise<TvboxIngestResult> {
     const name = input.name;
     const subUrl = input.subUrl;
 
     // 逐条预检（并发窗口 8，防大订阅几十条并发探测打爆源站）；
-    // 不可达频道直接跳过不入库（用户拍板：死链不进库，导入统计里如实汇报）
+    // 不可达频道直接跳过不入库（用户拍板：死链不进库，导入统计里如实汇报）。
+    // skipProbe=true（txt 导入）：探活已在 txt-import.service 内置完成，跳过避免重复探测
     const candidates = input.channels.slice(0, 500).filter((ch) => ch.url);
     const importedChans: { name: string; url: string }[] = [];
     let skipped = 0;
-    const CONC = 8;
-    const probeTimeoutMs = input.probeTimeoutMs ?? 8000;
-    for (let i = 0; i < candidates.length; i += CONC) {
-      const batch = candidates.slice(i, i + CONC);
-      const results = await Promise.all(
-        batch.map(async (ch) => ({
-          ch,
-          ok: await probePlayable(ch.url, probeTimeoutMs).catch(() => false),
-        })),
-      );
-      for (const r of results) {
-        if (r.ok) importedChans.push(r.ch);
-        else skipped += 1;
+    if (input.skipProbe) {
+      importedChans.push(...candidates);
+    } else {
+      const CONC = 8;
+      const probeTimeoutMs = input.probeTimeoutMs ?? 8000;
+      for (let i = 0; i < candidates.length; i += CONC) {
+        const batch = candidates.slice(i, i + CONC);
+        const results = await Promise.all(
+          batch.map(async (ch) => ({
+            ch,
+            ok: await probePlayable(ch.url, probeTimeoutMs).catch(() => false),
+          })),
+        );
+        for (const r of results) {
+          if (r.ok) importedChans.push(r.ch);
+          else skipped += 1;
+        }
       }
-    }
-    if (importedChans.length === 0) {
-      throw new BizException(
-        ErrorCode.INVALID_AMOUNT,
-        `全部 ${skipped} 条频道均不可达，已取消导入（未写入任何频道）`,
-      );
+      if (importedChans.length === 0) {
+        throw new BizException(
+          ErrorCode.INVALID_AMOUNT,
+          `全部 ${skipped} 条频道均不可达，已取消导入（未写入任何频道）`,
+        );
+      }
     }
 
     // 跨订阅去重（用户需求：多订阅上传直播间不重复）。

@@ -74,15 +74,15 @@ export interface JsonImportResult {
 }
 
 /**
- * multipart 上传（FormData）：不要手动设 Content-Type，让浏览器自动带上 boundary。
+ * 通用 multipart 上传（FormData）：不要手动设 Content-Type，让浏览器自动带上 boundary。
  * api() 默认 JSON 头，这里单独走 XHR（fetch 拿不到上传进度）：cookie 同源带上，
  * onProgress 上传期间回报 0-100，上传结束（进入服务端处理）回报 null。
  */
-export async function uploadJsonImport(
+export async function uploadMultipart<T = unknown>(
   path: string,
   form: FormData,
   onProgress?: (pct: number | null) => void,
-): Promise<JsonImportResult> {
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE}/api${path}`);
@@ -94,9 +94,9 @@ export async function uploadJsonImport(
     };
     xhr.upload.onload = () => onProgress?.(null);
     xhr.onload = () => {
-      let body: { code?: number; message?: string; data?: JsonImportResult };
+      let body: { code?: number; message?: string; data?: T };
       try {
-        body = JSON.parse(xhr.responseText) as { code?: number; message?: string; data?: JsonImportResult };
+        body = JSON.parse(xhr.responseText) as { code?: number; message?: string; data?: T };
       } catch {
         reject(new ApiError(xhr.status, "网络错误"));
         return;
@@ -105,9 +105,26 @@ export async function uploadJsonImport(
         reject(new ApiError(body.code ?? xhr.status, body.message ?? "请求失败"));
         return;
       }
-      resolve(body.data ?? {});
+      resolve((body.data ?? {}) as T);
     };
     xhr.onerror = () => reject(new ApiError(0, "网络错误"));
     xhr.send(form);
   });
+}
+
+/** import-json / import-txt 接口的同步/异步两种返回形态 */
+export interface JsonImportResult {
+  imported?: number;
+  skipped?: number;
+  duplicated?: number;
+  taskId?: string;
+}
+
+/** import-json 的薄封装：沿用旧函数名，内部走通用 uploadMultipart */
+export function uploadJsonImport(
+  path: string,
+  form: FormData,
+  onProgress?: (pct: number | null) => void,
+): Promise<JsonImportResult> {
+  return uploadMultipart<JsonImportResult>(path, form, onProgress);
 }

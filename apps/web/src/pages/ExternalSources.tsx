@@ -1,12 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
-import { get, post } from "../lib/api";
+import { get, post, uploadMultipart } from "../lib/api";
+import Modal from "../components/Modal";
 import BiliImportPanel from "../components/BiliImportPanel";
 
 interface RoomItem {
   id: string;
   title: string;
+}
+
+/** 单条 TXT 批量导入结果（后端 /external/import-txt results[] 逐条回传） */
+interface TxtImportRow {
+  name: string;
+  url: string;
+  ok: boolean;
+  roomId?: string;
+  error?: string;
+}
+
+interface TxtImportResult {
+  results?: TxtImportRow[];
+  imported?: number;
+  failed?: number;
 }
 
 interface ExternalSource {
@@ -43,6 +59,74 @@ export default function ExternalSources() {
     message?: string;
   } | null>(null);
   const [resolving, setResolving] = useState(false);
+
+  // ---- 📤 TXT 批量导入（服务端解析+探活，逐条建源建房推流，单次 ≤50 条） ----
+  const [txtOpen, setTxtOpen] = useState(false);
+  const [txtFiles, setTxtFiles] = useState<File[]>([]);
+  const [txtBusy, setTxtBusy] = useState(false);
+  const [txtErr, setTxtErr] = useState("");
+  const [txtRows, setTxtRows] = useState<TxtImportRow[] | null>(null);
+  const [txtSummary, setTxtSummary] = useState("");
+  const [txtDragging, setTxtDragging] = useState(false);
+  const txtInputRef = useRef<HTMLInputElement>(null);
+
+  const openTxtModal = () => {
+    setTxtFiles([]);
+    setTxtErr("");
+    setTxtRows(null);
+    setTxtSummary("");
+    setTxtOpen(true);
+  };
+
+  /** 选 TXT 文件（可多选，单文件 ≤20MB，后端解析上限 50 条/次） */
+  const onPickTxtFiles = (files: FileList | undefined | null) => {
+    setTxtErr("");
+    if (!files || files.length === 0) return;
+    const incoming = Array.from(files);
+    const tooBig = incoming.filter((f) => f.size > 20 * 1024 * 1024);
+    const usable = incoming.filter((f) => f.size <= 20 * 1024 * 1024);
+    if (tooBig.length > 0) {
+      setTxtErr(`已跳过超过 20MB 的文件：${tooBig.map((f) => f.name).join("、")}`);
+    }
+    if (usable.length > 0) {
+      setTxtFiles((prev) => {
+        const merged = prev.slice();
+        for (const f of usable) {
+          if (merged.some((m) => m.name === f.name)) continue;
+          merged.push(f);
+        }
+        return merged;
+      });
+    }
+  };
+
+  /** 提交 TXT 批量导入：multipart file+…→ /external/import-txt，逐条展示 ✓/✗ */
+  const submitTxtImport = async () => {
+    if (txtBusy || txtFiles.length === 0) {
+      if (txtFiles.length === 0) setTxtErr("请先选择 TXT 文件（TVBox txt / m3u / 纯 URL 清单）");
+      return;
+    }
+    setTxtBusy(true);
+    setTxtErr("");
+    setTxtRows(null);
+    setTxtSummary("");
+    try {
+      const fd = new FormData();
+      for (const f of txtFiles) fd.append("file", f);
+      const r = await uploadMultipart<TxtImportResult>("/external/import-txt", fd);
+      const rows = Array.isArray(r.results) ? r.results : [];
+      setTxtRows(rows);
+      const imported = typeof r.imported === "number" ? r.imported : rows.filter((x) => x.ok).length;
+      const failed = typeof r.failed === "number" ? r.failed : rows.filter((x) => !x.ok).length;
+      setTxtSummary(`导入成功 ${imported} 条，失败 ${failed} 条`);
+      // 有成功导入的源时刷新列表
+      if (imported > 0) loadSources(roomId);
+    } catch (e) {
+      setTxtErr((e as Error).message || "导入失败，请重试");
+    } finally {
+      setTxtBusy(false);
+    }
+  };
 
   useEffect(() => {
     get<RoomItem[]>("/room/list?mine=true")
@@ -153,7 +237,12 @@ export default function ExternalSources() {
 
   return (
     <div className="container" style={{ padding: "24px 16px" }}>
-      <h2 style={{ marginBottom: 16 }}>免费直播</h2>
+      <div className="flex between" style={{ marginBottom: 16, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <h2 style={{ margin: 0 }}>免费直播</h2>
+        <button className="btn btn-primary" onClick={openTxtModal}>
+          📤 TXT 批量导入
+        </button>
+      </div>
       <p className="small" style={{ color: "var(--text-2)", marginBottom: 20 }}>
         把其他平台正在直播的视频源地址填到下面，平台会自动拉流转推到你自己的房间。
         <br />
@@ -281,6 +370,178 @@ export default function ExternalSources() {
             </div>
           ))}
         </div>
+      )}
+
+      {/* 📤 TXT 批量导入弹窗：文件多选 → 服务端解析+探活 → 逐条 ✓/✗ 结果 */}
+      {txtOpen && (
+        <Modal title="📤 TXT 批量导入免费直播源" onClose={() => !txtBusy && setTxtOpen(false)} width={520}>
+          {txtErr && <div className="alert alert-error">{txtErr}</div>}
+          <p className="muted small" style={{ margin: "0 0 12px", lineHeight: 1.8 }}>
+            每行一条：<code>名称,url</code> 或纯 URL；TVBox txt 与 m3u 格式自动识别；
+            服务端自动探活，只导入可播源（单次≤50条）。导入成功的源会自动建房间并开始拉流。
+          </p>
+
+          <div
+            style={{
+              border: `1px dashed ${txtDragging ? "var(--accent)" : "var(--border)"}`,
+              borderRadius: 10,
+              padding: "18px 14px",
+              textAlign: "center",
+              background: txtDragging ? "rgba(127,127,127,.12)" : "transparent",
+              cursor: txtBusy ? "not-allowed" : "pointer",
+              marginBottom: 12,
+            }}
+            onClick={() => {
+              if (!txtBusy) txtInputRef.current?.click();
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!txtBusy) setTxtDragging(true);
+            }}
+            onDragLeave={() => setTxtDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setTxtDragging(false);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) onPickTxtFiles(e.dataTransfer.files);
+            }}
+          >
+            {txtFiles.length > 0 ? (
+              <div style={{ display: "grid", gap: 8 }}>
+                {txtFiles.map((f, i) => (
+                  <div
+                    key={`${f.name}_${i}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      border: "1px solid rgba(var(--fg-rgb),0.12)",
+                      background: "rgba(var(--fg-rgb),0.04)",
+                      textAlign: "left",
+                    }}
+                  >
+                    <span style={{ fontSize: 20, flexShrink: 0 }}>📄</span>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <b style={{ fontSize: 13 }}>{f.name}</b>
+                      <span className="muted small" style={{ marginLeft: 8 }}>
+                        {(f.size / 1024).toFixed(0)} KB
+                      </span>
+                    </div>
+                    <button
+                      className="btn btn-sm"
+                      aria-label={`移除 ${f.name}`}
+                      title="移除此文件"
+                      disabled={txtBusy}
+                      onClick={() => setTxtFiles((prev) => prev.filter((_, j) => j !== i))}
+                      style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
+                    >
+                      🗑
+                    </button>
+                  </div>
+                ))}
+                <div
+                  className="muted small"
+                  style={{ textAlign: "center", cursor: txtBusy ? "not-allowed" : "pointer", padding: "6px 0" }}
+                  onClick={() => {
+                    if (!txtBusy) txtInputRef.current?.click();
+                  }}
+                >
+                  ＋ 继续添加文件
+                </div>
+              </div>
+            ) : (
+              <>
+                <div style={{ fontSize: 22 }}>📄</div>
+                <div className="small" style={{ marginTop: 4 }}>
+                  点击选择或拖拽 TXT 文件到此处（可多选）
+                </div>
+                <div className="muted small" style={{ marginTop: 2 }}>
+                  支持 TVBox txt / m3u / 纯 URL 清单
+                </div>
+              </>
+            )}
+          </div>
+          <input
+            ref={txtInputRef}
+            type="file"
+            accept=".txt,.m3u,.m3u8,text/plain"
+            multiple
+            style={{ display: "none" }}
+            disabled={txtBusy}
+            onChange={(e) => {
+              onPickTxtFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+
+          {txtBusy && (
+            <div className="muted small" style={{ marginBottom: 12 }}>
+              正在解析并逐条探活（每条 5 秒超时），单次最多 50 条，请勿关闭…
+            </div>
+          )}
+
+          {txtSummary && (
+            <div className="small" style={{ marginBottom: 10, fontWeight: 600 }}>
+              {txtSummary}
+            </div>
+          )}
+
+          {/* 逐条结果列表：✓ 成功（含 roomId）/ ✗ 失败（含原因） */}
+          {txtRows && txtRows.length > 0 && (
+            <div
+              style={{
+                maxHeight: 240,
+                overflowY: "auto",
+                display: "grid",
+                gap: 6,
+                marginBottom: 12,
+                paddingRight: 2,
+              }}
+            >
+              {txtRows.map((row, i) => (
+                <div
+                  key={`${row.name}_${i}`}
+                  className="small"
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    border: `1px solid ${row.ok ? "rgba(46,160,67,0.3)" : "rgba(229,72,77,0.3)"}`,
+                    background: row.ok ? "rgba(46,160,67,0.08)" : "rgba(229,72,77,0.08)",
+                  }}
+                >
+                  <span style={{ flexShrink: 0 }}>{row.ok ? "✓" : "✗"}</span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <b>{row.name || "未命名"}</b>
+                    <span className="muted" style={{ marginLeft: 8 }}>
+                      {row.ok ? (row.roomId ? `已导入（房间 ${row.roomId}）` : "已导入") : row.error || "导入失败"}
+                    </span>
+                    <div className="muted small" style={{ wordBreak: "break-all", marginTop: 2, opacity: 0.75 }}>
+                      {row.url.slice(0, 90)}
+                      {row.url.length > 90 ? "…" : ""}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex" style={{ gap: 10 }}>
+            <button
+              className="btn btn-primary"
+              disabled={txtBusy || txtFiles.length === 0}
+              onClick={() => void submitTxtImport()}
+            >
+              {txtBusy ? "解析探活中…" : "开始导入"}
+            </button>
+            <button className="btn" disabled={txtBusy} onClick={() => setTxtOpen(false)}>
+              关闭
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   );

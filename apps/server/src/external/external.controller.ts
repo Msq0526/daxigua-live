@@ -1,9 +1,15 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UploadedFiles, UseGuards, UseInterceptors } from "@nestjs/common";
+import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { ErrorCode } from "@starlive/shared";
+import { writeAdminAuditLog } from "../common/audit";
 import { AuthGuard, type AuthedRequest } from "../common/guards";
 import { BizException } from "../common/errors";
 import { assertRateLimit } from "../common/rate-limit";
 import { ExternalService } from "./external.service";
+import { ExternalTxtImportService } from "./external-txt-import.service";
+
+/** external txt 导入上传限制：内存存储 20MB，file 字段最多 4 个文件 */
+const EXTERNAL_TXT_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 4 };
 
 /** 管理员判定（走 resolveAdmin，不硬编码用户名） */
 async function requireSuperAdmin(userId: string): Promise<void> {
@@ -16,7 +22,10 @@ async function requireSuperAdmin(userId: string): Promise<void> {
 
 @Controller("external")
 export class ExternalController {
-  constructor(private readonly external: ExternalService) {}
+  constructor(
+    private readonly external: ExternalService,
+    private readonly txtImport: ExternalTxtImportService,
+  ) {}
 
   /** 解析源地址：支持 B站房间号/链接 → 返回真实可播 m3u8（预览用）；普通 URL 原样返回 */
   @Post("resolve")
@@ -58,6 +67,49 @@ export class ExternalController {
       throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
     }
     return this.external.create(req.user!.sub, body);
+  }
+
+  /**
+   * 从本地 txt 文件批量导入 external 直链源（TVBox txt / m3u / 纯 URL 行）：
+   * multipart/form-data ——
+   *   file（必填，可多个 maxCount 4）：直播源清单 txt；
+   *   tagIds（选填）：可重复的 tagIds 字符串字段。
+   * 守卫与 POST /external/sources 一致（AuthGuard + external_source 权限）。
+   * 服务端内置探活（probePlayable 深探测 5s 超时并发 8），只对存活源逐条建源建房推流，
+   * 上限 50 条/次（每条存活源常驻一个 ffmpeg 进程，防 CPU 打满）。
+   * 同步返回逐条结果 [{name,url,ok,sourceId?,roomId?,error?}] + parsed/alive/dead 统计。
+   */
+  @Post("import-txt")
+  @UseGuards(AuthGuard)
+  @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 4 }], { limits: EXTERNAL_TXT_IMPORT_LIMITS }))
+  async importTxt(
+    @Req() req: AuthedRequest,
+    @Body() body: { tagIds?: string[] | string },
+    @UploadedFiles() files?: { file?: Express.Multer.File[] },
+  ) {
+    await assertRateLimit(`ext-txt-import:${req.user!.sub}`, 3, 60, "操作太频繁，请稍后再试");
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(req.user!.sub, "external_source"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "暂无添加免费直播源权限，请联系管理员", 403);
+    }
+    // tagIds 兼容 multipart 重复字段（["a","b"]）与逗号分隔单字段（"a,b"）两种提交形态
+    let tagIds: string[] | undefined;
+    if (Array.isArray(body?.tagIds)) {
+      tagIds = body.tagIds.map((t) => String(t ?? "").trim()).filter(Boolean);
+    } else if (typeof body?.tagIds === "string" && body.tagIds.trim()) {
+      tagIds = body.tagIds.split(",").map((t) => t.trim()).filter(Boolean);
+    }
+    const result = await this.txtImport.importTxt(req.user!.sub, this.external, {
+      files: files?.file ?? [],
+      tagIds,
+    });
+    await writeAdminAuditLog("external.txt_import", req.user!.sub, {
+      parsed: result.parsed,
+      alive: result.alive,
+      dead: result.dead,
+      imported: result.imported,
+    }).catch(() => undefined);
+    return result;
   }
 
   /** 全量源列表（admin 内容源管理页）：附对应房间与状态 */

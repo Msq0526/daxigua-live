@@ -14,9 +14,13 @@ import {
   TvboxService,
 } from "./tvbox.service";
 import { JsonImportService } from "./json-import.service";
+import { TxtImportService } from "./txt-import.service";
 
 /** 本地 JSON 导入上传限制：内存存储 20MB（测活 results.json 实测 <2MB，留余量） */
 const JSON_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 2 };
+
+/** 本地 txt 导入上传限制：内存存储 20MB，file 字段最多 4 个文件（可一次拖多个清单） */
+const TXT_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 4 };
 
 /** 三个直播源接口共用的响应头：纯文本 + 允许任意壳跨域拉取 */
 function tvboxHeaders(res: Response): void {
@@ -41,6 +45,7 @@ export class TvboxController {
   constructor(
     private readonly tvbox: TvboxService,
     private readonly jsonImport: JsonImportService,
+    private readonly txtImport: TxtImportService,
   ) {}
 
   private async render(
@@ -186,6 +191,48 @@ export class TvboxController {
     await writeAdminAuditLog("tvbox.sub_import_json", req.user!.sub, {
       name: result.name,
       format: result.format,
+      channels: result.channelCount,
+      imported: result.imported,
+      skipped: result.skipped,
+      duplicated: result.duplicated,
+    });
+    return result;
+  }
+
+  /**
+   * 从本地 txt 文件导入（TVBox txt / m3u / 纯 URL 行直播源清单）：
+   * multipart/form-data ——
+   *   file（必填，可多个 maxCount 4）：直播源清单 txt；
+   *   name（选填）：订阅名，缺省取文件名去 .txt；
+   *   tagIds（选填）：可重复的 tagIds 字符串字段。
+   * 服务端内置探活（probePlayable 深探测 5s 超时并发 8），只导存活源；
+   * 管道复用与 POST /subs 相同（skipProbe 跳过重复预检 → 去重 → 建房+绑标签）。
+   */
+  @Post("import-txt")
+  @UseGuards(RequireAdminGuard)
+  @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 4 }], { limits: TXT_IMPORT_LIMITS }))
+  async importTxt(
+    @Req() req: AuthedRequest,
+    @Body() body: { name?: string; tagIds?: string[] | string },
+    @UploadedFiles() files?: { file?: Express.Multer.File[] },
+  ) {
+    // tagIds 兼容 multipart 重复字段（["a","b"]）与逗号分隔单字段（"a,b"）两种提交形态
+    let tagIds: string[] | undefined;
+    if (Array.isArray(body?.tagIds)) {
+      tagIds = body.tagIds.map((t) => String(t ?? "").trim()).filter(Boolean);
+    } else if (typeof body?.tagIds === "string" && body.tagIds.trim()) {
+      tagIds = body.tagIds.split(",").map((t) => t.trim()).filter(Boolean);
+    }
+    const result = await this.txtImport.importTxt(req.user!.sub, {
+      files: files?.file ?? [],
+      name: typeof body?.name === "string" ? body.name : undefined,
+      tagIds,
+    });
+    await writeAdminAuditLog("tvbox.sub_import_txt", req.user!.sub, {
+      name: result.name,
+      parsed: result.parsed,
+      alive: result.alive,
+      dead: result.dead,
       channels: result.channelCount,
       imported: result.imported,
       skipped: result.skipped,
