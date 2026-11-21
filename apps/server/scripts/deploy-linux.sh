@@ -180,7 +180,7 @@ else
   echo "   跳过域名/HTTPS（后续可按 docs/部署指南-快速命令版.md 第 6 步手动配置）"
 fi
 
-echo "── 6.6 App 自动同步（每 6 小时检查代码更新并重建 APK）──"
+echo "── 6.6 App 自动同步（每 6 小时检测本地源码变化并重建 APK）──"
 # 逻辑：git 有新提交 → pull → 注入服务器域名 → build-apk.sh（自动准备编译环境）
 #       → APK 自动发布到 /app 下载页。编译环境（JDK17/Android SDK）由
 #       build-apk.sh 首次运行自动下载到 .toolchain（约 3GB，一次性）。
