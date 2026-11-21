@@ -50,12 +50,13 @@ function deriveRooms(list: RoomItem[], tab: PlazaTabKey): RoomItem[] {
         .sort((a, b) => (b.viewerCount ?? 0) - (a.viewerCount ?? 0))
         .slice(0, 50);
     case "wonderful":
-      return list.filter(isRedirect);
+      // 与 /room/plaza 口径一致：只展示推流中（active）的 redirect 房，离线源不上广场
+      return list.filter((r) => isRedirect(r) && r.status === "active");
     default: {
-      // 全部：娱乐直播（normal active）排最前，其余随后
+      // 全部：娱乐直播（normal active）排最前，其余随后；redirect 房只留推流中的
       const normalActive = list.filter((r) => isNormal(r) && r.status === "active");
       const normalIdle = list.filter((r) => isNormal(r) && r.status !== "active");
-      const redirects = list.filter(isRedirect);
+      const redirects = list.filter((r) => isRedirect(r) && r.status === "active");
       return [...normalActive, ...normalIdle, ...redirects];
     }
   }

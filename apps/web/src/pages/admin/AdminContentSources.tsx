@@ -3,7 +3,7 @@ import Modal from "../../components/Modal";
 import BiliImportPanel from "../../components/BiliImportPanel";
 import DouyinManualPanel from "../../components/DouyinManualPanel";
 import TagPicker, { fetchAdminTags, tagNamesOf, type TagRow } from "../../components/TagPicker";
-import ContentImportDialog from "../../components/ContentImportDialog";
+import ContentImportDialog, { type ImportMode } from "../../components/ContentImportDialog";
 import { ApiError, del, get, post, put } from "../../lib/api";
 
 /**
@@ -20,6 +20,8 @@ function friendlyError(e: unknown): string {
     if (e.code === 401) return "登录态已过期，请重新登录";
     if (e.code === 403) return "暂无权限执行该操作（需管理员）";
     if (e.code === 404) return "数据不存在或已被删除";
+    // 服务端未捕获异常统一返回 500 + "internal_error"，翻译成人话并提示看日志
+    if (e.code === 500 || e.message === "internal_error") return "服务端错误，请查看后端日志排查";
     if (e.message === "网络错误") return "网络异常，请稍后重试";
     return e.message;
   }
@@ -148,8 +150,9 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
   const [modalOpen, setModalOpen] = useState(false);
-  // 统一「📤 上传导入」弹窗
+  // 统一「📥 导入」弹窗（三模式：上传文件 / 订阅地址 / 手动添加）
   const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<ImportMode>("file");
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<DirectFormState>(DIRECT_EMPTY);
   const [formErr, setFormErr] = useState("");
@@ -413,13 +416,25 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
               批量删除（{validSelected.length}）
             </button>
           )}
-          <button className="btn btn-primary" onClick={() => setImportOpen(true)}>
-            📤 上传导入
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setImportMode("file");
+              setImportOpen(true);
+            }}
+          >
+            📥 批量导入
           </button>
           <button className="btn btn-primary" onClick={() => openCreate("vod")}>
             ＋ 新增点播
           </button>
-          <button className="btn btn-primary" onClick={() => openCreate("live")}>
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setImportMode("manual");
+              setImportOpen(true);
+            }}
+          >
             ＋ 新增直播
           </button>
         </span>
@@ -702,6 +717,7 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
         <ContentImportDialog
           tags={tagList}
           onTagsChanged={onTagsChanged}
+          initialMode={importMode}
           onClose={() => setImportOpen(false)}
           onImported={() => {
             setImportOpen(false);
@@ -725,20 +741,11 @@ interface TvboxSubRow {
   createdAt: number;
 }
 
-function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsChanged?: (tags: TagRow[]) => void }) {
+function TvboxPanel() {
   const [subs, setSubs] = useState<TvboxSubRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
-  // 统一「📤 上传导入」弹窗（用户拍板：JSON/TXT 文件统一走 /api/content/import）
-  const [importOpen, setImportOpen] = useState(false);
-  // 「📡 订阅地址」URL 手动导入（保留为次要入口：拉取远端 URL）
-  const [urlModalOpen, setUrlModalOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [subUrl, setSubUrl] = useState("");
-  const [tagIds, setTagIds] = useState<string[]>([]);
-  const [formErr, setFormErr] = useState("");
-  const [submitting, setSubmitting] = useState(false);
   // 批量勾选删除
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
@@ -760,58 +767,6 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
   useEffect(() => {
     reload();
   }, [reload]);
-
-  const openCreate = () => {
-    setName("");
-    setSubUrl("");
-    setTagIds([]);
-    setFormErr("");
-    setImportOpen(true);
-  };
-
-  const openUrlModal = () => {
-    setName("");
-    setSubUrl("");
-    setTagIds([]);
-    setFormErr("");
-    setUrlModalOpen(true);
-  };
-
-  const submit = async () => {
-    if (submitting) return;
-    if (!name.trim()) {
-      setFormErr("请填写订阅名称");
-      return;
-    }
-    if (!/^https?:\/\//i.test(subUrl.trim())) {
-      setFormErr("订阅地址需以 http(s):// 开头");
-      return;
-    }
-    setSubmitting(true);
-    setFormErr("");
-    try {
-      const r = await post<{
-        channelCount: number;
-        imported: number;
-        skipped: number;
-        duplicated: number;
-      }>("/tvbox/subs", {
-        name: name.trim(),
-        subUrl: subUrl.trim(),
-        tagIds,
-      });
-      const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
-      const dupNote =
-        r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
-      flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
-      setUrlModalOpen(false);
-      reload();
-    } catch (e) {
-      setFormErr(friendlyError(e));
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const remove = async (s: TvboxSubRow) => {
     if (
@@ -879,10 +834,8 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
       >
         <span style={{ fontSize: 18 }}>🤖</span>
         <span className="small">
-          填 TVBox 订阅地址，服务端自动拉取解析（TXT / M3U / config.json 自动识别），
-          每条频道<strong>自动创建一个直播间</strong>归入影视区；删除订阅时其生成的直播间一并删除。
-          📁 也可上传本地测活结果 JSON（支持直播源测活脚本输出的 results.json / streams.json），自动导入存活源。
-          另有 📄 TXT 模式支持 TVBox txt / m3u 清单（服务端逐条探活，只导活的）。
+          TVBox 订阅的导入入口已合并到上方「📥 批量导入」（📄 上传文件 / 📡 订阅地址 两种方式均可）；
+          本区仅管理已导入的订阅——每条订阅的频道会自动创建直播间，删除订阅时其生成的直播间一并删除。
         </span>
       </div>
 
@@ -898,12 +851,6 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
               批量删除（{selectedIds.filter((id) => subs.some((s) => s.id === id)).length}）
             </button>
           )}
-          <button className="btn btn-primary" onClick={openCreate}>
-            📤 上传导入
-          </button>
-          <button className="btn" onClick={openUrlModal}>
-            📡 订阅地址
-          </button>
         </span>
       </div>
 
@@ -914,7 +861,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         <div className="empty">加载中…</div>
       ) : subs.length === 0 ? (
         <div className="empty" style={{ padding: "40px 0" }}>
-          还没有订阅源，点「📤 上传导入」导入第一批频道
+          还没有订阅源，点上方「📥 批量导入」→「📡 订阅地址」导入第一批频道
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
@@ -969,71 +916,6 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
               {batchBusy ? "删除中…" : `确认删除 ${selectedSubs.length} 个订阅`}
             </button>
             <button className="btn" onClick={() => setBatchConfirmOpen(false)}>
-              取消
-            </button>
-          </div>
-        </Modal>
-      )}
-
-      {/* 统一「📤 上传导入」弹窗：txt/json 文件统一走 /api/content/import */}
-      {importOpen && (
-        <ContentImportDialog
-          tags={tagList}
-          onTagsChanged={onTagsChanged}
-          onClose={() => setImportOpen(false)}
-          onImported={() => {
-            setImportOpen(false);
-            reload();
-          }}
-        />
-      )}
-
-      {/* 📡 订阅地址 URL 手动导入（次要入口：拉取远端 URL 解析导入） */}
-      {urlModalOpen && (
-        <Modal title="添加 TVBox 订阅源" onClose={() => !submitting && setUrlModalOpen(false)} width={480}>
-          {formErr && <div className="alert alert-error">{formErr}</div>}
-
-          <div className="field">
-            <label>订阅名称 *</label>
-            <input
-              className="input"
-              value={name}
-              maxLength={128}
-              placeholder="例如：综合频道包"
-              disabled={submitting}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </div>
-
-          <div className="field">
-            <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
-            <input
-              className="input"
-              value={subUrl}
-              maxLength={512}
-              placeholder="例如 https://example.com/live.txt"
-              disabled={submitting}
-              onChange={(e) => setSubUrl(e.target.value)}
-            />
-          </div>
-
-          {/* 所属标签：可多选可不选 */}
-          <div className="field">
-            <label>所属标签（导入的频道批量绑标签，可多选可不选）</label>
-            <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} onTagsChanged={onTagsChanged} />
-          </div>
-
-          <p className="muted small" style={{ margin: "0 0 14px" }}>
-            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
-            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），
-            <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重。
-          </p>
-
-          <div className="flex" style={{ gap: 10 }}>
-            <button className="btn btn-primary" disabled={submitting} onClick={() => void submit()}>
-              {submitting ? "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）" : "添加订阅"}
-            </button>
-            <button className="btn" disabled={submitting} onClick={() => setUrlModalOpen(false)}>
               取消
             </button>
           </div>
@@ -1264,7 +1146,7 @@ export default function AdminContentSources() {
       {tab === "direct" && (
         <div style={{ display: "grid", gap: 18 }}>
           <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />
-          <TvboxPanel tags={tags} onTagsChanged={reloadTags} />
+          <TvboxPanel />
         </div>
       )}
       {tab === "tools" && (

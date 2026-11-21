@@ -1,17 +1,16 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Modal from "./Modal";
 import TagPicker, { type TagRow } from "./TagPicker";
-import { uploadMultipart } from "../lib/api";
+import { post, uploadMultipart } from "../lib/api";
 
 /**
- * 统一「📤 上传导入」弹窗（用户拍板：只留一个上传入口，直播源/点播源做好归类，走同一上传入口）。
+ * 统一「📥 导入」弹窗：三种模式覆盖内容源的全部添加方式（用户拍板：入口收敛为一个弹窗）。
  *
- * - 顶部一个 kind 选择（🔄 自动识别 / 🔴 直播 / 🎬 点播）
- * - 拖拽区接受 .txt + .json 混选（≤4 个，单文件 ≤20MB），逐文件卡片（图标+条数+🗑删除）
- * - 提交走新 POST /api/content/import（multipart file[] + name + kind + tagIds）
- * - 成功 flash 含「导入 N / 探活跳过 M / 去重 D + 已自动建订阅」提示
+ * - 📄 上传文件：TXT/M3U/JSON 批量导入 → POST /api/content/import（解析+探活+自动建房/订阅）
+ * - 📡 订阅地址：填远端 URL → POST /api/tvbox/subs（服务端拉取解析+逐条探活+建房）
+ * - ✏️ 手动添加：单条直播源直链 → POST /api/external/sources（解析预检+建房+拉流）
  *
- * 由 AdminContentSources.tsx（直链/TVBox tab）与 ExternalSources.tsx 共用。
+ * 由 AdminContentSources.tsx 共用（通过 initialMode 指定打开时的模式）。
  */
 
 /** 20MB 上限，与后端 content-import 校验一致 */
@@ -35,6 +34,9 @@ export interface ContentImportResult {
   vodImported?: number;
   subscription?: { id: string; name: string; subUrl: string; channelCount: number };
 }
+
+/** 导入模式：file=上传文件 / url=订阅地址 / manual=手动添加单条 */
+export type ImportMode = "file" | "url" | "manual";
 
 type ImportKind = "auto" | "live" | "vod";
 
@@ -113,19 +115,48 @@ interface Props {
   /** 可选标签列表（父组件拉好传入） */
   tags: TagRow[];
   onTagsChanged?: (tags: TagRow[]) => void;
+  /** 打开时默认的模式（缺省 file） */
+  initialMode?: ImportMode;
 }
 
-export default function ContentImportDialog({ onClose, onImported, tags, onTagsChanged }: Props) {
+const MODE_TABS: [ImportMode, string, string][] = [
+  ["file", "📄 上传文件", "TXT / M3U / 测活 JSON 批量导入（自动探活，不可达跳过）"],
+  ["url", "📡 订阅地址", "填远端订阅 URL，服务端拉取解析并逐条探活后建房"],
+  ["manual", "✏️ 手动添加", "单条直播源直链，解析预检通过即建直播间拉流"],
+];
+
+export default function ContentImportDialog({
+  onClose,
+  onImported,
+  tags,
+  onTagsChanged,
+  initialMode = "file",
+}: Props) {
+  const [mode, setMode] = useState<ImportMode>(initialMode);
+  // file 模式状态
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ImportKind>("auto");
-  const [tagIds, setTagIds] = useState<string[]>([]);
   const [cards, setCards] = useState<FileCard[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // url 模式状态
+  const [subName, setSubName] = useState("");
+  const [subUrl, setSubUrl] = useState("");
+  // manual 模式状态
+  const [srcName, setSrcName] = useState("");
+  const [srcUrl, setSrcUrl] = useState("");
+  const [consent, setConsent] = useState(false);
+  // 共用状态
+  const [tagIds, setTagIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [flash, setFlash] = useState("");
-  const [uploadPct, setUploadPct] = useState<number | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+
+  // 切换模式时清空错误提示
+  useEffect(() => {
+    setErr("");
+  }, [mode]);
 
   const onPickFiles = (files: FileList | undefined | null) => {
     if (!files || files.length === 0) return;
@@ -169,8 +200,16 @@ export default function ContentImportDialog({ onClose, onImported, tags, onTagsC
     setErr("");
   };
 
-  const submit = async () => {
-    if (busy) return;
+  /** 完成：展示成功提示 → 回调父组件刷新 → 关闭 */
+  const finish = (message: string, result: ContentImportResult) => {
+    setFlash(message);
+    window.setTimeout(() => {
+      onImported?.(result);
+      onClose();
+    }, 900);
+  };
+
+  const submitFile = async () => {
     const okCards = cards.filter((c) => c.ok);
     if (okCards.length === 0) {
       setErr("请先选择要导入的文件（.txt / .json，可多选 ≤4 个，单文件 ≤20MB）");
@@ -198,12 +237,7 @@ export default function ContentImportDialog({ onClose, onImported, tags, onTagsC
         r.subscription?.name || r.name
           ? `，已自动建订阅「${r.subscription?.name ?? r.name}」(${r.subscription?.channelCount ?? r.channelCount ?? 0} 个频道)`
           : "";
-      setFlash(`导入成功：${parts.join(" / ")}${subNote}`);
-      // 关闭前留一点时间展示成功提示
-      window.setTimeout(() => {
-        onImported?.(r);
-        onClose();
-      }, 900);
+      finish(`导入成功：${parts.join(" / ")}${subNote}`, r);
     } catch (e) {
       setErr(friendlyError(e));
     } finally {
@@ -212,171 +246,342 @@ export default function ContentImportDialog({ onClose, onImported, tags, onTagsC
     }
   };
 
+  const submitUrl = async () => {
+    if (!subName.trim()) {
+      setErr("请填写订阅名称");
+      return;
+    }
+    if (!/^https?:\/\//i.test(subUrl.trim())) {
+      setErr("订阅地址需以 http(s):// 开头");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await post<{
+        channelCount: number;
+        imported: number;
+        skipped: number;
+        duplicated: number;
+      }>("/tvbox/subs", { name: subName.trim(), subUrl: subUrl.trim(), tagIds });
+      const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
+      const dupNote = r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
+      finish(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`, {
+        name: subName.trim(),
+        imported: r.imported,
+        skipped: r.skipped,
+        duplicated: r.duplicated,
+        channelCount: r.channelCount,
+      });
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitManual = async () => {
+    if (!srcName.trim()) {
+      setErr("请填写直播源名称");
+      return;
+    }
+    if (!/^(https?|rtmps?):\/\//i.test(srcUrl.trim())) {
+      setErr("源地址需以 http(s):// 或 rtmp(s):// 开头");
+      return;
+    }
+    if (!consent) {
+      setErr("请先勾选「本人自愿上传自己的直播源」");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      await post<{ id: string; playbackUrl?: string }>("/external/sources", {
+        name: srcName.trim(),
+        sourceUrl: srcUrl.trim(),
+        consent: true,
+        tagIds,
+      });
+      finish("已创建直播间并开始拉流，可在直播广场查看", { imported: 1 });
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = () => {
+    if (busy) return;
+    if (mode === "file") void submitFile();
+    else if (mode === "url") void submitUrl();
+    else void submitManual();
+  };
+
+  const modeHint = MODE_TABS.find(([k]) => k === mode)?.[2] ?? "";
+
   return (
-    <Modal title="📤 上传导入内容" onClose={() => !busy && onClose()} width={520}>
+    <Modal title="📥 导入内容源" onClose={() => !busy && onClose()} width={560}>
       {err && <div className="alert alert-error">{err}</div>}
       {flash && <div className="alert alert-success">{flash}</div>}
 
-      {/* kind 选择：统一入口，一个 kind 选择 */}
+      {/* 模式切换：三种导入方式 */}
       <div className="field">
-        <label>内容类型</label>
         <div className="flex" style={{ gap: 8, flexWrap: "wrap" }}>
-          {(
-            [
-              ["auto", "🔄 自动识别"],
-              ["live", "🔴 直播"],
-              ["vod", "🎬 点播"],
-            ] as [ImportKind, string][]
-          ).map(([k, label]) => (
+          {MODE_TABS.map(([k, label]) => (
             <button
               key={k}
               type="button"
               disabled={busy}
-              className={kind === k ? "btn btn-sm btn-primary" : "btn btn-sm"}
-              onClick={() => setKind(k)}
+              className={mode === k ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              onClick={() => setMode(k)}
             >
               {label}
             </button>
           ))}
         </div>
         <p className="muted small" style={{ margin: "6px 0 0" }}>
-          {kind === "auto"
-            ? "自动按扩展名归类：.m3u8/.flv/无扩展→🔴 直播，.mp4/.mkv/.avi→🎬 点播"
-            : kind === "live"
-              ? "全部按直播导入：自动建直播间（归「精彩直播」），出现在直播广场"
-              : "全部按点播导入：写入影视源（用户「影视」页观看，会员专享），不建直播间"}
+          {modeHint}
         </p>
       </div>
 
-      <div className="field">
-        <label>订阅名称（可空，缺省取首个文件名）</label>
-        <input
-          className="input"
-          value={name}
-          maxLength={128}
-          placeholder="例如：综合频道包"
-          disabled={busy}
-          onChange={(e) => setName(e.target.value)}
-        />
-      </div>
-
-      {/* 拖拽区：接受 .txt + .json 混选 */}
-      <div className="field">
-        <label>文件 *（.txt / .json，可多选 ≤4 个，单文件 ≤20MB）</label>
-        <div
-          style={{
-            border: `1px dashed ${dragging ? "var(--accent)" : "var(--border)"}`,
-            borderRadius: 10,
-            padding: "18px 14px",
-            textAlign: "center",
-            background: dragging ? "rgba(127,127,127,.12)" : "transparent",
-            cursor: busy ? "not-allowed" : "pointer",
-          }}
-          onClick={() => {
-            if (!busy) inputRef.current?.click();
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            if (!busy) setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) onPickFiles(e.dataTransfer.files);
-          }}
-        >
-          {cards.length > 0 ? (
-            <div style={{ display: "grid", gap: 8 }}>
-              {cards.map((c, i) => (
-                <div
-                  key={`${c.file.name}_${i}`}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 10,
-                    padding: "10px 12px",
-                    borderRadius: 12,
-                    border: `1px solid ${c.ok ? "rgba(var(--fg-rgb),0.12)" : "rgba(239,68,68,0.45)"}`,
-                    background: c.ok ? "rgba(var(--fg-rgb),0.04)" : "rgba(239,68,68,0.08)",
-                    textAlign: "left",
-                  }}
+      {mode === "file" && (
+        <>
+          <div className="field">
+            <label>内容类型</label>
+            <div className="flex" style={{ gap: 8, flexWrap: "wrap" }}>
+              {(
+                [
+                  ["auto", "🔄 自动识别"],
+                  ["live", "🔴 直播"],
+                  ["vod", "🎬 点播"],
+                ] as [ImportKind, string][]
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={busy}
+                  className={kind === k ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  onClick={() => setKind(k)}
                 >
-                  <span style={{ fontSize: 20, flexShrink: 0 }}>{/\.json$/i.test(c.file.name) ? "📁" : "📄"}</span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <b style={{ fontSize: 13 }}>{c.file.name}</b>
-                      <span className="muted small">{(c.file.size / 1024).toFixed(0)} KB</span>
-                      {c.previewCount != null && c.ok && (
-                        <span
-                          className="small"
-                          style={{
-                            color: "var(--accent, #3b82f6)",
-                            background: "rgba(59,130,246,0.12)",
-                            borderRadius: 999,
-                            padding: "1px 8px",
-                          }}
-                        >
-                          {c.previewCount} 条候选
-                        </span>
-                      )}
-                      {!c.ok && (
-                        <span className="small" style={{ color: "#ef4444", background: "rgba(239,68,68,0.12)", borderRadius: 999, padding: "1px 8px" }}>
-                          无法识别
-                        </span>
-                      )}
-                    </div>
-                    <div className="muted small" style={{ marginTop: 2 }}>
-                      {c.ok ? c.hint : c.hint.slice(0, 60)}
-                    </div>
-                  </div>
-                  <button
-                    className="btn btn-sm"
-                    aria-label={`移除 ${c.file.name}`}
-                    title="移除此文件"
-                    disabled={busy}
-                    onClick={() => removeCard(i)}
-                    style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
-                  >
-                    🗑
-                  </button>
-                </div>
+                  {label}
+                </button>
               ))}
-              <div
-                className="muted small"
-                style={{ textAlign: "center", cursor: busy ? "not-allowed" : "pointer", padding: "6px 0" }}
-                onClick={() => {
-                  if (!busy) inputRef.current?.click();
-                }}
-              >
-                ＋ 继续添加文件（最多 4 个）
-              </div>
             </div>
-          ) : (
-            <>
-              <div style={{ fontSize: 22 }}>📤</div>
-              <div className="small" style={{ marginTop: 4 }}>
-                点击选择或拖拽文件到此处（.txt / .json 可混选）
-              </div>
-              <div className="muted small" style={{ marginTop: 2 }}>
-                支持 TVBox「分类,#genre#」清单 / m3u / 纯 URL 行 / 测活 results.json / streams.json，自动识别并探活
-              </div>
-            </>
-          )}
-        </div>
-        <input
-          ref={inputRef}
-          type="file"
-          accept=".txt,.json,.m3u,.m3u8,text/plain,application/json"
-          multiple
-          style={{ display: "none" }}
-          disabled={busy}
-          onChange={(e) => {
-            onPickFiles(e.target.files);
-            e.target.value = "";
-          }}
-        />
-      </div>
+            <p className="muted small" style={{ margin: "6px 0 0" }}>
+              {kind === "auto"
+                ? "自动按扩展名归类：.m3u8/.flv/无扩展→🔴 直播，.mp4/.mkv/.avi→🎬 点播"
+                : kind === "live"
+                  ? "全部按直播导入：自动建直播间（归「精彩直播」），出现在直播广场"
+                  : "全部按点播导入：写入影视源（用户「影视」页观看，会员专享），不建直播间"}
+            </p>
+          </div>
+
+          <div className="field">
+            <label>订阅名称（可空，缺省取首个文件名）</label>
+            <input
+              className="input"
+              value={name}
+              maxLength={128}
+              placeholder="例如：综合频道包"
+              disabled={busy}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+
+          {/* 拖拽区：接受 .txt + .json 混选 */}
+          <div className="field">
+            <label>文件 *（.txt / .json，可多选 ≤4 个，单文件 ≤20MB）</label>
+            <div
+              style={{
+                border: `1px dashed ${dragging ? "var(--accent)" : "var(--border)"}`,
+                borderRadius: 10,
+                padding: "18px 14px",
+                textAlign: "center",
+                background: dragging ? "rgba(127,127,127,.12)" : "transparent",
+                cursor: busy ? "not-allowed" : "pointer",
+              }}
+              onClick={() => {
+                if (!busy) inputRef.current?.click();
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!busy) setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) onPickFiles(e.dataTransfer.files);
+              }}
+            >
+              {cards.length > 0 ? (
+                <div style={{ display: "grid", gap: 8 }}>
+                  {cards.map((c, i) => (
+                    <div
+                      key={`${c.file.name}_${i}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        padding: "10px 12px",
+                        borderRadius: 12,
+                        border: `1px solid ${c.ok ? "rgba(var(--fg-rgb),0.12)" : "rgba(239,68,68,0.45)"}`,
+                        background: c.ok ? "rgba(var(--fg-rgb),0.04)" : "rgba(239,68,68,0.08)",
+                        textAlign: "left",
+                      }}
+                    >
+                      <span style={{ fontSize: 20, flexShrink: 0 }}>{/\.json$/i.test(c.file.name) ? "📁" : "📄"}</span>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <b style={{ fontSize: 13 }}>{c.file.name}</b>
+                          <span className="muted small">{(c.file.size / 1024).toFixed(0)} KB</span>
+                          {c.previewCount != null && c.ok && (
+                            <span
+                              className="small"
+                              style={{
+                                color: "var(--accent, #3b82f6)",
+                                background: "rgba(59,130,246,0.12)",
+                                borderRadius: 999,
+                                padding: "1px 8px",
+                              }}
+                            >
+                              {c.previewCount} 条候选
+                            </span>
+                          )}
+                          {!c.ok && (
+                            <span className="small" style={{ color: "#ef4444", background: "rgba(239,68,68,0.12)", borderRadius: 999, padding: "1px 8px" }}>
+                              无法识别
+                            </span>
+                          )}
+                        </div>
+                        <div className="muted small" style={{ marginTop: 2 }}>
+                          {c.ok ? c.hint : c.hint.slice(0, 60)}
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-sm"
+                        aria-label={`移除 ${c.file.name}`}
+                        title="移除此文件"
+                        disabled={busy}
+                        onClick={() => removeCard(i)}
+                        style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
+                      >
+                        🗑
+                      </button>
+                    </div>
+                  ))}
+                  <div
+                    className="muted small"
+                    style={{ textAlign: "center", cursor: busy ? "not-allowed" : "pointer", padding: "6px 0" }}
+                    onClick={() => {
+                      if (!busy) inputRef.current?.click();
+                    }}
+                  >
+                    ＋ 继续添加文件（最多 4 个）
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div style={{ fontSize: 22 }}>📤</div>
+                  <div className="small" style={{ marginTop: 4 }}>
+                    点击选择或拖拽文件到此处（.txt / .json 可混选）
+                  </div>
+                  <div className="muted small" style={{ marginTop: 2 }}>
+                    支持 TVBox「分类,#genre#」清单 / m3u / 纯 URL 行 / 测活 results.json / streams.json，自动识别并探活
+                  </div>
+                </>
+              )}
+            </div>
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".txt,.json,.m3u,.m3u8,text/plain,application/json"
+              multiple
+              style={{ display: "none" }}
+              disabled={busy}
+              onChange={(e) => {
+                onPickFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+          </div>
+        </>
+      )}
+
+      {mode === "url" && (
+        <>
+          <div className="field">
+            <label>订阅名称 *</label>
+            <input
+              className="input"
+              value={subName}
+              maxLength={128}
+              placeholder="例如：综合频道包"
+              disabled={busy}
+              onChange={(e) => setSubName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
+            <input
+              className="input"
+              value={subUrl}
+              maxLength={512}
+              placeholder="例如 https://example.com/live.txt"
+              disabled={busy}
+              onChange={(e) => setSubUrl(e.target.value)}
+            />
+          </div>
+          <p className="muted small" style={{ margin: "0 0 10px" }}>
+            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
+            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），
+            <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重。
+          </p>
+        </>
+      )}
+
+      {mode === "manual" && (
+        <>
+          <div className="field">
+            <label>直播源名称 *</label>
+            <input
+              className="input"
+              value={srcName}
+              maxLength={128}
+              placeholder="例如：CCTV-1 综合"
+              disabled={busy}
+              onChange={(e) => setSrcName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label>源地址 *（http(s):// 的 m3u8 / flv / mp4，或 rtmp(s):// 推流地址）</label>
+            <input
+              className="input"
+              value={srcUrl}
+              maxLength={2048}
+              placeholder="例如 https://example.com/live/stream.m3u8"
+              disabled={busy}
+              onChange={(e) => setSrcUrl(e.target.value)}
+            />
+          </div>
+          <p className="muted small" style={{ margin: "0 0 10px" }}>
+            支持虎牙/斗鱼/哔哩哔哩/抖音的直播间链接（自动解析真实流地址）或任意 m3u8/flv 直链；
+            提交后服务端先<strong>探测可达性</strong>（8 秒超时），通过即创建直播间并自动拉流，
+            拉流成功后出现在直播广场「精彩直播」。
+          </p>
+          <div className="field">
+            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={consent}
+                disabled={busy}
+                onChange={(e) => setConsent(e.target.checked)}
+              />
+              本人自愿上传自己的直播源，并确认拥有相应授权
+            </label>
+          </div>
+        </>
+      )}
 
       {/* 所属标签：导入的频道批量绑标签（可多选可不选） */}
       <div className="field">
@@ -384,7 +589,7 @@ export default function ContentImportDialog({ onClose, onImported, tags, onTagsC
         <TagPicker tags={tags} selected={tagIds} onChange={setTagIds} disabled={busy} onTagsChanged={onTagsChanged} />
       </div>
 
-      {uploadPct !== null && (
+      {uploadPct !== null && mode === "file" && (
         <div className="field">
           <div className="flex between small" style={{ marginBottom: 4 }}>
             <span>上传中…</span>
@@ -404,8 +609,16 @@ export default function ContentImportDialog({ onClose, onImported, tags, onTagsC
       )}
 
       <div className="flex" style={{ gap: 10 }}>
-        <button className="btn btn-primary" disabled={busy} onClick={() => void submit()}>
-          {busy ? (typeof uploadPct === "number" ? `上传中 ${uploadPct}%…` : "解析探活导入中，请勿关闭…") : "开始导入"}
+        <button className="btn btn-primary" disabled={busy} onClick={submit}>
+          {busy
+            ? mode === "url"
+              ? "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）"
+              : mode === "manual"
+                ? "解析预检中…"
+                : typeof uploadPct === "number"
+                  ? `上传中 ${uploadPct}%…`
+                  : "解析探活导入中，请勿关闭…"
+            : "开始导入"}
         </button>
         <button className="btn" disabled={busy} onClick={onClose}>
           取消

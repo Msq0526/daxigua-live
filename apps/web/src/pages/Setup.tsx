@@ -6,6 +6,7 @@ import PaidRoomCard from "../components/PaidRoomCard";
 /** 首次部署初始化：创建超级管理员 */
 export default function Setup({ onDone }: { onDone: () => void }) {
   const { refresh, isAdmin } = useAuth();
+  const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -21,7 +22,7 @@ export default function Setup({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setError("");
     try {
-      await post("/auth/setup", { username, password });
+      await post("/auth/setup", { username, email, password });
       await refresh();
       onDone();
     } catch (err) {
@@ -42,6 +43,17 @@ export default function Setup({ onDone }: { onDone: () => void }) {
         <div className="card">
           <form onSubmit={onSubmit}>
           {error && <div className="alert alert-error">{error}</div>}
+          <div className="field">
+            <label>管理员邮箱</label>
+            <input
+              className="input"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="用于找回密码，如 admin@qq.com"
+              required
+            />
+          </div>
           <div className="field">
             <label>管理员用户名</label>
             <input
