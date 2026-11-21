@@ -33,6 +33,12 @@ export interface ContentImportResult {
   dead?: number;
   vodImported?: number;
   subscription?: { id: string; name: string; subUrl: string; channelCount: number };
+  /** 成功展开的订阅清单数（.txt/.m3u 行拉取解析出的频道并入导入） */
+  subExpanded?: number;
+  /** 拉取/解析失败的订阅清单 */
+  subFailed?: { url: string; reason: string }[];
+  /** 超过单次上限被截断的频道数 */
+  overLimit?: number;
 }
 
 /** 导入模式：file=上传文件 / url=订阅地址 / manual=手动添加单条 */
@@ -230,14 +236,26 @@ export default function ContentImportDialog({
       const duplicated = r.duplicated ?? 0;
       const alive = r.alive ?? 0;
       const skipped = (r.skipped ?? 0) + dead;
+      const subExpanded = r.subExpanded ?? 0;
+      const subFailed = r.subFailed ?? [];
+      const overLimit = r.overLimit ?? 0;
       const parts = [`导入 ${imported + vodImported} 条`];
+      if (subExpanded > 0) parts.push(`展开 ${subExpanded} 个订阅清单`);
       if (alive > 0 && skipped > 0) parts.push(`探活跳过 ${skipped} 条`);
       if (duplicated > 0) parts.push(`去重 ${duplicated} 条`);
+      if (overLimit > 0) parts.push(`超上限截断 ${overLimit} 条（可分批再导）`);
+      const failNote =
+        subFailed.length > 0
+          ? `；⚠️ ${subFailed.length} 个订阅拉取失败（${subFailed
+              .slice(0, 2)
+              .map((f) => f.url.replace(/^https?:\/\//, "").slice(0, 40))
+              .join("、")}${subFailed.length > 2 ? " 等" : ""}）——境外订阅需服务端走代理（.env 配 HTTPS_PROXY）`
+          : "";
       const subNote =
         r.subscription?.name || r.name
           ? `，已自动建订阅「${r.subscription?.name ?? r.name}」(${r.subscription?.channelCount ?? r.channelCount ?? 0} 个频道)`
           : "";
-      finish(`导入成功：${parts.join(" / ")}${subNote}`, r);
+      finish(`导入成功：${parts.join(" / ")}${subNote}${failNote}`, r);
     } catch (e) {
       setErr(friendlyError(e));
     } finally {

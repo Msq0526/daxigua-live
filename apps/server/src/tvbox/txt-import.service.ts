@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
 import { probePlayable } from "../rooms/room-health.service";
+import { fetchSubscriptionText } from "./tvbox-sub-parser";
 import { TvboxService, type TvboxIngestResult } from "./tvbox.service";
 
 /**
@@ -18,6 +19,9 @@ import { TvboxService, type TvboxIngestResult } from "./tvbox.service";
  * 判定规则见 room-health.service.probePlayable）→ 只留活的 →
  * 调 TvboxService.ingestChannels（skipProbe=true，管道内不再重复预检）→
  * 跨订阅去重 → 建房+绑标签 → 登记订阅。全部探活失败 → 取消导入（不写任何数据）。
+ *
+ * 订阅行展开（expandSubscriptionRows）：.txt/.m3u 结尾的行是「清单的地址」而非流，
+ * 拉取解析成频道后并入统一探活——iptv-org / 裸 txt 订阅地址不再被误当单条频道。
  *
  * 分类处理：有 genre 的频道名称拼「genre-name」防重名（与 json 导入的平台名前缀同模式）。
  */
@@ -58,6 +62,93 @@ function cleanChannelName(name: string): string {
 
 function looksLikeStreamUrl(u: string): boolean {
   return /^(https?|rtmps?|rsp|udp):\/\//i.test(u);
+}
+
+/** 订阅清单行判定：URL 路径末段以 .txt / .m3u 结尾（.m3u8 是媒体索引不算清单）。
+ *  这类行是「频道清单的地址」而非流本身——应拉取展开成频道，而不是当单条频道探活入库
+ *  （旧行为把 iptv-org/裸 txt 订阅地址当频道建房，观众打开只能下载到清单文本）。 */
+export function isSubscriptionUrl(url: string): boolean {
+  try {
+    const p = new URL(url).pathname;
+    const last = p.split("/").filter(Boolean).pop() ?? "";
+    return /\.(txt|m3u)$/i.test(last);
+  } catch {
+    return false;
+  }
+}
+
+export interface SubscriptionRowFailure {
+  url: string;
+  reason: string;
+}
+
+export interface SubscriptionExpandResult {
+  /** 非订阅行（原样保留） */
+  direct: TxtEntry[];
+  /** 订阅展开出的频道（清单内自带分类/名称） */
+  expanded: TxtEntry[];
+  /** 成功展开的订阅数 */
+  subExpanded: number;
+  /** 拉取/解析失败的订阅（如实报告；境外订阅多因网络不可达，可配置 HTTPS_PROXY） */
+  subFailed: SubscriptionRowFailure[];
+  /** 订阅内嵌套的订阅行（不递归展开，计数汇报） */
+  nestedSkipped: number;
+}
+
+/**
+ * 订阅行展开（深度 1，防套娃）：对 .txt/.m3u 结尾的行拉取清单内容并解析成频道，
+ * 与直链行合并后统一探活入库。拉取失败（网络/404/超时）计入 subFailed 不阻断其他订阅；
+ * 展开不出频道的清单（未知格式）保留原行交给探活判定。并发 4 防打爆源站。
+ */
+export async function expandSubscriptionRows(
+  entries: TxtEntry[],
+  opts?: { concurrency?: number },
+): Promise<SubscriptionExpandResult> {
+  const direct: TxtEntry[] = [];
+  const subs: TxtEntry[] = [];
+  for (const e of entries) {
+    if (isSubscriptionUrl(e.url)) subs.push(e);
+    else direct.push(e);
+  }
+  const result: SubscriptionExpandResult = {
+    direct,
+    expanded: [],
+    subExpanded: 0,
+    subFailed: [],
+    nestedSkipped: 0,
+  };
+  const CONC = Math.max(1, Math.min(opts?.concurrency ?? 4, 8));
+  let idx = 0;
+  const worker = async (): Promise<void> => {
+    while (idx < subs.length) {
+      const my = subs[idx++]!;
+      try {
+        const text = await fetchSubscriptionText(my.url);
+        const parsed = parseTvboxTxt(text);
+        if (parsed.length === 0) {
+          result.direct.push(my);
+          result.subFailed.push({ url: my.url, reason: "清单内容解析不出频道" });
+          continue;
+        }
+        result.subExpanded += 1;
+        for (const ch of parsed) {
+          // 清单里嵌套的订阅清单不递归展开（防套娃放大），按原样保留交给探活过滤
+          if (isSubscriptionUrl(ch.url)) {
+            result.nestedSkipped += 1;
+            continue;
+          }
+          result.expanded.push({ name: ch.name, url: ch.url, genre: ch.genre });
+        }
+      } catch (e) {
+        result.subFailed.push({
+          url: my.url,
+          reason: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: CONC }, worker));
+  return result;
 }
 
 /** 纯 URL 行命名：URL 路径末段（剥直播流扩展名）→ 域名 → 「第N行」兜底 */

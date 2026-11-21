@@ -7,6 +7,7 @@ import {
   parseTvboxTxt,
   dedupeByUrl,
   probeTxtEntries,
+  expandSubscriptionRows,
   type TxtEntry,
 } from "../tvbox/txt-import.service";
 import { createVodSource } from "../vod/vod-store";
@@ -121,7 +122,7 @@ export function localSubUrlFor(originalname: string | undefined): string {
 export type ContentImportResult = TvboxIngestResult & {
   /** 识别出的内容类型（live：建 redirect 房；vod：建点播内容不建房） */
   kind: ContentKind;
-  /** 解析出的频道总数（去重后、探活前） */
+  /** 解析出的频道总数（订阅展开合并后、去重探活前） */
   parsed: number;
   /** 探活存活数（= 进入导入管道的频道数） */
   alive: number;
@@ -131,6 +132,12 @@ export type ContentImportResult = TvboxIngestResult & {
   vodImported: number;
   /** 自动创建的订阅记录（用户拍板：上传即建订阅） */
   subscription: { id: string; name: string; subUrl: string; channelCount: number };
+  /** 成功展开的订阅清单数（.txt/.m3u 行拉取解析出的频道并入导入） */
+  subExpanded: number;
+  /** 拉取/解析失败的订阅清单（url + 原因；境外订阅多因网络不可达） */
+  subFailed: { url: string; reason: string }[];
+  /** 超过单次上限被截断的频道数 */
+  overLimit: number;
 };
 
 /** 名称清洗：换行压空格 */
@@ -223,20 +230,49 @@ export class ContentImportService {
     const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
 
     // ---- 1. 解析全部文件（json 存活过滤 + txt 全量） ----
-    const entries = parseContentFiles(files);
-    if (entries.length === 0) {
+    const parsed = parseContentFiles(files);
+    if (parsed.length === 0) {
       throw new BizException(
         ErrorCode.INVALID_AMOUNT,
         "上传内容解析不出任何频道（支持 TVBox txt / m3u / 纯 URL 行 与 测活 results.json / streams.json）",
       );
     }
 
-    // ---- 2. 探活：全部条目统一内置探活（txt 原始条目 + json 解析层已滤死链的存活条目）。
-    // probeTxtEntries 逐条 probePlayable（5s 并发 8）只留活的；随后管道 skipProbe 避免重复预检。
-    const probed = await probeTxtEntries(
-      entries.map((e) => ({ name: e.name, url: e.url })),
-      { timeoutMs: 5000, concurrency: 8 },
-    );
+    // ---- 1.5 订阅行展开：.txt/.m3u 结尾的行是「频道清单的地址」而非流——
+    // 拉取清单并解析成频道（iptv-org/TVBox 订阅各有几百条），与直链行合并统一探活。
+    // 拉取失败的订阅如实计入 subFailed（境外订阅多因网络不可达，可配置 HTTPS_PROXY 解决）。
+    const expand = await expandSubscriptionRows(parsed);
+    const entries: ContentEntry[] = [
+      ...expand.direct.map((e) => ({ name: e.name, url: e.url, genre: e.genre, fromJson: false })),
+      ...expand.expanded.map((e) => ({ name: e.name, url: e.url, genre: e.genre, fromJson: false })),
+    ];
+    const subExpanded = expand.subExpanded;
+    const subFailed = expand.subFailed;
+
+    if (entries.length === 0) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `上传内容解析不出任何频道（${subFailed.length} 个订阅拉取失败：${subFailed
+          .slice(0, 3)
+          .map((f) => f.reason)
+          .join("；")}${subFailed.length > 3 ? "…" : ""}）`,
+      );
+    }
+
+    // ---- 2. 去重 + 截断在探活【之前】：订阅展开后频道量可能上千（iptv-org 单个订阅几百条），
+    // 全量探活会把 HTTP 请求拖到 20+ 分钟——先截到单次上限（500）再探活，
+    // 保留顺序 = 直链行在前、订阅展开按清单顺序在后（用户自己的直链优先）。
+    const dedupedAll = dedupeByUrl(entries.map((e) => ({ name: e.name, url: e.url })));
+    let deduped = dedupedAll;
+    let overLimit = 0;
+    if (dedupedAll.length > CONTENT_IMPORT_MAX_CHANNELS) {
+      overLimit = dedupedAll.length - CONTENT_IMPORT_MAX_CHANNELS;
+      deduped = dedupedAll.slice(0, CONTENT_IMPORT_MAX_CHANNELS);
+    }
+
+    // ---- 3. 探活（并发 16，上限 500 条 ≈ 2-3 分钟）：逐条 probePlayable 深探测只留活的；
+    // 随后管道 skipProbe 避免重复预检。json 条目已在解析层存活过滤，同样统一在此探活。
+    const probed = await probeTxtEntries(deduped, { timeoutMs: 5000, concurrency: 16 });
     const aliveEntries = probed.alive;
     const deadCount = probed.dead.length;
 
@@ -247,18 +283,9 @@ export class ContentImportService {
       );
     }
 
-    // ---- 3. 批内去重（多文件/重复行只保留首条） ----
-    const deduped = dedupeByUrl(aliveEntries);
-    if (deduped.length > CONTENT_IMPORT_MAX_CHANNELS) {
-      throw new BizException(
-        ErrorCode.INVALID_AMOUNT,
-        `解析出 ${deduped.length} 条频道，超过单次上限 ${CONTENT_IMPORT_MAX_CHANNELS} 条，请拆分后分批导入`,
-      );
-    }
-
-    // ---- 4. kind 归类 ----
-    const liveChannels = deduped.filter((c) => classifyKind(kindInput, c.url) === "live");
-    const vodChannels = deduped.filter((c) => classifyKind(kindInput, c.url) === "vod");
+    // ---- 4. kind 归类（基于探活存活列表，死链不入库） ----
+    const liveChannels = aliveEntries.filter((c) => classifyKind(kindInput, c.url) === "live");
+    const vodChannels = aliveEntries.filter((c) => classifyKind(kindInput, c.url) === "vod");
 
     // ---- 5. 名称兜底 ----
     const firstName = files[0]?.originalname ?? "";
@@ -361,6 +388,9 @@ export class ContentImportService {
       dead: deadCount,
       vodImported,
       subscription,
+      subExpanded,
+      subFailed,
+      overLimit,
     };
   }
 }
