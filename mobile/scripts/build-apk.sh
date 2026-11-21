@@ -61,6 +61,13 @@ GP="$MOBILE_DIR/android/gradle.properties"
 grep -q "installations.paths" "$GP" || \
   printf '\norg.gradle.java.installations.paths=%s\norg.gradle.java.installations.auto-download=false\n' "$JDK_DIR" >> "$GP"
 
+# 服务器域名注入 App 配置（构建时固化 API 地址——APP_API_HOST 环境变量传入，
+# 部署环境由 .env 的 APP_BASE_URL 提取域名传入；空 = 保持源码现状开发地址）
+if [ -n "${APP_API_HOST:-}" ]; then
+  sed -i "s|^const MANUAL_HOST = .*|const MANUAL_HOST = \"$APP_API_HOST\";|" "$MOBILE_DIR/src/config.ts"
+  echo "   App API 地址已注入: $APP_API_HOST"
+fi
+
 echo "── 5. expo prebuild + fix ───────────────────"
 (cd "$MOBILE_DIR" && npx expo prebuild --platform android --clean | tail -2)
 bash "$MOBILE_DIR/scripts/android-fix.sh" | tail -2
@@ -68,6 +75,10 @@ bash "$MOBILE_DIR/scripts/android-fix.sh" | tail -2
 printf 'sdk.dir=%s\n' "$SDK_DIR" > "$MOBILE_DIR/android/local.properties"
 grep -q "installations.paths" "$GP" || \
   printf '\norg.gradle.java.installations.paths=%s\norg.gradle.java.installations.auto-download=false\n' "$JDK_DIR" >> "$GP"
+# 域名注入在 prebuild --clean 之后重做（prebuild 会还原 src/config.ts）
+if [ -n "${APP_API_HOST:-}" ]; then
+  sed -i "s|^const MANUAL_HOST = .*|const MANUAL_HOST = \"$APP_API_HOST\";|" "$MOBILE_DIR/src/config.ts"
+fi
 
 echo "── 6. gradle assembleRelease ────────────────"
 (cd "$MOBILE_DIR/android" && ./gradlew assembleRelease --no-daemon -x lint -x ":expo:generateReleaseLintModel" | tail -3)

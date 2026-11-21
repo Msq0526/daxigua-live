@@ -180,6 +180,21 @@ else
   echo "   跳过域名/HTTPS（后续可按 docs/部署指南-快速命令版.md 第 6 步手动配置）"
 fi
 
+echo "── 6.6 App 自动同步（每 6 小时检查代码更新并重建 APK）──"
+# 逻辑：git 有新提交 → pull → 注入服务器域名 → build-apk.sh（自动准备编译环境）
+#       → APK 自动发布到 /app 下载页。编译环境（JDK17/Android SDK）由
+#       build-apk.sh 首次运行自动下载到 .toolchain（约 3GB，一次性）。
+APP_SYNC_INTERVAL="${APP_SYNC_INTERVAL_HOURS:-6}"
+CRON_LINE="0 */${APP_SYNC_INTERVAL_HOURS:-6} * * * cd ${PROJECT_DIR} && bash apps/server/scripts/app-autosync.sh >> logs/app-autosync.log 2>&1"
+( crontab -l 2>/dev/null | grep -v "app-autosync.sh" ; echo "$CRON_LINE" ) | crontab - 2>/dev/null && \
+  echo "   已注册计划任务（每 ${APP_SYNC_INTERVAL_HOURS:-6} 小时；首次构建自动下载编译环境约 3GB）" || \
+  echo "   ⚠️ crontab 注册失败（可手动：$CRON_LINE）"
+# 立即跑一轮（当前代码构建首批 APK 上架下载页；服务器需 4GB+ 内存，构建约 10-20 分钟）
+if [ "${APP_AUTOSYNC_NOW:-1}" = "1" ]; then
+  bash "$PROJECT_DIR/apps/server/scripts/app-autosync.sh" 2>&1 | tail -4 || \
+    echo "   ⚠️ 首轮 App 同步未完成（日志 logs/app-autosync.log；下轮 cron 自动重试）"
+fi
+
 echo "── 7/7 验收 ─────────────────────────────────"
 sleep 5
 curl -s "http://127.0.0.1:3000/api/health" | head -c 120 || echo "health 未就绪（等服务 30s 后重试）"
