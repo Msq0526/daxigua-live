@@ -325,7 +325,7 @@ export class ContentImportService {
       tvboxResult = await this.tvbox.ingestChannels(userId, {
         name,
         subUrl,
-        channels: liveChannels.map((c) => ({ name: c.name, url: c.url, genre: c.genre })),
+        channels: liveChannels.map((c) => ({ name: c.name, url: c.url })),
         tagIds,
         probeTimeoutMs: 5000,
         category: "精彩直播",
@@ -402,6 +402,7 @@ export class ContentImportService {
         imported: 0,
         skipped,
         duplicated,
+        updated: 0,
         rooms,
       }),
       kind: liveChannels.length > 0 ? "live" : "vod",

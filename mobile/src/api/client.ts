@@ -229,6 +229,9 @@ export const roomApi = {
     api.get<{ users: { id: string; name: string; avatarUrl?: string }[]; guestCount: number }>(
       `/room/online?roomId=${roomId}`,
     ),
+  /** 按需转推：flv/直链频道房触发服务端 ffmpeg 转推，返回平台 HLS 播放地址 */
+  playRedirect: (roomId: string) =>
+    api.post<{ playUrl: string; reused: boolean }>("/room/play-redirect", { roomId }),
 };
 
 /* ---------------- 标签（全动态，对齐 Web 端 /tags/list） ---------------- */

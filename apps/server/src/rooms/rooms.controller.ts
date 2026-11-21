@@ -16,12 +16,14 @@ import { BizException } from "../common/errors";
 import { ErrorCode } from "@starlive/shared";
 import { RoomsService } from "./rooms.service";
 import { ThumbnailService } from "./thumbnail.service";
+import { OnDemandPullService } from "./on-demand-pull.service";
 
 @Controller("room")
 export class RoomsController {
   constructor(
     private readonly rooms: RoomsService,
     private readonly thumbs: ThumbnailService,
+    private readonly onDemand: OnDemandPullService,
   ) {}
 
   /** 主播我的直播场次收益（每场一条，按开始时间倒序） */
@@ -38,6 +40,19 @@ export class RoomsController {
       pageSize: pageSize ? Number(pageSize) : 20,
     });
     return { code: 0, data: { items, total } };
+  }
+
+  /**
+   * 按需转推：观众打开直链频道房（TVBox/聚合站导入的 flv/m3u8 直链）时触发——
+   * 服务端即时起 ffmpeg 把源流转进 MediaMTX，返回平台自己的 HLS 播放地址
+   * （App 端播放器只支持 HLS；直链透传存在签名时效/跨域问题）。
+   * 已在转推的房间直接复用（返回同一地址）。
+   */
+  @Post("play-redirect")
+  @UseGuards(AuthGuard)
+  async playRedirect(@Req() req: AuthedRequest, @Body() body: { roomId: string }) {
+    if (!body?.roomId) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 roomId");
+    return this.onDemand.ensurePull(String(body.roomId));
   }
 
   /** 自建房间直播封面（ffmpeg 截帧），失败/未开播返回 404，前端回退占位图 */

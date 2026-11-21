@@ -180,6 +180,33 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     void load();
   }, [load]);
 
+  // ── 按需转推（redirect 房的 flv/直链源）：App 播放器只支持 HLS，
+  // 打开房间时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
+  const isFlvRoom = /\.flv(\?|$)/i.test(room?.playbackUrl ?? "");
+  const [odUrl, setOdUrl] = useState<string | null>(null);
+  const [odBusy, setOdBusy] = useState(false);
+  const [odError, setOdError] = useState("");
+  useEffect(() => {
+    if (!room || room.roomType !== "redirect" || !isFlvRoom) return;
+    let cancelled = false;
+    setOdBusy(true);
+    setOdError("");
+    roomApi
+      .playRedirect(roomId)
+      .then((r) => {
+        if (!cancelled) setOdUrl(r.playUrl);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setOdError((e as Error).message || "转推启动失败");
+      })
+      .finally(() => {
+        if (!cancelled) setOdBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [room?.id, room?.roomType, isFlvRoom, roomId]);
+
   /** 红包列表刷新（web 同款：初始拉一次 + redpacket.created/claimed ws 事件驱动） */
   const loadRedpackets = useCallback(() => {
     redpacketApi
@@ -678,14 +705,36 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     >
       <ScrollView contentContainerStyle={{ paddingBottom: 16 }}>
         <View>
-          <WhepPlayer
-            // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS：
-            // 外部转码源 WHEP 冷路径首次必失败（白等 1.5s+ 试错）才回落，与 Web 端一致直接 HLS 起播
-            whepUrl={room.roomType === "redirect" ? undefined : normalizeWhep(room.whepUrl)}
-            hlsUrl={normalizeMediaUrl(room.playbackUrl)}
-            live={room.status === "active"}
-            onTransport={setTransport}
-          />
+          {isFlvRoom && !odUrl ? (
+            // FLV 频道：按需转推启动中/失败提示（转推就绪前不黑屏）
+            <View
+              style={{
+                aspectRatio: 16 / 9,
+                backgroundColor: "#111",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 20,
+              }}
+            >
+              <Text style={{ color: "#ddd", fontSize: 14, textAlign: "center", lineHeight: 22 }}>
+                {odBusy
+                  ? "频道启动中，请稍候（首次进入约需数秒）…"
+                  : odError || "频道暂不可播放，请稍后重试"}
+              </Text>
+            </View>
+          ) : (
+            <WhepPlayer
+              // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS：
+              // 外部转码源 WHEP 冷路径首次必失败（白等 1.5s+ 试错）才回落，与 Web 端一致直接 HLS 起播
+              // flv 房：走按需转推的平台 HLS 输出（odUrl）；HLS 源直接透传
+              whepUrl={room.roomType === "redirect" ? undefined : normalizeWhep(room.whepUrl)}
+              hlsUrl={
+                isFlvRoom && odUrl ? normalizeMediaUrl(odUrl) : normalizeMediaUrl(room.playbackUrl)
+              }
+              live={room.status === "active"}
+              onTransport={setTransport}
+            />
+          )}
           {/* 传输方式角标：WebRTC=低延迟，HLS=兼容兜底 */}
           {transport ? (
             <View

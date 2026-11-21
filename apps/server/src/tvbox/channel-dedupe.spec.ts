@@ -73,28 +73,28 @@ describe("ChannelDedupeIndex：同名同址/同名异址判定", () => {
   it("同归一名+同地址 → same_url（跳过不入库，计 duplicate）", () => {
     const idx = new ChannelDedupeIndex();
     idx.add("CCTV5", "http://a.example.com/5.m3u8");
-    expect(idx.match("CCTV5", "http://a.example.com/5.m3u8")).toBe("same_url");
+    expect(idx.match("CCTV5", "http://a.example.com/5.m3u8")).toMatchObject({ type: "same_url" });
     // 归一后同名也算：全角/后缀/大小写变体
     expect(
       idx.match("ＣＣＴＶ５　HD", "http://a.example.com/5.m3u8"),
-    ).toBe("same_url");
+    ).toMatchObject({ type: "same_url" });
   });
 
   it("同归一名+不同地址 → same_name（保留先入的，新地址不建新房，同样计 duplicate）", () => {
     const idx = new ChannelDedupeIndex();
     idx.add("CCTV5", "http://a.example.com/5.m3u8");
-    expect(idx.match("CCTV5", "http://b.example.com/5.m3u8")).toBe("same_name");
-    expect(idx.match("CCTV5 HD", "http://c.example.com/5.m3u8")).toBe(
-      "same_name",
-    );
+    expect(idx.match("CCTV5", "http://b.example.com/5.m3u8")).toMatchObject({ type: "same_name" });
+    expect(idx.match("CCTV5 HD", "http://c.example.com/5.m3u8")).toMatchObject({
+      type: "same_name",
+    });
   });
 
   it("未命中归一名 → null（新频道允许入库）；批内动态登记生效", () => {
     const idx = new ChannelDedupeIndex();
     expect(idx.match("新台", "http://x.example.com/a.m3u8")).toBeNull();
     idx.add("新台", "http://x.example.com/a.m3u8"); // 模拟批内刚入库一条
-    expect(idx.match("新台", "http://x.example.com/a.m3u8")).toBe("same_url");
-    expect(idx.match("新台", "http://y.example.com/a.m3u8")).toBe("same_name");
+    expect(idx.match("新台", "http://x.example.com/a.m3u8")).toMatchObject({ type: "same_url" });
+    expect(idx.match("新台", "http://y.example.com/a.m3u8")).toMatchObject({ type: "same_name" });
   });
 });
 
@@ -200,10 +200,11 @@ describe("ingestSub 跨订阅去重真链路", () => {
       subUrl: "https://sub.example.com/live.txt",
     });
     vi.unstubAllGlobals();
-    // CCTV5 / CCTV5 HD / ＣＣＴＶ５频道 归一同键 → 只保留先入的 CCTV5
+    // CCTV5 / CCTV5 HD / ＣＣＴＶ５频道 归一同键 → 首条入库，后两条同名异址更新 playback_url
     expect(r.imported).toBe(2);
     expect(r.skipped).toBe(1);
-    expect(r.duplicated).toBe(2);
+    expect(r.duplicated).toBe(0);
+    expect(r.updated).toBe(2);
     expect(roomStore.createRedirectRoom).toHaveBeenCalledTimes(2);
     // 名字按原样入库（归一只用于判重，不改展示名）
     expect(db.redirectRooms.map((r) => r.title).sort()).toEqual(["CCTV1", "CCTV5"]);

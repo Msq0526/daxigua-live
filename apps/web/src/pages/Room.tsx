@@ -173,6 +173,26 @@ export default function Room() {
     setMessages(messagesRef.current);
   }, []);
 
+  // ── 按需转推（redirect 房 flv 直链）：App 播放器只支持 HLS、签名时效——
+  // 观众打开 flv 频道时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
+  // 转推失败（路数满等）→ 回落原直链由 mpegts 直拉。
+  const [odUrl, setOdUrl] = useState<string | null>(null);
+  const isFlvRoom = /\.flv(\?|$)/i.test(room?.playbackUrl ?? "");
+  useEffect(() => {
+    if (!room || room.roomType !== "redirect" || !isFlvRoom) return;
+    let cancelled = false;
+    post<{ playUrl: string }>("/room/play-redirect", { roomId })
+      .then((r) => {
+        if (!cancelled) setOdUrl(r.playUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setOdUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [room?.id, room?.roomType, isFlvRoom, roomId]);
+
   const loadRoom = useCallback(
     async (pwd?: string) => {
       try {
@@ -878,7 +898,8 @@ export default function Room() {
           )}
           {room.playbackUrl ? (
             <Player
-              src={room.playbackUrl}
+              // flv 频道：转推就绪后播平台 HLS（odUrl）；转推失败回落原直链（mpegts 直拉）
+              src={isFlvRoom && odUrl ? odUrl : room.playbackUrl}
               whepUrl={room.whepUrl}
               danmakuOn={danmakuOn}
               onToggleDanmaku={() => setDanmakuOn((v) => !v)}

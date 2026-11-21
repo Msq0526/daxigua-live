@@ -62,11 +62,13 @@ export interface TvboxUrls {
   configUrl: string;
 }
 
-/** 订阅摄入公共返回结构（订阅行 + 三计数 + 建房明细） */
+/** 订阅摄入公共返回结构（订阅行 + 计数 + 建房明细） */
 export type TvboxIngestResult = TvboxSub & {
   imported: number;
   skipped: number;
   duplicated: number;
+  /** 同名异址的既有房地址更新数（聚合站地址轮换场景） */
+  updated: number;
   rooms: { id: string; title: string; status: string }[];
 };
 
@@ -323,28 +325,50 @@ export class TvboxService {
     }
 
     // 跨订阅去重（用户需求：多订阅上传直播间不重复）。
-    // 索引 = 全局现存 redirect 房（title+playback_url），批内入库一条登记一条。
-    // 命中即跳过建新房：同归一名同址（已在库）与同归一名异址（保留先入）均计 duplicated。
+    // 索引 = 全局现存 redirect 房（title+playback_url+roomId），批内入库一条登记一条。
+    // - 同归一名同址 → 跳过建新房（计 duplicated）
+    // - 同归一名异址 → **更新已有房 playback_url**（聚合站等源站地址会轮换，
+    //   同名频道以最新地址为准；旧房不删不重建，on-demand 转推下次打开用新地址）
     const dedupe = new ChannelDedupeIndex();
-    const existingRooms = await q<{ title: string; playback_url: string | null }>(
-      `SELECT title, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
+    const existingRooms = await q<{ id: string; title: string; playback_url: string | null }>(
+      `SELECT id, title, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
     );
     for (const r of existingRooms) {
-      if (r.playback_url) dedupe.add(r.title, r.playback_url);
+      if (r.playback_url) dedupe.add(r.title, r.playback_url, r.id);
     }
 
     // 每条可达频道一个 redirect 观看房（归影视区）；单条失败跳过不阻断
     const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
     const createdRooms: { id: string; title: string; status: string }[] = [];
     const roomIds: string[] = [];
+    let imported = 0;
     let duplicated = 0;
+    let updated = 0;
     for (const ch of importedChans) {
       // 频道名兜底清洗（解析层已清洗，防御性再过一遍）
       const title = (ch.name || "未命名频道").slice(0, 120);
-      // 已有同归一名频道：同址=已在库；异址=保留先入的。均不再建新房（只影响新导入，
-      // 不改动任何已存在频道），失败计入 duplicated
-      if (dedupe.match(title, ch.url)) {
-        duplicated += 1;
+      // 同归一名判定：
+      // - 同址 → 已在库，跳过（计 duplicated）
+      // - 异址 → **更新已有房 playback_url**（聚合站等源站地址轮换，同名频道以最新地址为准）
+      const hit = dedupe.match(title, ch.url);
+      if (hit) {
+        if (hit.type === "same_url" || !hit.roomId) {
+          duplicated += 1;
+          continue;
+        }
+        // 同名异址：更新既有房地址（不删不重建，房间 id 稳定——收藏/订阅引用不失效）
+        try {
+          await q("UPDATE rooms SET playback_url = ?, updated_at = ? WHERE id = ?", [
+            ch.url,
+            Date.now(),
+            hit.roomId,
+          ]);
+          dedupe.add(title, ch.url, hit.roomId);
+          roomIds.push(hit.roomId);
+          updated += 1;
+        } catch {
+          duplicated += 1;
+        }
         continue;
       }
       const roomId = genId("room_");
@@ -362,8 +386,9 @@ export class TvboxService {
         continue;
       }
       // 入库成功登记进去重索引：批内后续同归一名/同址频道直接判重
-      dedupe.add(title, ch.url);
+      dedupe.add(title, ch.url, roomId);
       roomIds.push(roomId);
+      imported += 1;
       // 标签绑定（可多选可不选）：tvbox_channel 口径按房间 id 记
       for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
       // 自动归类标签：按规则判定（福利视频/电视频道/体育/电影…），标签不存在自动创建
@@ -390,15 +415,17 @@ export class TvboxService {
       id: genId("sub_"),
       name,
       subUrl,
-      channelCount: roomIds.length + (input.subChannelCountBonus ?? 0),
+      // roomIds 含新建与同名更新的既有房（更新分支可能重复收集同一房）——去重计数
+      channelCount: [...new Set(roomIds)].length + (input.subChannelCountBonus ?? 0),
       createdBy: userId,
     });
     await bindSubRooms(sub.id, roomIds);
     return {
       ...sub,
-      imported: roomIds.length,
+      imported,
       skipped,
       duplicated,
+      updated,
       rooms: createdRooms,
     };
   }

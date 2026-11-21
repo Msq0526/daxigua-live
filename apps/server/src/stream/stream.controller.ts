@@ -1,6 +1,6 @@
 import { Body, Controller, Post, Query } from "@nestjs/common";
 import { createHmac, timingSafeEqual } from "crypto";
-import { mapStreamKeyToRoomId, setRoomStatus } from "../common/room-store";
+import { getRoom, mapStreamKeyToRoomId, setRoomStatus } from "../common/room-store";
 import { redis } from "../common/redis";
 import { Keys } from "@starlive/shared";
 import { getMicApplication } from "../common/mic-store";
@@ -62,6 +62,15 @@ export class StreamController {
       }
       if (/^mix_/.test(path)) {
         // 混流路径由 MixService 服务端自行推流，hook 不做房间级处理
+        return { allowed: true };
+      }
+
+      if (/^od_/.test(path)) {
+        // 按需转推路径（od_<roomId>）：OnDemandPullService 服务端自行推流，
+        // 仅校验 roomId 对应 redirect 频道房存在（不参与主播开播权限/录播/场次统计）
+        const roomId = path.slice(3);
+        const room = await getRoom(roomId).catch(() => null);
+        if (!room || room.roomType !== "redirect") return { allowed: false };
         return { allowed: true };
       }
 
