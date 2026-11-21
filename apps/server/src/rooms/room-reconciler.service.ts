@@ -62,11 +62,12 @@ export class RoomReconciler implements OnModuleInit {
       // paths 为空时仍需处理：DB 里 active 的房间都是孤儿
     }
     const rows = (await q(
-      "SELECT id, stream_key FROM rooms WHERE status = 'active'",
-    )) as Array<{ id: string; stream_key: string }>;
+      "SELECT id, room_type, stream_key FROM rooms WHERE status = 'active'",
+    )) as Array<{ id: string; room_type: string; stream_key: string }>;
     for (const r of rows) {
-      const key = r.stream_key;
-      // stream_key 就是 MediaMTX 路径名（RTMP 与 WHIP 一致）
+      // 路径口径：normal 房 = stream_key（主播推流路径）；
+      // redirect 房 = od_<roomId>（OnDemandPullService 按需转推的 MediaMTX 路径）
+      const key = r.room_type === "redirect" ? `od_${r.id}` : r.stream_key;
       if (key && !live.has(key)) {
         await q("UPDATE rooms SET status = 'idle' WHERE id = ?", [r.id]);
         this.logger.log(`房间 ${r.id} 推流已断（无路径 ${key}），复位 idle`);

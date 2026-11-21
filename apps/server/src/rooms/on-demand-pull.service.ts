@@ -83,7 +83,9 @@ export class OnDemandPullService implements OnModuleDestroy {
 
     // stderr：DTS 错误（B帧流直拷必报）→ kill 并标记升级转码，观众重试时用转码拉起
     proc.stderr.on("data", (c: Buffer) => {
-      if (!transcode && /Non-monotonous DTS|Invalid DTS/i.test(String(c))) {
+      const errText = String(c);
+      if (errText.trim()) this.logger.warn(`[od:${roomId}] ffmpeg: ${errText.slice(0, 300)}`);
+      if (!transcode && /Non-monotonous DTS|Invalid DTS/i.test(errText)) {
         if (!this.upgraded.has(roomId)) {
           this.upgraded.add(roomId);
           this.logger.warn(`[od:${roomId}] 直拷 DTS 报错，标记升级转码后由本次/下次观众触发重拉`);
@@ -162,6 +164,15 @@ export class OnDemandPullService implements OnModuleDestroy {
     ];
     return spawn(config.ffmpegPath, [...base, ...(transcode ? transcodeOut : out)], {
       stdio: ["ignore", "ignore", "pipe"],
+      // ⚠️ 清掉代理环境变量（.env 的 HTTP_PROXY 被 dotenv 灌入 process.env 并被
+      // spawn 继承）——ffmpeg 的 http 协议会读 http_proxy 走代理：代理软件没运行时
+      // flv 源拉流直接失败（实测 Connection to 127.0.0.1:7897 failed）。
+      // 聚合站/源站的 CDN 直连可达，转推不走代理。
+      env: Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([k]) => !/^(http_proxy|https_proxy|HTTP_PROXY|HTTPS_PROXY|all_proxy|ALL_PROXY)$/i.test(k),
+        ),
+      ),
     });
   }
 
