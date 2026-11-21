@@ -23,6 +23,7 @@ import { API_BASE, ApiError, get, post } from "../lib/api";
 import { giftEmoji } from "../lib/gift-emoji";
 import { getGuestId } from "../lib/guest";
 import { getSocket } from "../lib/socket";
+import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../lib/watch-access";
 
 const REPORT_REASONS = ["违法违规", "色情低俗", "辱骂骚扰", "垃圾广告", "血腥暴力", "其他"];
 
@@ -118,6 +119,8 @@ export default function Room() {
   const [paywall, setPaywall] = useState<PaywallReason | null>(null);
   const [trialLeft, setTrialLeft] = useState<number | null>(null);
   const [vipOpen, setVipOpen] = useState(false);
+  /** vipState 就绪标记：/vip/status 首次返回（或失败）后才启动全站试看计时，避免会员被误拦 */
+  const [vipChecked, setVipChecked] = useState(false);
   // 402 trial_expired 后必须停止心跳，直到购买 VIP 成功（试看计时持久化，重进不重置）
   const heartbeatPausedRef = useRef(false);
   const loadVipStatus = useCallback(() => {
@@ -126,13 +129,39 @@ export default function Room() {
         setVipStatus(s ?? null);
         if (s?.active) heartbeatPausedRef.current = false;
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setVipChecked(true));
   }, []);
 
   const isOwner = user?.id === room?.ownerId;
   const canModerate = isOwner || (!!user && moderatorIds.includes(user.id));
   /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦等互动入口 */
   const viewOnly = room?.roomType === "redirect";
+  /**
+   * 全站试看门禁（本房间一次，刷新页面重新计）：
+   * 非会员/游客进任何直播房（普通 active 房 + redirect 源房）试看 180 秒后弹会员遮罩；
+   * 会员/房主/admin 不受限；付费房不叠加（走服务端按分钟计费链路）。
+   * vipState 缓存 60s：vipStatus 由 /vip/status 拉取（进房一次 + 购买后刷新）。
+   */
+  const siteTrialApplies =
+    !!room && vipChecked && needsSiteTrial(user, room, { active: vipStatus?.active });
+  const [siteTrialLeft, setSiteTrialLeft] = useState(SITE_TRIAL_SECONDS);
+  useEffect(() => {
+    if (!siteTrialApplies) return;
+    setSiteTrialLeft(SITE_TRIAL_SECONDS);
+    const t = setInterval(() => {
+      setSiteTrialLeft((s) => {
+        if (s <= 1) {
+          clearInterval(t);
+          setPaywall((p) => p ?? "site_trial_expired");
+          setTrialLeft(null);
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [siteTrialApplies]);
   // 推流地址：Mux 房间用官方 RTMPS 入口；自建按当前访问域名（MediaMTX :1935）
   const rtmpUrl =
     room?.provider === "mux"
@@ -766,6 +795,9 @@ export default function Room() {
             {room.isPaid === true && (
               <span className="badge badge-warn" style={{ marginLeft: 8 }}>💰 {room.pricePerMinCoins ?? "?"}币/分钟</span>
             )}
+            {!room.isPaid && (
+              <span className="badge" style={{ marginLeft: 8 }}>免费试看 180 秒 · 开通会员畅看</span>
+            )}
           </h2>
           <span className="flex" style={{ gap: 8 }}>
             <span className="muted small">{viewers} 人在看</span>
@@ -853,6 +885,14 @@ export default function Room() {
             >
               <DanmakuLayer messages={messages} visible={danmakuOn && !paywall} />
               <GiftEffectLayer effects={giftFx} />
+              {paywall === "site_trial_expired" && (
+                <Paywall
+                  reason="site_trial_expired"
+                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
+                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
+                  onBuyVip={() => setVipOpen(true)}
+                />
+              )}
               {paywall === "trial_expired" && (
                 <Paywall
                   reason="trial_expired"
@@ -911,6 +951,49 @@ export default function Room() {
                   </span>
                 </div>
               )}
+              {/* 全站试看角标：非会员在所有直播房（含 redirect 源房）内的 180 秒倒计时 */}
+              {siteTrialApplies && siteTrialLeft > 0 && !paywall && trialLeft == null && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 10,
+                    left: 12,
+                    zIndex: 30,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12,
+                    padding: "4px 10px",
+                    borderRadius: 999,
+                    background: "rgba(0,0,0,.6)",
+                    color: "#fff",
+                    pointerEvents: "none",
+                  }}
+                >
+                  免费试看 {Math.floor(siteTrialLeft / 60)}:
+                  {String(siteTrialLeft % 60).padStart(2, "0")}
+                  <span
+                    style={{
+                      width: 80,
+                      height: 4,
+                      borderRadius: 2,
+                      background: "rgba(255,255,255,.25)",
+                      overflow: "hidden",
+                      display: "inline-block",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "block",
+                        height: "100%",
+                        width: `${(siteTrialLeft / SITE_TRIAL_SECONDS) * 100}%`,
+                        background: "#ffd60a",
+                        transition: "width 1s linear",
+                      }}
+                    />
+                  </span>
+                </div>
+              )}
               <LiveEvents
                 redpackets={redpackets}
                 lottery={lottery}
@@ -924,6 +1007,14 @@ export default function Room() {
           ) : (
             <div className="player-wrap" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
               <GiftEffectLayer effects={giftFx} />
+              {paywall === "site_trial_expired" && (
+                <Paywall
+                  reason="site_trial_expired"
+                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
+                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
+                  onBuyVip={() => setVipOpen(true)}
+                />
+              )}
               {paywall === "trial_expired" && (
                 <Paywall
                   reason="trial_expired"
@@ -1091,6 +1182,8 @@ export default function Room() {
             setPaywall(null);
             setTrialLeft(null);
             heartbeatPausedRef.current = false;
+            // 会员生效：全站试看计时不再适用，遮罩随之消失
+            setSiteTrialLeft(0);
             // 购买成功：立即恢复心跳，随后的 interval 循环会因 pausedRef 复位自动续上
             void sendWatchHeartbeat();
           }}

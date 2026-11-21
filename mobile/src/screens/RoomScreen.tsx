@@ -47,6 +47,7 @@ import {
 } from "react-native";
 import WhepPlayer from "../components/WhepPlayer";
 import PaywallOverlay from "../components/PaywallOverlay";
+import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../utils/watch-access";
 
 interface Props {
   roomId: string;
@@ -99,6 +100,10 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const [error, setError] = useState("");
   const [transport, setTransport] = useState<"webrtc" | "hls" | "">("");
   const [vip, setVip] = useState<VipStatus | null>(null);
+  /** vipState 就绪标记：/vip/status 首次返回（或失败）后才启动全站试看计时，避免会员被误拦 */
+  const [vipChecked, setVipChecked] = useState(false);
+  /** 全站试看倒计时（本房间一次，刷新页面重新计）；null = 不适用（会员/房主/admin/付费房） */
+  const [siteTrialLeft, setSiteTrialLeft] = useState<number | null>(null);
   const [paywall, setPaywall] = useState<WatchDenyReason | null>(null);
   const [trialLeft, setTrialLeft] = useState<number | null>(null);
   const [payBusy, setPayBusy] = useState(false);
@@ -165,6 +170,9 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       if (v) setVip(v);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      // vipState 就绪（无论成功/失败）：全站试看计时以此为启动前提
+      setVipChecked(true);
     }
   }, [roomId]);
 
@@ -390,6 +398,35 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     };
   }, []);
 
+  /**
+   * 全站试看门禁（本房间一次，刷新页面重新计）：
+   * 非会员/游客进任何直播房（普通 active 房 + redirect 源房）试看 180 秒后弹会员遮罩；
+   * 会员/房主/admin 不受限；付费房不叠加（走服务端按分钟计费链路）。
+   * vipState 缓存 60s：vip 由 /vip/status 拉取（进房一次 + 购买后刷新）。
+   */
+  const siteTrialApplies =
+    !!room && vipChecked && needsSiteTrial(user, room, { active: vip?.active });
+  useEffect(() => {
+    if (!siteTrialApplies) {
+      setSiteTrialLeft(null);
+      return;
+    }
+    setSiteTrialLeft(SITE_TRIAL_SECONDS);
+    const t = setInterval(() => {
+      setSiteTrialLeft((s) => {
+        if (s == null) return null;
+        if (s <= 1) {
+          clearInterval(t);
+          setPaywall((p) => p ?? "site_trial_expired");
+          setTrialLeft(null);
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [siteTrialApplies]);
+
   const sendDanmaku = async () => {
     const content = text.trim();
     if (!content) return;
@@ -558,6 +595,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       setPaywall(null);
       setPayMsg("");
       setTrialLeft(null);
+      // 会员生效：全站试看计时不再适用，遮罩随之消失
+      setSiteTrialLeft(null);
       resumeHeartbeatRef.current?.();
       void load();
     } catch (e) {
@@ -658,10 +697,18 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
               </Text>
             </View>
           ) : null}
-          {/* 试看倒计时（免费房非会员、服务端返回了剩余/已看秒数时显示） */}
+          {/* 试看倒计时（付费房服务端返回了剩余/已看秒数时显示） */}
           {trialLeft !== null && !paywall ? (
             <View style={styles.trialBadge}>
               <Text style={styles.trialText}>试看 {fmtMMSS(trialLeft)}</Text>
+            </View>
+          ) : null}
+          {/* 全站试看角标：非会员在所有直播房（含 redirect 源房）内的 180 秒倒计时 */}
+          {siteTrialLeft !== null && siteTrialLeft > 0 && !paywall && trialLeft === null ? (
+            <View style={styles.trialBadge}>
+              <Text style={styles.trialText}>
+                免费试看 {fmtMMSS(siteTrialLeft)}
+              </Text>
             </View>
           ) : null}
           {/* 付费墙：覆盖播放器 */}
@@ -687,7 +734,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
               {room.status === "active" ? "🔴 直播中" : "未开播"} · {room.viewerCount ?? 0} 人在看
               {room.isPaid && room.pricePerMinCoins !== undefined
                 ? ` · 💰${room.pricePerMinCoins}币/分钟`
-                : ""}
+                : " · 免费试看 180 秒 · 开通会员畅看"}
               {coins !== null ? ` · 余额 ${coins} 币` : ""}
             </Text>
           </View>

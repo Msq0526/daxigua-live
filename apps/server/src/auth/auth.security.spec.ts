@@ -120,9 +120,11 @@ describe("M5 setupAdmin 跳过邮箱验证", () => {
     svc = new AuthService();
   });
 
-  it("emailVerifyRequired=true 时 setupAdmin 不要求验证码（首装不死锁）", async () => {
-    // needsSetup: adminUserIds 空 + setup_done 未标记 + users 无超管（db.q1 → null）
-    db.q1.mockImplementation(async (sql: string) => {
+  it(
+    "emailVerifyRequired=true 时 setupAdmin 不要求验证码（首装不死锁）",
+    async () => {
+      // needsSetup: adminUserIds 空 + setup_done 未标记 + users 无超管（db.q1 → null）
+      db.q1.mockImplementation(async (sql: string) => {
       if (String(sql).includes("COUNT(*) AS n FROM users")) return { n: 0 };
       if (String(sql).includes("FROM users WHERE username")) return null; // 用户名未占用
       if (String(sql).includes("verify_codes")) return null;
@@ -175,7 +177,8 @@ describe("M5 setupAdmin 跳过邮箱验证", () => {
     // 验证码校验未触发：没有任何 verify_codes 查询被用于校验流程
     const verifyQueries = db.q1.mock.calls.filter(([s]) => String(s).includes("verify_codes"));
     expect(verifyQueries).toHaveLength(0);
-  });
+    // 并发跑时该用例含真实 bcrypt 计算（≈5s），放宽超时防全局 5s 误报
+  }, 20_000);
 
   it("系统已完成初始化 → setupAdmin 拒绝（403）", async () => {
     redisStore.m.set("system:setup_done", "1");

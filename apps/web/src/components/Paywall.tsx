@@ -1,12 +1,16 @@
 import { useNavigate } from "react-router-dom";
 
-export type PaywallReason = "trial_expired" | "insufficient_balance";
+export type PaywallReason = "trial_expired" | "insufficient_balance" | "site_trial_expired";
+
+/** 付费墙触发场景：付费房服务端 402 / 全站试看到期（前端本地计时） */
+export type PaywallScenario = "paid_room" | "site_trial";
 
 /**
  * 全屏付费墙：作为 Player 的 children 渲染，绝对定位盖在播放器画面上。
- * 两种文案：
- * - trial_expired：试看结束 → 引导开通会员（VIP 不豁免付费房）
+ * 三种文案：
+ * - trial_expired：付费房试看结束 → 引导开通会员（VIP 不豁免付费房）
  * - insufficient_balance：付费房按分钟扣费但余额不足 → 引导去充值
+ * - site_trial_expired：全站直播试看 180 秒到期（含 redirect 源房）→ 开通会员畅看全部直播
  */
 export default function Paywall({
   reason,
@@ -25,6 +29,7 @@ export default function Paywall({
 }) {
   const navigate = useNavigate();
   const insufficient = reason === "insufficient_balance";
+  const siteTrial = reason === "site_trial_expired";
 
   return (
     <div
@@ -51,7 +56,7 @@ export default function Paywall({
           gap: 14,
         }}
       >
-        <div style={{ fontSize: 44 }}>{insufficient ? "⚠️" : "⏳"}</div>
+        <div style={{ fontSize: 44 }}>{insufficient ? "⚠️" : siteTrial ? "🎬" : "⏳"}</div>
         {insufficient ? (
           <>
             <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#fff" }}>
@@ -70,6 +75,29 @@ export default function Paywall({
                 onClick={() => navigate("/live-list")}
               >
                 离开
+              </button>
+            </div>
+          </>
+        ) : siteTrial ? (
+          <>
+            <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#fff" }}>
+              免费试看已结束，开通会员畅看全部直播
+            </p>
+            {vipPriceCoins != null && (
+              <p style={{ margin: 0, fontSize: 13, color: "rgba(255,255,255,.65)" }}>
+                会员 {vipPriceCoins} 币 / {vipDurationHours} 小时，有效期内畅看全部直播间
+              </p>
+            )}
+            <div style={{ display: "flex", gap: 10 }}>
+              <button className="btn btn-primary" onClick={onBuyVip}>
+                开通会员{vipPriceCoins != null ? `（${vipPriceCoins}币/${vipDurationHours}小时）` : ""}
+              </button>
+              <button
+                className="btn btn-ghost"
+                style={{ color: "rgba(255,255,255,.8)" }}
+                onClick={() => navigate("/live-list")}
+              >
+                离开直播间
               </button>
             </div>
           </>

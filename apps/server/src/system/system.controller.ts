@@ -1,6 +1,24 @@
 import { Controller, Get } from "@nestjs/common";
+import { createHash } from "crypto";
+import { readFileSync, existsSync, statSync } from "fs";
+import path from "path";
 import { DEFAULT_CATEGORIES } from "../common/config-store";
 import { SystemService } from "./system.service";
+
+/** 前端构建版本：取 web dist 的 index.html 内容哈希（每次构建必变，无需额外注入） */
+function computeWebVersion(): string {
+  const p = path.resolve(__dirname, "../../../web/dist/index.html");
+  try {
+    if (existsSync(p)) {
+      return createHash("sha256").update(readFileSync(p)).digest("hex").slice(0, 16);
+    }
+  } catch {
+    /* fallthrough */
+  }
+  return statSync(__dirname).mtimeMs.toString(36); // 兜底：server 构建时间
+}
+
+const WEB_VERSION = computeWebVersion();
 
 /** categories 允许存字符串或 JSON 数组，解析失败回退预定义分区 */
 function parseCategories(raw: unknown): string[] {
@@ -22,6 +40,12 @@ function parseCategories(raw: unknown): string[] {
 @Controller("system")
 export class SystemController {
   constructor(private readonly system: SystemService) {}
+
+  /** 前端构建版本（公开）：旧页面每 60s 轮询，值变化即提示用户刷新（防旧页面按钮失效） */
+  @Get("version")
+  getVersion() {
+    return { version: WEB_VERSION };
+  }
 
   @Get("features")
   getFeatures() {

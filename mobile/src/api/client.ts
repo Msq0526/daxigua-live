@@ -562,7 +562,12 @@ export const vodApi = {
 };
 
 export type WatchMode = "owner" | "vip" | "trial" | "paid";
-export type WatchDenyReason = "trial_expired" | "insufficient_balance";
+/**
+ * 观看拦停原因：
+ * - trial_expired / insufficient_balance：服务端 /watch/heartbeat 402（付费房链路）
+ * - site_trial_expired：全站试看 180 秒到期（前端本地计时，非服务端下发）
+ */
+export type WatchDenyReason = "trial_expired" | "insufficient_balance" | "site_trial_expired";
 
 export interface WatchHeartbeatOk {
   code: 0;
