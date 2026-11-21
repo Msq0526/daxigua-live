@@ -130,6 +130,7 @@ cd android && ./gradlew assembleRelease
 
 | 文档 | 内容 |
 |---|---|
+| [docs/部署指南-从0到1.md](docs/部署指南-从0到1.md) | **新环境从零部署全栈 + 聚合站监控 24h 无人值守（Win/Linux）** |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | 生产部署（nginx MIME、APK 分发、MediaMTX 安装） |
 | [docs/API.md](docs/API.md) | 全量接口（16 controllers / 130+ routes） |
 | [docs/支付网关架构.md](docs/支付网关架构.md) | 支付回调验签 / 幂等入账 / 异常场景时序 |
