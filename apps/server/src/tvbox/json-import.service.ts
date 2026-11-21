@@ -112,7 +112,7 @@ function parseIptvResults(root: Record<string, unknown>): { name: string; url: s
  */
 function parseStreamsResults(
   streamsRoot: Record<string, unknown>,
-  results: Record<string, unknown>,
+  results: Record<string, unknown> | null,
 ): { name: string; url: string }[] {
   // platforms code → 显示名（stream.platform 为空值时按 code 回查）
   const platformNames = new Map<string, string>();
@@ -130,8 +130,11 @@ function parseStreamsResults(
     if (!isPlainObj(s)) continue;
     const url = typeof s.address === "string" ? s.address.trim() : "";
     if (!url || !/^https?:\/\//i.test(url) || seenUrls.has(url)) continue;
-    const r = results[url];
-    if (!isPlainObj(r) || !isAliveStreams(r)) continue;
+    // results 为 null（单传 streams.json 的放宽模式）：全部视为候选，交给预检验活
+    if (results) {
+      const r = results[url];
+      if (!isPlainObj(r) || !isAliveStreams(r)) continue;
+    }
     const rawTitle =
       typeof s.title === "string" && s.title.trim()
         ? s.title.trim()
@@ -204,9 +207,14 @@ export function parseLivecheckJson(mainText: string, companionText?: string): Li
       results = main; // 单文件合并变体：streams 数组 + url→results 键值并存
     }
     if (!results) {
-      throw new BadRequestException(
-        "streams.json 必须连同测活 results.json 一起上传（第二个文件字段 results）",
-      );
+      // 放宽（用户实测反馈）：只传 streams.json 也允许导入——没有测活表就把全部流
+      // 当候选交给导入管道的预检（probePlayable）逐条验活，死的自然被 skipped。
+      // 无 results 记录时 isAliveStreams 视为死链的规则只在「有 results 表」时生效。
+      return {
+        format: "streams_full",
+        channels: parseStreamsResults(main, null),
+        allCandidate: true,
+      } as LivecheckParseResult;
     }
     return { format: "streams_full", channels: parseStreamsResults(main, results) };
   }

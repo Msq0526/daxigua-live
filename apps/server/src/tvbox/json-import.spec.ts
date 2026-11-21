@@ -223,12 +223,15 @@ describe("parseLivecheckJson：格式探测与存活过滤（纯函数）", () =
     );
   });
 
-  it("streams.json 缺成对 results → 400 提示成对上传", () => {
+  it("streams.json 单传（无 results）→ 放宽为全部候选走预检（不再 400）", () => {
     const streams = JSON.stringify({
       platforms: [],
       streams: [{ title: "t", address: "http://x.example.com/a.flv" }],
     });
-    expect(() => parseLivecheckJson(streams)).toThrow(/一起上传/);
+    const r = parseLivecheckJson(streams);
+    expect(r.format).toBe("streams_full");
+    expect(r.channels).toHaveLength(1);
+    expect(r.channels[0].url).toBe("http://x.example.com/a.flv");
   });
 });
 
