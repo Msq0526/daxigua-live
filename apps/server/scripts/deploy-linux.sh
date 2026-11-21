@@ -134,6 +134,52 @@ systemctl enable --now mediamtx daxigua-server
 bash "$PROJECT_DIR/apps/server/scripts/install-sync-linux.sh" 2>/dev/null || \
   echo "   ⚠️ 同步机器人安装未完成（可后补：bash apps/server/scripts/install-sync-linux.sh）"
 
+echo "── 6.5 域名 / HTTPS（可选，回车跳过）────────"
+ask CONFIG_DOMAIN "配置域名和 HTTPS？输入域名（需已 A 记录解析到本机）: " ""
+if [ -n "$CONFIG_DOMAIN" ]; then
+  PUB_IP=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "未知")
+  echo "   本机公网 IP: $PUB_IP —— 请确认 ${CONFIG_DOMAIN} 的 A 记录已指向它"
+  apt-get install -y nginx certbot python3-certbot-nginx
+  # nginx 反代（80 先行，certbot 稍后自动升级 HTTPS）
+  NGINX_CONF=$(cat <<NGXEOF
+server {
+    listen 80;
+    server_name ${CONFIG_DOMAIN};
+    client_max_body_size 30m;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGXEOF
+)
+  echo "$NGINX_CONF" > /etc/nginx/sites-available/daxigua
+  ln -sf /etc/nginx/sites-available/daxigua /etc/nginx/sites-enabled/daxigua
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t && systemctl reload nginx
+  # HTTPS 证书（Let's Encrypt 自动续期；通知邮箱可选）
+  ask CERT_EMAIL "Let's Encrypt 通知邮箱（回车跳过）: " ""
+  if [ -n "$CERT_EMAIL" ]; then
+    certbot --nginx -d "$CONFIG_DOMAIN" -m "$CERT_EMAIL" --agree-tos --non-interactive
+  else
+    certbot --nginx -d "$CONFIG_DOMAIN" --register-unsafely-without-email --agree-tos --non-interactive
+  fi
+  # 站点对外地址写入 .env（支付回调/播放地址基于此生成；后台 Redis 配置优先于此兜底）
+  grep -q "APP_BASE_URL" .env || echo "APP_BASE_URL=https://${CONFIG_DOMAIN}" >> .env
+  systemctl restart daxigua-server
+  # 防火墙（只留必要端口）
+  if command -v ufw >/dev/null; then
+    ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 1935/tcp
+    ufw --force enable
+    echo "   防火墙已启用：22/80/443/1935（其余端口不对公网开放）"
+  fi
+  echo "   ✅ https://${CONFIG_DOMAIN} 就绪（证书自动续期）"
+else
+  echo "   跳过域名/HTTPS（后续可按 docs/部署指南-快速命令版.md 第 6 步手动配置）"
+fi
+
 echo "── 7/7 验收 ─────────────────────────────────"
 sleep 5
 curl -s "http://127.0.0.1:3000/api/health" | head -c 120 || echo "health 未就绪（等服务 30s 后重试）"
@@ -143,9 +189,9 @@ systemctl --no-pager status daxigua-server mediamtx suancaihu-sync 2>/dev/null |
 cat <<EOF
 
 ✅ 部署完成
-  平台：   http://$(hostname -I | awk '{print $1}'):3000   （浏览器打开 → 创建管理员）
+  平台：   ${CONFIG_DOMAIN:+https://${CONFIG_DOMAIN}}${CONFIG_DOMAIN:-http://$(hostname -I | awk '{print $1}'):3000}   （浏览器打开 → 创建管理员）
   日志：   journalctl -u daxigua-server -f
            journalctl -u suancaihu-sync -f
-  后续：   nginx + certbot 上域名/HTTPS（见 docs/部署指南-快速命令版.md 第 6 步）
+  后续：   APK 发布（mobile/scripts/build-apk 脚本）→ apps/web/public/downloads/
            APK 构建见 mobile/scripts/build-apk.ps1（Windows）或 build-apk.sh
 EOF
