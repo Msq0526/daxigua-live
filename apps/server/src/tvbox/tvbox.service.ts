@@ -49,6 +49,14 @@ export interface TvboxUrls {
   configUrl: string;
 }
 
+/** 订阅摄入公共返回结构（订阅行 + 三计数 + 建房明细） */
+export type TvboxIngestResult = TvboxSub & {
+  imported: number;
+  skipped: number;
+  duplicated: number;
+  rooms: { id: string; title: string; status: string }[];
+};
+
 /**
  * 频道名单行转义：TVBox TXT 格式按逗号切分「名称,地址」，
  * 房间名里的半角/全角逗号都会破坏解析，统一替换为 ·；换行符压成空格。
@@ -207,14 +215,7 @@ export class TvboxService {
   async ingestSub(
     userId: string,
     input: { name: string; subUrl: string; tagIds?: string[] },
-  ): Promise<
-    TvboxSub & {
-      imported: number;
-      skipped: number;
-      duplicated: number;
-      rooms: { id: string; title: string; status: string }[];
-    }
-  > {
+  ): Promise<TvboxIngestResult> {
     const name = (input.name ?? "").trim();
     if (!name || name.length > 128) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "请填写订阅名称（≤128 字）");
@@ -234,19 +235,50 @@ export class TvboxService {
     if (channels.length === 0) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "订阅内容解析不出任何频道（支持 TXT/M3U/config.json）");
     }
+    return this.ingestChannels(userId, {
+      name,
+      subUrl,
+      channels,
+      tagIds: input.tagIds,
+      probeTimeoutMs: 8000,
+    });
+  }
+
+  /**
+   * 订阅摄入公共管道（URL 订阅 ingestSub 与本地 JSON 导入 json-import.service 共用）：
+   * 逐条**先预检**（并发窗口 8，不可达跳过不入库）→ 跨订阅**去重**
+   * （归一名+地址，重复频道不建新房）→ 批量创建 room_type=redirect 房间
+   * （归影视区 + 绑定所选标签）→ 登记订阅与映射。
+   * 返回 { imported, skipped, duplicated, rooms }：
+   * imported=入库频道数，skipped=预检不可达跳过数，duplicated=重复去重合并数
+   * （同名同址跳过 + 同名不同址保留先入）。
+   */
+  async ingestChannels(
+    userId: string,
+    input: {
+      name: string;
+      subUrl: string;
+      channels: { name: string; url: string }[];
+      tagIds?: string[];
+      probeTimeoutMs?: number;
+    },
+  ): Promise<TvboxIngestResult> {
+    const name = input.name;
+    const subUrl = input.subUrl;
 
     // 逐条预检（并发窗口 8，防大订阅几十条并发探测打爆源站）；
     // 不可达频道直接跳过不入库（用户拍板：死链不进库，导入统计里如实汇报）
-    const candidates = channels.slice(0, 500).filter((ch) => ch.url);
+    const candidates = input.channels.slice(0, 500).filter((ch) => ch.url);
     const importedChans: { name: string; url: string }[] = [];
     let skipped = 0;
     const CONC = 8;
+    const probeTimeoutMs = input.probeTimeoutMs ?? 8000;
     for (let i = 0; i < candidates.length; i += CONC) {
       const batch = candidates.slice(i, i + CONC);
       const results = await Promise.all(
         batch.map(async (ch) => ({
           ch,
-          ok: await probePlayable(ch.url, 8000).catch(() => false),
+          ok: await probePlayable(ch.url, probeTimeoutMs).catch(() => false),
         })),
       );
       for (const r of results) {

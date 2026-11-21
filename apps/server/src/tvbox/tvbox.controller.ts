@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Post, Query, Req, Res, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Post, Query, Req, Res, UploadedFile, UploadedFiles, UseGuards, UseInterceptors } from "@nestjs/common";
+import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
@@ -12,6 +13,10 @@ import {
   TVBOX_GROUP,
   TvboxService,
 } from "./tvbox.service";
+import { JsonImportService } from "./json-import.service";
+
+/** 本地 JSON 导入上传限制：内存存储 20MB（测活 results.json 实测 <2MB，留余量） */
+const JSON_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 2 };
 
 /** 三个直播源接口共用的响应头：纯文本 + 允许任意壳跨域拉取 */
 function tvboxHeaders(res: Response): void {
@@ -33,7 +38,10 @@ function tvboxHeaders(res: Response): void {
  */
 @Controller("tvbox")
 export class TvboxController {
-  constructor(private readonly tvbox: TvboxService) {}
+  constructor(
+    private readonly tvbox: TvboxService,
+    private readonly jsonImport: JsonImportService,
+  ) {}
 
   private async render(
     req: Request,
@@ -139,6 +147,50 @@ export class TvboxController {
   @UseGuards(RequireAdminGuard)
   listSubs() {
     return this.tvbox.listSubs();
+  }
+
+  /**
+   * 从本地 JSON 文件导入（直播源测活脚本输出）：
+   * multipart/form-data ——
+   *   file（必填）：results.json 或 streams.json；
+   *   results（选填）：streams.json 成对的测活 results.json；
+   *   name（选填）：订阅名，缺省取文件名去 .json；
+   *   tagIds（选填）：可重复的 tagIds 字符串字段。
+   * 自动探测格式 A（IPTV results.json）/ B（streams+results 成对或仅 results），
+   * 解析存活源后走与 POST /subs 相同的导入管道（预检 5s/并发 8 → 去重 → 建房+绑标签）。
+   */
+  @Post("import-json")
+  @UseGuards(RequireAdminGuard)
+  @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 1 }, { name: "results", maxCount: 1 }], { limits: JSON_IMPORT_LIMITS }))
+  async importJson(
+    @Req() req: AuthedRequest,
+    @Body() body: { name?: string; tagIds?: string[] | string },
+    @UploadedFiles() files?: { file?: Express.Multer.File[]; results?: Express.Multer.File[] },
+  ) {
+    const file = files?.file?.[0];
+    const resultsFile = files?.results?.[0];
+    // tagIds 兼容 multipart 重复字段（["a","b"]）与逗号分隔单字段（"a,b"）两种提交形态
+    let tagIds: string[] | undefined;
+    if (Array.isArray(body?.tagIds)) {
+      tagIds = body.tagIds.map((t) => String(t ?? "").trim()).filter(Boolean);
+    } else if (typeof body?.tagIds === "string" && body.tagIds.trim()) {
+      tagIds = body.tagIds.split(",").map((t) => t.trim()).filter(Boolean);
+    }
+    const result = await this.jsonImport.importJson(req.user!.sub, {
+      file,
+      resultsFile,
+      name: typeof body?.name === "string" ? body.name : undefined,
+      tagIds,
+    });
+    await writeAdminAuditLog("tvbox.sub_import_json", req.user!.sub, {
+      name: result.name,
+      format: result.format,
+      channels: result.channelCount,
+      imported: result.imported,
+      skipped: result.skipped,
+      duplicated: result.duplicated,
+    });
+    return result;
   }
 
   /** 删除订阅：连同其生成的 redirect 房间一起删 */

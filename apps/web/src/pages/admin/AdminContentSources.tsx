@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../../components/Modal";
 import BiliImportPanel from "../../components/BiliImportPanel";
 import DouyinManualPanel from "../../components/DouyinManualPanel";
 import TagPicker, { fetchAdminTags, tagNamesOf, type TagRow } from "../../components/TagPicker";
-import { ApiError, del, get, post, put } from "../../lib/api";
+import { ApiError, del, get, post, put, uploadJsonImport } from "../../lib/api";
 
 /**
  * 内容源管理（合并页）：🔗 直链内容（影视点播 + 外部直播源 合并）/ 🤖 TVBox 订阅 两 tab。
@@ -696,6 +696,72 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
 
 /* ---------------- tab b) TVBox 订阅源 ---------------- */
 
+/** 添加订阅弹窗的两种导入方式 */
+type TvboxImportMode = "url" | "json";
+
+/** 20MB 上限，与后端 import-json 校验一致 */
+const TVBOX_JSON_MAX_BYTES = 20 * 1024 * 1024;
+
+/** 前端轻校验结果：选中文件后 json.parse 一次 + 顶层结构预判 */
+interface JsonProbeResult {
+  ok: boolean;
+  hint: string;
+}
+
+/** json.parse 一次并预判顶层结构（纯函数，便于测试） */
+function probeTvboxJson(text: string): JsonProbeResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, hint: "不是合法的 JSON 文件，请检查文件内容（应为测活脚本输出的 results.json / streams.json）" };
+  }
+  if (Array.isArray(parsed)) {
+    const n = parsed.length;
+    return {
+      ok: n > 0,
+      hint: n > 0 ? `检测到 IPTV 测活结果：${n} 条 URL` : "JSON 数组为空，没有可导入的 URL",
+    };
+  }
+  if (parsed && typeof parsed === "object") {
+    const o = parsed as Record<string, unknown>;
+    if (Array.isArray(o.streams)) {
+      const n = (o.streams as unknown[]).length;
+      return {
+        ok: n > 0,
+        hint: `检测到平台测活结果：${n} 条流（streams）`,
+      };
+    }
+    if (Array.isArray(o.results)) {
+      const n = (o.results as unknown[]).length;
+      return {
+        ok: n > 0,
+        hint: `检测到 IPTV 测活结果：${n} 条 URL（results）`,
+      };
+    }
+    return {
+      ok: false,
+      hint: "JSON 合法，但未识别出已知结构（需要顶层数组，或包含 streams / results 数组的对象）",
+    };
+  }
+  return { ok: false, hint: "JSON 顶层既不是数组也不是对象，无法识别测活结果结构" };
+}
+
+/**
+ * multipart 组包：file + name + tagIds（同时给逗号合并与重复字段两种形态，后端任选其一解析）。
+ * 上传走 lib 的 uploadJsonImport（XHR，带上传进度；Content-Type 由浏览器自动生成 boundary）。
+ */
+function buildJsonImportForm(file: File, name: string, tagIds: string[]): FormData {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("name", name);
+  if (tagIds.length > 0) {
+    fd.append("tagIds", tagIds.join(","));
+    for (const id of tagIds) fd.append("tagIds", id);
+  }
+  return fd;
+}
+
 interface TvboxSubRow {
   id: string;
   name: string;
@@ -716,6 +782,13 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
   const [tagIds, setTagIds] = useState<string[]>([]);
   const [formErr, setFormErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // 「📁 本地 JSON 导入」模式状态（与「📡 订阅地址」共用 name/tagIds/submitting）
+  const [importMode, setImportMode] = useState<TvboxImportMode>("url");
+  const [jsonFile, setJsonFile] = useState<File | null>(null);
+  const [jsonProbe, setJsonProbe] = useState<JsonProbeResult | null>(null);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [jsonDragging, setJsonDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   // 批量勾选删除
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
@@ -743,7 +816,44 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
     setSubUrl("");
     setTagIds([]);
     setFormErr("");
+    setImportMode("url");
+    setJsonFile(null);
+    setJsonProbe(null);
+    setUploadPct(null);
     setModalOpen(true);
+  };
+
+  /** 「📁 本地 JSON 导入」：选择文件后先前端轻校验（json.parse + 结构预判） */
+  const onPickJsonFile = (file: File | undefined | null) => {
+    if (!file) return;
+    if (file.size > TVBOX_JSON_MAX_BYTES) {
+      setJsonFile(null);
+      setJsonProbe(null);
+      setFormErr(`文件太大（${(file.size / 1024 / 1024).toFixed(1)} MB），JSON 文件需 ≤ 20MB`);
+      return;
+    }
+    file.text().then(
+      (text) => {
+        const probe = probeTvboxJson(text);
+        setJsonFile(file);
+        setJsonProbe(probe);
+        if (!probe.ok) setFormErr(probe.hint);
+        else setFormErr("");
+      },
+      () => {
+        setJsonFile(null);
+        setJsonProbe(null);
+        setFormErr("读取文件失败，请重试");
+      },
+    );
+  };
+
+  /** 拖拽区 drop */
+  const onJsonDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setJsonDragging(false);
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) onPickJsonFile(f);
   };
 
   const submit = async () => {
@@ -752,33 +862,74 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
       setFormErr("请填写订阅名称");
       return;
     }
-    if (!/^https?:\/\//i.test(subUrl.trim())) {
-      setFormErr("订阅地址需以 http(s):// 开头");
-      return;
+    if (importMode === "url") {
+      if (!/^https?:\/\//i.test(subUrl.trim())) {
+        setFormErr("订阅地址需以 http(s):// 开头");
+        return;
+      }
+    } else {
+      if (!jsonFile) {
+        setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json）");
+        return;
+      }
+      if (jsonProbe && !jsonProbe.ok) {
+        setFormErr(jsonProbe.hint);
+        return;
+      }
     }
     setSubmitting(true);
     setFormErr("");
+    setUploadPct(0);
     try {
-      const r = await post<{
-        channelCount: number;
-        imported: number;
-        skipped: number;
-        duplicated: number;
-      }>("/tvbox/subs", {
-        name: name.trim(),
-        subUrl: subUrl.trim(),
-        tagIds,
-      });
-      const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
-      const dupNote =
-        r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
-      flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
-      setModalOpen(false);
-      reload();
+      if (importMode === "url") {
+        const r = await post<{
+          channelCount: number;
+          imported: number;
+          skipped: number;
+          duplicated: number;
+        }>("/tvbox/subs", {
+          name: name.trim(),
+          subUrl: subUrl.trim(),
+          tagIds,
+        });
+        const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
+        const dupNote =
+          r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
+        flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
+        setModalOpen(false);
+        reload();
+      } else {
+        if (!jsonFile) {
+          // 前置校验已拦截，此处仅兜底类型窄化
+          setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json）");
+          return;
+        }
+        const r = await uploadJsonImport(
+          "/tvbox/import-json",
+          buildJsonImportForm(jsonFile, name.trim(), tagIds),
+          (pct) => {
+            setUploadPct(pct);
+          },
+        );
+        if (r && typeof r.taskId === "string" && r.taskId) {
+          // 异步任务：与后端 import 协议一致——立即提示已提交，进度由服务端后台跑
+          flash(`文件已上传，导入任务已提交（task ${r.taskId.slice(0, 8)}…），完成后频道将出现在列表`);
+        } else {
+          const imported = r && typeof r.imported === "number" ? r.imported : 0;
+          const skipped = r && typeof r.skipped === "number" ? r.skipped : 0;
+          const duplicated = r && typeof r.duplicated === "number" ? r.duplicated : 0;
+          const skippedNote = skipped > 0 ? `，跳过 ${skipped} 条不可达` : "";
+          const dupNote = duplicated > 0 ? `，去重合并 ${duplicated} 条重复频道` : "";
+          flash(`导入成功：导入 ${imported} 条${skippedNote}${dupNote}`);
+        }
+        setModalOpen(false);
+        reload();
+      }
     } catch (e) {
       setFormErr(friendlyError(e));
     } finally {
       setSubmitting(false);
+      setUploadPct(null);
     }
   };
 
@@ -850,6 +1001,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         <span className="small">
           填 TVBox 订阅地址，服务端自动拉取解析（TXT / M3U / config.json 自动识别），
           每条频道<strong>自动创建一个直播间</strong>归入影视区；删除订阅时其生成的直播间一并删除。
+          📁 也可上传本地测活结果 JSON（支持直播源测活脚本输出的 results.json / streams.json），自动导入存活源。
         </span>
       </div>
 
@@ -942,6 +1094,36 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
       {modalOpen && (
         <Modal title="添加 TVBox 订阅源" onClose={() => setModalOpen(false)} width={480}>
           {formErr && <div className="alert alert-error">{formErr}</div>}
+
+          {/* 导入方式切换：📡 订阅地址 / 📁 本地 JSON 导入 */}
+          <div className="field">
+            <label>导入方式</label>
+            <div className="flex" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className={importMode === "url" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                disabled={submitting}
+                onClick={() => {
+                  setImportMode("url");
+                  setFormErr("");
+                }}
+              >
+                📡 订阅地址
+              </button>
+              <button
+                type="button"
+                className={importMode === "json" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                disabled={submitting}
+                onClick={() => {
+                  setImportMode("json");
+                  setFormErr("");
+                }}
+              >
+                📁 本地 JSON 导入
+              </button>
+            </div>
+          </div>
+
           <div className="field">
             <label>订阅名称 *</label>
             <input
@@ -952,16 +1134,76 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
               onChange={(e) => setName(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
-            <input
-              className="input"
-              value={subUrl}
-              maxLength={512}
-              placeholder="例如 https://example.com/live.txt"
-              onChange={(e) => setSubUrl(e.target.value)}
-            />
-          </div>
+
+          {importMode === "url" ? (
+            <div className="field">
+              <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
+              <input
+                className="input"
+                value={subUrl}
+                maxLength={512}
+                placeholder="例如 https://example.com/live.txt"
+                onChange={(e) => setSubUrl(e.target.value)}
+              />
+            </div>
+          ) : (
+            <div className="field">
+              <label>测活结果 JSON 文件 *（results.json / streams.json，≤20MB）</label>
+              <div
+                style={{
+                  border: `1px dashed ${jsonDragging ? "var(--accent)" : "var(--border)"}`,
+                  borderRadius: 10,
+                  padding: "18px 14px",
+                  textAlign: "center",
+                  background: jsonDragging ? "rgba(127,127,127,.12)" : "transparent",
+                  cursor: submitting ? "not-allowed" : "pointer",
+                }}
+                onClick={() => {
+                  if (!submitting) fileInputRef.current?.click();
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!submitting) setJsonDragging(true);
+                }}
+                onDragLeave={() => setJsonDragging(false)}
+                onDrop={onJsonDrop}
+              >
+                {jsonFile ? (
+                  <>
+                    <div style={{ fontSize: 22, marginBottom: 4 }}>📄 {jsonFile.name}</div>
+                    <div className="muted small">{(jsonFile.size / 1024).toFixed(1)} KB · 点击可重新选择</div>
+                    {jsonProbe && (
+                      <div className="small" style={{ marginTop: 8 }}>
+                        {jsonProbe.hint}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 22 }}>📁</div>
+                    <div className="small" style={{ marginTop: 4 }}>
+                      点击选择或拖拽 JSON 文件到此处
+                    </div>
+                    <div className="muted small" style={{ marginTop: 2 }}>
+                      支持直播源测活脚本输出的 results.json / streams.json
+                    </div>
+                  </>
+                )}
+              </div>
+              {/* 原生 file input：accept 限定 .json；点击拖拽区触发 */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                style={{ display: "none" }}
+                disabled={submitting}
+                onChange={(e) => {
+                  onPickJsonFile(e.target.files && e.target.files[0]);
+                  e.target.value = "";
+                }}
+              />
+            </div>
+          )}
 
           {/* 所属标签：导入的频道批量绑标签（可多选可不选） */}
           <div className="field">
@@ -969,19 +1211,55 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
             <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} onTagsChanged={onTagsChanged} />
           </div>
 
-          <p className="muted small" style={{ margin: "0 0 14px" }}>
-            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
-            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），大订阅（数百频道）全程约 2-3 分钟，
-            <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重（同一频道多个源只保留先导入的），
-            导入完成后提示「导入 N 条 / 跳过 M 条不可达 / 去重合并 D 条重复频道」。
-          </p>
+          {importMode === "url" ? (
+            <p className="muted small" style={{ margin: "0 0 14px" }}>
+              提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
+              解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），大订阅（数百频道）全程约 2-3 分钟，
+              <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重（同一频道多个源只保留先导入的），
+              导入完成后提示「导入 N 条 / 跳过 M 条不可达 / 去重合并 D 条重复频道」。
+            </p>
+          ) : (
+            <p className="muted small" style={{ margin: "0 0 14px" }}>
+              上传本地测活结果 JSON（直播源测活脚本输出的 results.json / streams.json），服务端解析后
+              <strong>自动导入其中已存活的直播源</strong>；与其他频道重复的自动去重，无效条目跳过不入库。
+            </p>
+          )}
+
+          {/* 上传进度条（仅 JSON 模式、XHR 上传期间显示） */}
+          {importMode === "json" && uploadPct !== null && (
+            <div className="field">
+              <div className="flex between small" style={{ marginBottom: 4 }}>
+                <span>上传中…</span>
+                <span className="muted">{uploadPct}%</span>
+              </div>
+              <div style={{ height: 8, borderRadius: 4, background: "rgba(127,127,127,.25)", overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${Math.max(2, uploadPct)}%`,
+                    height: "100%",
+                    background: "var(--accent)",
+                    transition: "width .2s ease",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="flex" style={{ gap: 10 }}>
             <button
               className="btn btn-primary"
               disabled={submitting}
               onClick={() => void submit()}
             >
-              {submitting ? "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）" : "添加订阅"}
+              {submitting
+                ? importMode === "json"
+                  ? typeof uploadPct === "number"
+                    ? `上传中 ${uploadPct}%…`
+                    : "解析导入中，请勿关闭…"
+                  : "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）"
+                : importMode === "json"
+                  ? "开始导入"
+                  : "添加订阅"}
             </button>
             <button className="btn" onClick={() => setModalOpen(false)}>
               取消

@@ -64,3 +64,50 @@ export function put<T = unknown>(path: string, data?: unknown): Promise<T> {
     body: JSON.stringify(data ?? {}),
   });
 }
+
+/** import-json 接口的同步/异步两种返回形态 */
+export interface JsonImportResult {
+  imported?: number;
+  skipped?: number;
+  duplicated?: number;
+  taskId?: string;
+}
+
+/**
+ * multipart 上传（FormData）：不要手动设 Content-Type，让浏览器自动带上 boundary。
+ * api() 默认 JSON 头，这里单独走 XHR（fetch 拿不到上传进度）：cookie 同源带上，
+ * onProgress 上传期间回报 0-100，上传结束（进入服务端处理）回报 null。
+ */
+export async function uploadJsonImport(
+  path: string,
+  form: FormData,
+  onProgress?: (pct: number | null) => void,
+): Promise<JsonImportResult> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE}/api${path}`);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (ev) => {
+      if (onProgress && ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+    xhr.upload.onload = () => onProgress?.(null);
+    xhr.onload = () => {
+      let body: { code?: number; message?: string; data?: JsonImportResult };
+      try {
+        body = JSON.parse(xhr.responseText) as { code?: number; message?: string; data?: JsonImportResult };
+      } catch {
+        reject(new ApiError(xhr.status, "网络错误"));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || (body.code !== undefined && body.code !== 0)) {
+        reject(new ApiError(body.code ?? xhr.status, body.message ?? "请求失败"));
+        return;
+      }
+      resolve(body.data ?? {});
+    };
+    xhr.onerror = () => reject(new ApiError(0, "网络错误"));
+    xhr.send(form);
+  });
+}
