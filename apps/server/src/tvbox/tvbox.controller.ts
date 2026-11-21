@@ -161,13 +161,13 @@ export class TvboxController {
    */
   @Post("import-json")
   @UseGuards(RequireAdminGuard)
-  @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 1 }, { name: "results", maxCount: 1 }], { limits: JSON_IMPORT_LIMITS }))
+  @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 4 }, { name: "results", maxCount: 1 }], { limits: JSON_IMPORT_LIMITS }))
   async importJson(
     @Req() req: AuthedRequest,
     @Body() body: { name?: string; tagIds?: string[] | string },
     @UploadedFiles() files?: { file?: Express.Multer.File[]; results?: Express.Multer.File[] },
   ) {
-    const file = files?.file?.[0];
+    const [file, ...extraFiles] = files?.file ?? [];
     const resultsFile = files?.results?.[0];
     // tagIds 兼容 multipart 重复字段（["a","b"]）与逗号分隔单字段（"a,b"）两种提交形态
     let tagIds: string[] | undefined;
@@ -178,6 +178,7 @@ export class TvboxController {
     }
     const result = await this.jsonImport.importJson(req.user!.sub, {
       file,
+      extraFiles,
       resultsFile,
       name: typeof body?.name === "string" ? body.name : undefined,
       tagIds,

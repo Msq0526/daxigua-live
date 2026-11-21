@@ -706,6 +706,7 @@ const TVBOX_JSON_MAX_BYTES = 20 * 1024 * 1024;
 interface JsonProbeResult {
   ok: boolean;
   hint: string;
+  count?: number;
 }
 
 /** json.parse 一次并预判顶层结构（纯函数，便于测试） */
@@ -720,6 +721,7 @@ function probeTvboxJson(text: string): JsonProbeResult {
     const n = parsed.length;
     return {
       ok: n > 0,
+      count: n,
       hint: n > 0 ? `检测到 IPTV 测活结果：${n} 条 URL` : "JSON 数组为空，没有可导入的 URL",
     };
   }
@@ -729,6 +731,7 @@ function probeTvboxJson(text: string): JsonProbeResult {
       const n = (o.streams as unknown[]).length;
       return {
         ok: n > 0,
+        count: n,
         hint: `检测到平台测活结果：${n} 条流（streams）`,
       };
     }
@@ -736,6 +739,7 @@ function probeTvboxJson(text: string): JsonProbeResult {
       const n = (o.results as unknown[]).length;
       return {
         ok: n > 0,
+        count: n,
         hint: `检测到 IPTV 测活结果：${n} 条 URL（results）`,
       };
     }
@@ -751,9 +755,10 @@ function probeTvboxJson(text: string): JsonProbeResult {
  * multipart 组包：file + name + tagIds（同时给逗号合并与重复字段两种形态，后端任选其一解析）。
  * 上传走 lib 的 uploadJsonImport（XHR，带上传进度；Content-Type 由浏览器自动生成 boundary）。
  */
-function buildJsonImportForm(file: File, name: string, tagIds: string[]): FormData {
+function buildJsonImportForm(files: File[], name: string, tagIds: string[]): FormData {
   const fd = new FormData();
-  fd.append("file", file);
+  // 多文件：全部挂 file 字段（后端 maxCount 4，自动配对 streams/results 并合并解析）
+  for (const f of files) fd.append("file", f);
   fd.append("name", name);
   if (tagIds.length > 0) {
     fd.append("tagIds", tagIds.join(","));
@@ -784,7 +789,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
   const [submitting, setSubmitting] = useState(false);
   // 「📁 本地 JSON 导入」模式状态（与「📡 订阅地址」共用 name/tagIds/submitting）
   const [importMode, setImportMode] = useState<TvboxImportMode>("url");
-  const [jsonFile, setJsonFile] = useState<File | null>(null);
+  const [jsonFiles, setJsonFiles] = useState<File[]>([]);
   const [jsonProbe, setJsonProbe] = useState<JsonProbeResult | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [jsonDragging, setJsonDragging] = useState(false);
@@ -817,43 +822,57 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
     setTagIds([]);
     setFormErr("");
     setImportMode("url");
-    setJsonFile(null);
+    setJsonFiles([]);
     setJsonProbe(null);
     setUploadPct(null);
     setModalOpen(true);
   };
 
-  /** 「📁 本地 JSON 导入」：选择文件后先前端轻校验（json.parse + 结构预判） */
-  const onPickJsonFile = (file: File | undefined | null) => {
-    if (!file) return;
-    if (file.size > TVBOX_JSON_MAX_BYTES) {
-      setJsonFile(null);
-      setJsonProbe(null);
-      setFormErr(`文件太大（${(file.size / 1024 / 1024).toFixed(1)} MB），JSON 文件需 ≤ 20MB`);
-      return;
+  /** 「📁 本地 JSON 导入」：选择文件（支持多选）后先前端轻校验（json.parse + 结构预判） */
+  const onPickJsonFiles = (files: FileList | undefined | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files).slice(0, 4); // 后端 maxCount 4
+    for (const f of list) {
+      if (f.size > TVBOX_JSON_MAX_BYTES) {
+        setJsonFiles([]);
+        setJsonProbe(null);
+        setFormErr(`文件 ${f.name} 太大（${(f.size / 1024 / 1024).toFixed(1)} MB），JSON 文件需 ≤ 20MB`);
+        return;
+      }
     }
-    file.text().then(
-      (text) => {
-        const probe = probeTvboxJson(text);
-        setJsonFile(file);
-        setJsonProbe(probe);
-        if (!probe.ok) setFormErr(probe.hint);
+    Promise.all(list.map((f) => f.text()))
+      .then((texts) => {
+        // 逐个预判；多文件时合并展示总条数
+        const probes = texts.map((t) => probeTvboxJson(t));
+        const total = probes.reduce((s, p) => s + (p.count ?? 0), 0);
+        const okAll = probes.every((p) => p.ok);
+        setJsonFiles(list);
+        setJsonProbe({
+          ok: okAll,
+          count: total,
+          hint: okAll
+            ? list.length > 1
+              ? `已选 ${list.length} 个文件，共检测到 ${total} 条候选源（自动配对解析）`
+              : probes[0]?.hint ?? ""
+            : probes.find((p) => !p.ok)?.hint ?? "",
+        });
+        if (!okAll) setFormErr(probes.find((p) => !p.ok)?.hint ?? "");
         else setFormErr("");
-      },
-      () => {
-        setJsonFile(null);
+      })
+      .catch(() => {
+        setJsonFiles([]);
         setJsonProbe(null);
         setFormErr("读取文件失败，请重试");
-      },
-    );
+      });
   };
 
   /** 拖拽区 drop */
   const onJsonDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setJsonDragging(false);
-    const f = e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) onPickJsonFile(f);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      onPickJsonFiles(e.dataTransfer.files);
+    }
   };
 
   const submit = async () => {
@@ -868,8 +887,8 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         return;
       }
     } else {
-      if (!jsonFile) {
-        setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json）");
+      if (jsonFiles.length === 0) {
+        setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
         return;
       }
       if (jsonProbe && !jsonProbe.ok) {
@@ -899,14 +918,14 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         setModalOpen(false);
         reload();
       } else {
-        if (!jsonFile) {
+        if (jsonFiles.length === 0) {
           // 前置校验已拦截，此处仅兜底类型窄化
-          setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json）");
+          setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
           return;
         }
         const r = await uploadJsonImport(
           "/tvbox/import-json",
-          buildJsonImportForm(jsonFile, name.trim(), tagIds),
+          buildJsonImportForm(jsonFiles, name.trim(), tagIds),
           (pct) => {
             setUploadPct(pct);
           },
@@ -1168,10 +1187,17 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
                 onDragLeave={() => setJsonDragging(false)}
                 onDrop={onJsonDrop}
               >
-                {jsonFile ? (
+                {jsonFiles.length > 0 ? (
                   <>
-                    <div style={{ fontSize: 22, marginBottom: 4 }}>📄 {jsonFile.name}</div>
-                    <div className="muted small">{(jsonFile.size / 1024).toFixed(1)} KB · 点击可重新选择</div>
+                    <div style={{ fontSize: 22, marginBottom: 4 }}>
+                      📄 {jsonFiles.length === 1 ? jsonFiles[0].name : `${jsonFiles.length} 个文件`}
+                    </div>
+                    <div className="muted small">
+                      {jsonFiles
+                        .map((f) => `${f.name} (${(f.size / 1024).toFixed(0)} KB)`)
+                        .join("、")}
+                      {" · 点击可重新选择"}
+                    </div>
                     {jsonProbe && (
                       <div className="small" style={{ marginTop: 8 }}>
                         {jsonProbe.hint}
@@ -1182,10 +1208,10 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
                   <>
                     <div style={{ fontSize: 22 }}>📁</div>
                     <div className="small" style={{ marginTop: 4 }}>
-                      点击选择或拖拽 JSON 文件到此处
+                      点击选择或拖拽 JSON 文件到此处（可多选）
                     </div>
                     <div className="muted small" style={{ marginTop: 2 }}>
-                      支持直播源测活脚本输出的 results.json / streams.json
+                      支持测活脚本输出的 results.json / streams.json，多文件自动配对解析
                     </div>
                   </>
                 )}
@@ -1195,10 +1221,11 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
                 ref={fileInputRef}
                 type="file"
                 accept=".json,application/json"
+                multiple
                 style={{ display: "none" }}
                 disabled={submitting}
                 onChange={(e) => {
-                  onPickJsonFile(e.target.files && e.target.files[0]);
+                  onPickJsonFiles(e.target.files);
                   e.target.value = "";
                 }}
               />

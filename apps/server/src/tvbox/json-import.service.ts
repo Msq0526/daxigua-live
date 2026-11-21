@@ -257,35 +257,96 @@ export class JsonImportService {
     userId: string,
     input: {
       file: UploadedJsonFile | undefined;
+      extraFiles?: UploadedJsonFile[];
       resultsFile?: UploadedJsonFile | undefined;
       name?: string;
       tagIds?: string[];
     },
   ): Promise<TvboxIngestResult & { format: LivecheckFormat }> {
-    const file = input.file;
-    if (!file || !Buffer.isBuffer(file.buffer) || file.size === 0) {
+    // 多文件聚合（用户可一次选多个 json：如 streams.json + results.json 一起拖进来）：
+    // file 字段本身可重复（前端 multiple），results 字段仍单文件兼容旧客户端。
+    const all = [input.file, ...(input.extraFiles ?? [])].filter(
+      (f): f is UploadedJsonFile =>
+        !!f && Buffer.isBuffer(f.buffer) && f.size > 0,
+    );
+    if (all.length === 0) {
       throw new BadRequestException("缺少 JSON 文件（multipart 字段名 file）");
     }
-    const parsed = parseLivecheckJson(
-      file.buffer.toString("utf8"),
+
+    // 智能配对：按文件名把 streams.json 与 results.json 配成一对，其余各自独立解析。
+    // 多文件合并解析（同格式去重合并 channels；配对文件用 originalname 匹配 l1 表）。
+    const byName = new Map<string, UploadedJsonFile>();
+    for (const f of all) {
+      byName.set((f.originalname ?? "").toLowerCase(), f);
+    }
+    const resultsFile =
       input.resultsFile && input.resultsFile.size > 0
-        ? input.resultsFile.buffer.toString("utf8")
-        : undefined,
-    );
-    if (parsed.channels.length === 0) {
+        ? input.resultsFile
+        : all.find((f) => /results?\.json$/i.test(f.originalname ?? "")) ?? undefined;
+
+    const merged: { name: string; url: string }[] = [];
+    const formats = new Set<LivecheckFormat>();
+    const consumed = new Set<UploadedJsonFile>();
+
+    // 1) 找出所有 streams.json（含 streams 数组的），配各自的 results
+    for (const f of all) {
+      const text = f.buffer.toString("utf8");
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(text.replace(/^\uFEFF/, "").trim()) as Record<string, unknown>;
+      } catch {
+        continue; // 坏文件由下方统一 parse 报错
+      }
+      if (!Array.isArray((obj as { streams?: unknown }).streams)) continue;
+      // 它的 results 伴侣：显式 resultsFile / 同名 results 文件（xx_streams.json↔xx_results.json）/ 全局 results
+      const fname = (f.originalname ?? "").toLowerCase();
+      const base = fname.replace(/streams?\.json$/i, "");
+      const paired =
+        (resultsFile && !consumed.has(resultsFile) && resultsFile) ??
+        (base !== fname ? byName.get(`${base}results.json`) : undefined) ??
+        undefined;
+      const companionText =
+        paired && paired.size > 0 ? paired.buffer.toString("utf8") : undefined;
+      const parsed = parseLivecheckJson(text, companionText);
+      formats.add(parsed.format);
+      merged.push(...parsed.channels);
+      consumed.add(f);
+      if (paired) consumed.add(paired);
+    }
+
+    // 2) 其余未消费文件逐个独立解析（results-only / iptv results 等）
+    for (const f of all) {
+      if (consumed.has(f)) continue;
+      const parsed = parseLivecheckJson(f.buffer.toString("utf8"));
+      formats.add(parsed.format);
+      merged.push(...parsed.channels);
+    }
+
+    if (merged.length === 0) {
       throw new BizException(
         ErrorCode.INVALID_AMOUNT,
         "JSON 中没有存活源（存活过滤后剩 0 条），已取消导入",
       );
     }
-    const name = (input.name ?? "").trim() || defaultSubName(file.originalname);
+    // 多文件合并时同名通道去重（不同文件里重复出现的源只保留首条）
+    const seen = new Set<string>();
+    const channels = merged.filter((c) => {
+      if (seen.has(c.url)) return false;
+      seen.add(c.url);
+      return true;
+    });
+
+    const firstName = all[0]?.originalname ?? "";
+    const name = (input.name ?? "").trim() || defaultSubName(firstName);
     const result = await this.tvbox.ingestChannels(userId, {
       name,
-      subUrl: localSubUrl(file.originalname),
-      channels: parsed.channels,
+      subUrl: localSubUrl(firstName),
+      channels,
       tagIds: input.tagIds,
       probeTimeoutMs: 5000,
     });
-    return { ...result, format: parsed.format };
+    const format: LivecheckFormat =
+      formats.size === 1 ? [...formats][0]! : "streams_full";
+    return { ...result, format };
   }
 }
