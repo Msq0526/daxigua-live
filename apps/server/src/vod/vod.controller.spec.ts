@@ -33,6 +33,11 @@ vi.mock("../common/guards", () => ({
   RequireAdminGuard: class {},
 }));
 
+// play 的管理员豁免依赖 resolveAdmin：默认普通用户（非超管/无权限），管理员豁免在专项用例里改 mock
+vi.mock("../common/admin", () => ({
+  resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] as string[] })),
+}));
+
 // 预检桩：默认全部可达（预检分支自身的行为在 precheck 专项 spec 里测）
 vi.mock("../rooms/room-health.service", () => ({
   probePlayable: vi.fn(async () => true),
@@ -127,6 +132,16 @@ describe("VodController 用户端（登录 + 会员 gate）", () => {
       message: "开通会员后可观看",
     });
     expect(db.q1).not.toHaveBeenCalled();
+  });
+
+  it("管理员豁免：非会员超管 play 直接放行（巡查不要求会员）", async () => {
+    const { resolveAdmin } = await import("../common/admin");
+    (resolveAdmin as ReturnType<typeof vi.fn>).mockResolvedValue({ isSuperAdmin: true, permissions: [] });
+    vip.isVipActive.mockResolvedValue(false);
+    db.q1.mockResolvedValue({ id: "vod_a", name: "A 片", url: "https://a/a.m3u8", cover: null, category: "电视剧", sort: 10, created_at: 1 });
+    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
+    const r = (await ctrl.play({ user: { sub: "admin1" } } as never, "vod_a")) as { playUrl: string };
+    expect(r.playUrl).toBe("https://a/a.m3u8");
   });
 
   it("会员但影片不存在：NOT_FOUND", async () => {

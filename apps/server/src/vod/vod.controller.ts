@@ -88,13 +88,18 @@ export class VodController {
     return listHotVodCards(100);
   }
 
-  /** 播放地址下发（需登录 + 会员）：url 只在此按需返回；成功下发计数 +1 */
+  /** 播放地址下发（需登录 + 会员，管理员巡查豁免）：url 只在此按需返回；成功下发计数 +1 */
   @Get(":id/play")
   @UseGuards(AuthGuard)
   async play(@Req() req: AuthedRequest, @Param("id") id: string) {
-    const active = await this.vip.isVipActive(req.user!.sub);
-    if (!active) {
-      throw new BizException(ErrorCode.FORBIDDEN, "开通会员后可观看", 403);
+    // 管理员豁免（与 vip.service 观看心跳的豁免口径一致）：超管/全权权限巡查不要求会员
+    const { resolveAdmin } = await import("../common/admin");
+    const a = await resolveAdmin(req.user!.sub);
+    if (!(a.isSuperAdmin || a.permissions.includes("*"))) {
+      const active = await this.vip.isVipActive(req.user!.sub);
+      if (!active) {
+        throw new BizException(ErrorCode.FORBIDDEN, "开通会员后可观看", 403);
+      }
     }
     const row = await getVodSource(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "影片不存在");
