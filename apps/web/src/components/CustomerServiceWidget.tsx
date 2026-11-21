@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { get } from "../lib/api";
 
 interface PublicConfig {
@@ -23,21 +24,22 @@ function useIsMobile(): boolean {
   return mobile;
 }
 
-function wasClosedThisSession(): boolean {
-  try {
-    return sessionStorage.getItem(CLOSED_KEY) === "1";
-  } catch {
-    return false;
-  }
+/** 路由感知：react-router 导航不触发 popstate 之外的整页刷新，这里订阅 location 变化 */
+function usePathname(): string {
+  const location = useLocation();
+  return location.pathname;
 }
 
-/** 全站客服悬浮窗：右下角悬浮球 + 客服二维码弹窗（公开 /system/config 下发 QQ/工时，自定义二维码优先） */
+/** 全站客服悬浮窗：右下角悬浮球 + 客服二维码弹窗（公开 /system/config 下发 QQ/工时，自定义二维码优先）
+ *  1. 管理后台（/admin/**）不渲染——后台是管理功能，客服弹窗还会盖住内容源页右上角的操作按钮；
+ *  2. 默认收起，点悬浮球展开——此前默认展开，新会话一进来就盖住页面右侧内容。 */
 export default function CustomerServiceWidget() {
   const isMobile = useIsMobile();
+  const pathname = usePathname();
   const [qq, setQq] = useState("");
   const [hours, setHours] = useState("9:00-24:00");
   const [csQrUrl, setCsQrUrl] = useState("");
-  const [open, setOpen] = useState(() => !wasClosedThisSession());
+  const [open, setOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const qrBoxRef = useRef<HTMLDivElement>(null);
 
@@ -81,6 +83,9 @@ export default function CustomerServiceWidget() {
       /* 忽略 */
     }
   };
+
+  // hooks 之后的条件渲染：管理后台不渲染客服（提前 return 会打乱 hook 顺序）
+  if (pathname.startsWith("/admin")) return null;
 
   const ballSize = isMobile ? 48 : 56;
   const panelWidth = isMobile ? "min(320px, calc(100vw - 32px))" : 320;
