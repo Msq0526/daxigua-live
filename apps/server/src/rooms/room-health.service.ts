@@ -259,8 +259,27 @@ export async function probePlayable(url: string, timeoutMs = 8000): Promise<bool
           continue;
         }
         if (res.status < 200 || res.status >= 300) return { ok: false, bytes: 0, finalUrl: cur };
-        const buf = await res.arrayBuffer();
-        return { ok: true, bytes: buf.byteLength, text: new TextDecoder().decode(buf.slice(0, 65536)), finalUrl: cur };
+        // 流式读前 ~64KB 就断开：flv/ts 直播流是无尽推送（多数源站忽略 Range 头持续推数据），
+        // arrayBuffer() 会等完整响应体——对直播流永远等不完 → 8s 超时 → 活流被误判死链。
+        const reader = res.body?.getReader();
+        if (!reader) return { ok: false, bytes: 0, finalUrl: cur };
+        const chunks: Uint8Array[] = [];
+        let bytes = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          bytes += value.length;
+          if (bytes >= 131072) break; // 读够 128KB 即停（判定阈值 10KB，留足余量）
+        }
+        await reader.cancel().catch(() => undefined);
+        const buf = new Uint8Array(bytes);
+        let off = 0;
+        for (const c of chunks) {
+          buf.set(c, off);
+          off += c.length;
+        }
+        return { ok: true, bytes, text: new TextDecoder().decode(buf.slice(0, 65536)), finalUrl: cur };
       }
       return { ok: false, bytes: 0, finalUrl: cur };
     } catch {
