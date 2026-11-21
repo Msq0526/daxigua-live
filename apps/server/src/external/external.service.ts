@@ -859,14 +859,21 @@ export class ExternalService implements OnModuleInit {
             const cur = await getExternalSource(id).catch(() => null);
             if (!cur || cur.status !== "error") return; // 期间被删/手动处理 → 放弃
             let url = cur.sourceUrl;
-            // 平台源重解析拿新签名（旧签名可能已过期）
+            // 平台源重解析拿新签名（旧签名可能已过期）。
+            // 注意：cur.sourceUrl 已是带签名的 m3u8/flv 直链——normalizeSourceUrl 对这类输入
+            // 会重走完整解析（含开播状态检查），主播下播时会抛错。此时该源本来就该停（下播无流可拉），
+            // 静默用旧 URL 重试只会再吃 403。故：解析失败且源是平台签名直链 → 直接放弃重拉（置 error 停留）。
             try {
               const { normalizeSourceUrl } = await import("./stream-resolver");
-              const n = await normalizeSourceUrl(url);
+              const n = await normalizeSourceUrl(cur.sourceUrl);
               url = n.sourceUrl;
               if (url !== cur.sourceUrl) await updateExternalSource(id, { sourceUrl: url });
-            } catch {
-              /* 解析失败则用旧地址直接试 */
+            } catch (e) {
+              // 签名直链重解析失败 = 主播大概率下播/风控，重试无意义，停留 error 等下轮遍历
+              this.logger.warn(
+                `[${id}] 重拉前重解析失败（${e instanceof Error ? e.message : String(e)}），取消本次重拉`,
+              );
+              return;
             }
             const still = await getExternalSource(id).catch(() => null);
             if (!still || still.status !== "error") return;
