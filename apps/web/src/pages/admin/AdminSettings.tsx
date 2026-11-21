@@ -15,8 +15,7 @@ const PAY_PROVIDERS = [
   { value: "epay", label: "易支付" },
   { value: "alipay", label: "支付宝" },
   { value: "wechat", label: "微信支付" },
-  { value: "stripe", label: "Stripe" },
-  { value: "mock", label: "沙箱支付" },
+  { value: "stripe", label: "Stripe" },
 ] as const;
 
 const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
@@ -35,8 +34,6 @@ const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
     privateKey: "商户 API 私钥（可粘贴无头尾 base64）",
   },
   stripe: { secretKey: "Secret Key", webhookSecret: "Webhook Secret", currency: "计费货币（默认 usd）" },
-  // 沙箱无凭据字段，仅启停开关
-  mock: {},
 };
 
 /** 站点与 OAuth 登录：保存于 system:config，优先于环境变量，即时生效 */
@@ -916,13 +913,12 @@ export default function AdminSettings() {
           </p>
           {gateways.length > 0 && (
             <div className="flex wrap" style={{ gap: 6, marginBottom: 14 }}>
-              {gateways.map((g) => (
+              {gateways.filter((g) => g.provider !== "mock").map((g) => (
                 <span
                   key={g.provider}
                   className={`badge ${g.configured && g.enabled ? "badge-ok" : g.configured ? "badge-warn" : ""}`}
                 >
-                  {PAY_PROVIDERS.find((p) => p.value === g.provider)?.label ??
-                    (g.provider === "mock" ? "沙箱" : g.provider)}{" "}
+                  {PAY_PROVIDERS.find((p) => p.value === g.provider)?.label ?? g.provider}{" "}
                   {g.configured && g.enabled ? "启用中" : g.configured ? "已停用" : "未配置"}
                 </span>
               ))}
