@@ -39,5 +39,11 @@ mobile/app-release-perm-preview.apk
 mobile/*.apk
 infra/bin/mediamtx
 infra/bin/*.tar.gz
+infra/bin/*.exe
+# MediaMTX 运行时自动生成的自签名证书（MoQ）
+infra/auto.crt
+infra/auto.key
+infra/bin/auto.crt
+infra/bin/auto.key
 apps/web/public/downloads/*.apk
 .hermes-tmp.*

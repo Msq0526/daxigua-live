@@ -1,6 +1,7 @@
 import { Injectable, Logger, type OnModuleInit } from "@nestjs/common";
 import { execSync } from "child_process";
 import { q } from "../common/mysql";
+import { config } from "../config/config";
 
 /**
  * 房间状态对账（兜底）：
@@ -31,7 +32,7 @@ export class RoomReconciler implements OnModuleInit {
   private livePaths(): Set<string> {
     try {
       const raw = execSync(
-        `curl -s --max-time 4 "http://127.0.0.1:9997/v3/paths/list"`,
+        `curl -s --max-time 4 "${config.mediamtxApi}/v3/paths/list"`,
         { encoding: "utf8", timeout: 6000 },
       );
       const parsed = JSON.parse(raw) as { items?: { name: string }[] };

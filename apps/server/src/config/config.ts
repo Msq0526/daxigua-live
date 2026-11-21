@@ -171,4 +171,6 @@ export const config = {
   biliImportConcurrency: envInt("BILI_IMPORT_CONCURRENCY", 6),
   // 活跃拉流总量熔断（路）：8 核本机 12；服务器多核可调大（转码常驻进程会累积）
   maxTotalPulls: envInt("MAX_TOTAL_PULLS", 12),
+  // error 源周期恢复轮询间隔（分钟）：下播/风控/断流的源每轮重解析重拉，0 关闭
+  externalRecoverMinutes: envInt("EXTERNAL_RECOVER_MINUTES", 5),
 } as const;

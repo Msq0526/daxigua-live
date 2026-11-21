@@ -32,7 +32,7 @@ export function browserHeaders(): Record<string, string> {
   };
 }
 
-/** 带浏览器头抓取订阅文本（10s 超时；非 2xx 抛错由调用方转业务错误） */
+/** 带浏览器头抓取订阅文本（60s 超时；走 main.ts 注册的全局代理调度器，配置 HTTPS_PROXY 后自动生效；非 2xx 抛错由调用方转业务错误） */
 export async function fetchSubscriptionText(subUrl: string): Promise<string> {
   const res = await fetch(subUrl, {
     headers: browserHeaders(),

@@ -43,7 +43,7 @@ const cfg = vi.hoisted(() => ({
 
 vi.mock("../config/config", () => ({ config: cfg }));
 
-vi.mock("./common/redis", () => ({
+vi.mock("../common/redis", () => ({
   redis: vi.fn(() => ({
     hget: vi.fn(async () => null),
     hgetall: vi.fn(async () => ({})),

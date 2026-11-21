@@ -355,9 +355,11 @@ export class RoomsService {
       }
       case "wonderful": {
         // redirect 房数量多，DB 分页（+1 探测是否还有下一页）；死链房 SQL 层排除保证分页计数准确
+        // 只展示推流中（active）的源——离线/拉流失败的 redirect 房不再上广场，管理页仍见全量
         const rows = await listRooms({
           roomType: "redirect",
           publicOnly: true,
+          status: "active",
           excludeCheckFailed: true,
           ...(tagRoomIds ? { ids: tagRoomIds } : {}),
           limit: pageSize + 1,
@@ -369,11 +371,17 @@ export class RoomsService {
       }
       default: {
         // all：只显示正在直播的房间 —— normal active 在前，redirect 房随后
-        // （关播的 normal 房自动从广场下架；redirect 房按健康检查摘除死链）
+        // （关播的 normal 房自动从广场下架；redirect 房只展示拉流中（active）的，离线源不上广场）
         // 分开查 normal / redirect，避免大量 redirect 房（501+）把 normal 房挤出 LIMIT
         const [normalRows, redirectRows] = await Promise.all([
           listRooms({ publicOnly: true, roomType: "normal", status: "active" }),
-          listRooms({ publicOnly: true, roomType: "redirect", excludeCheckFailed: true, limit: 2000 }),
+          listRooms({
+            publicOnly: true,
+            roomType: "redirect",
+            status: "active",
+            excludeCheckFailed: true,
+            limit: 2000,
+          }),
         ]);
         const enriched = await this.enrich([...normalRows, ...redirectRows], "list");
         const normalActive = enriched.filter((r) => r.roomType !== "redirect" && r.status === "active");

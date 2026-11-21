@@ -100,6 +100,45 @@ export class ExternalService implements OnModuleInit {
     for (const roomId of roomIds) {
       await setRoomStatus(roomId, "idle").catch(() => undefined);
     }
+    // error 源周期恢复：主播恢复开播/风控解除后自动复活（0 关闭）
+    if (config.externalRecoverMinutes > 0) {
+      const ms = config.externalRecoverMinutes * 60_000;
+      const timer = setInterval(() => {
+        void this.recoverErrorSources().catch((e) =>
+          this.logger.warn(`error 源恢复轮询失败: ${e instanceof Error ? e.message : String(e)}`),
+        );
+      }, ms);
+      timer.unref(); // 不阻止进程退出
+      this.logger.log(`error 源周期恢复已启动（每 ${config.externalRecoverMinutes} 分钟一轮，每轮最多 10 个）`);
+    }
+  }
+
+  /**
+   * error 源周期恢复（兜底）：断流重拉只有 2 次（指数退避），主播下播几小时后恢复开播、
+   * 风控临时失败、签名过期等场景最终会停留 error——这里周期性重解析重拉。
+   * 复用重拉的保守语义：重解析失败（大概率仍在下播/风控）静默跳过本轮，不反复打源。
+   */
+  private async recoverErrorSources(): Promise<void> {
+    const all = await listAllExternalSources().catch(() => [] as ExternalSource[]);
+    const dead = all.filter((s) => s.status === "error" && s.roomId && !this.procs.has(s.id));
+    const batch = dead.slice(0, 10);
+    for (const src of batch) {
+      try {
+        const normalized = await normalizeSourceUrl(src.sourceUrl);
+        const still = await getExternalSource(src.id).catch(() => null);
+        if (!still || still.status !== "error" || this.procs.has(src.id)) continue; // 期间被删/手动处理
+        if (normalized.sourceUrl !== src.sourceUrl) {
+          await updateExternalSource(src.id, { sourceUrl: normalized.sourceUrl }).catch(() => undefined);
+        }
+        await setExternalSourceStatus(src.id, "pulling").catch(() => undefined);
+        this.startPull(src.id, normalized.sourceUrl, src.roomId, normalized.platform, normalized.referer);
+      } catch {
+        // 重解析失败 = 大概率仍在下播/风控，静默跳过，等下一轮
+      }
+    }
+    if (batch.length) {
+      this.logger.log(`error 源恢复轮询：本轮尝试 ${batch.length}/${dead.length} 个`);
+    }
   }
 
   /** HLS 播放地址（经服务端 /hls 反代到 MediaMTX） */

@@ -13,6 +13,13 @@ import { TransformInterceptor } from "./common/interceptor";
 import { maintenanceGuard } from "./common/maintenance";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
+import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
+
+// 出站代理（可选）：设置 HTTP_PROXY / HTTPS_PROXY 环境变量后，服务端全部出站 fetch
+// （订阅拉取、探活、平台遍历/解析）自动走代理；NO_PROXY 用于排除回环/内网地址。
+// 未配置代理变量时 EnvHttpProxyAgent 行为等同直连，不影响默认部署。
+// 注意：必须放在 config 模块求值之后——.env 由 config.ts 顶部的 dotenv/config 灌入。
+setGlobalDispatcher(new EnvHttpProxyAgent());
 
 /** /hls 反向代理到 MediaMTX（单端口部署，路径原样透传，与 Vite 代理行为一致） */
 function hlsProxy(target: string) {

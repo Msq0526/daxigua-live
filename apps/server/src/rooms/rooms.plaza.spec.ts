@@ -147,7 +147,7 @@ describe("RoomsService.plaza 广场四标签聚合", () => {
 
   it("wonderful：仅 redirect 房，分页每页 50 且 hasMore 正确", async () => {
     db.state.rooms = Array.from({ length: 120 }, (_, i) =>
-      roomRow(`red${i}`, { room_type: "redirect", created_at: 100 - i }),
+      roomRow(`red${i}`, { room_type: "redirect", status: "active", created_at: 100 - i }),
     );
     const p1 = await svc.plaza({ tab: "wonderful", page: 1, pageSize: 50 });
     expect(p1.rooms).toHaveLength(50);
@@ -159,12 +159,23 @@ describe("RoomsService.plaza 广场四标签聚合", () => {
 
   it("all：normal active 排最前，redirect 殿后（idle 未开播房自动下架）", async () => {
     db.state.rooms = [
-      roomRow("r_red", { room_type: "redirect", created_at: 100 }),
+      roomRow("r_red", { room_type: "redirect", status: "active", created_at: 100 }),
       roomRow("n_active", { status: "active", created_at: 50 }),
       roomRow("n_idle", { status: "idle", created_at: 10 }),
     ];
     const out = await svc.plaza({ tab: "all" });
     expect(out.rooms.map((r) => r.id)).toEqual(["n_active", "r_red"]);
+  });
+
+  it("all/wonderful：离线（idle）redirect 房不上广场——拉流失败的源不再展示给观众", async () => {
+    db.state.rooms = [
+      roomRow("r_idle", { room_type: "redirect", status: "idle", created_at: 100 }),
+      roomRow("r_live", { room_type: "redirect", status: "active", created_at: 90 }),
+    ];
+    const all = await svc.plaza({ tab: "all" });
+    expect(all.rooms.map((r) => r.id)).toEqual(["r_live"]);
+    const wonderful = await svc.plaza({ tab: "wonderful" });
+    expect(wonderful.rooms.map((r) => r.id)).toEqual(["r_live"]);
   });
 
   it("默认 tab 缺省为 all", async () => {

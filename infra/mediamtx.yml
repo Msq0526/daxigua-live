@@ -5,7 +5,7 @@ logLevel: info
 
 # P0 修复：后端用 MEDIAMTX_API(:9997) 查房间状态，原来这里是 no，导致房间状态永远查不到
 api: yes
-apiAddress: :9997
+apiAddress: :19997
 
 rtmp: yes
 rtmpAddress: :1935
