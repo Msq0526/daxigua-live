@@ -4,6 +4,7 @@ import { useAuth } from "../context/AuthContext";
 import { get, post, uploadMultipart } from "../lib/api";
 import Modal from "../components/Modal";
 import BiliImportPanel from "../components/BiliImportPanel";
+import ContentImportDialog from "../components/ContentImportDialog";
 
 interface RoomItem {
   id: string;
@@ -60,6 +61,8 @@ export default function ExternalSources() {
   } | null>(null);
   const [resolving, setResolving] = useState(false);
 
+  // ---- 📤 统一上传导入（ContentImportDialog）----
+  const [importOpen, setImportOpen] = useState(false);
   // ---- 📤 TXT 批量导入（服务端解析+探活，逐条建源建房推流，单次 ≤50 条） ----
   const [txtOpen, setTxtOpen] = useState(false);
   const [txtFiles, setTxtFiles] = useState<File[]>([]);
@@ -239,9 +242,14 @@ export default function ExternalSources() {
     <div className="container" style={{ padding: "24px 16px" }}>
       <div className="flex between" style={{ marginBottom: 16, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <h2 style={{ margin: 0 }}>免费直播</h2>
-        <button className="btn btn-primary" onClick={openTxtModal}>
-          📤 TXT 批量导入
-        </button>
+        <span className="flex" style={{ gap: 8 }}>
+          <button className="btn btn-primary" onClick={() => setImportOpen(true)}>
+            📤 上传导入
+          </button>
+          <button className="btn" onClick={openTxtModal}>
+            📄 TXT 批量导入
+          </button>
+        </span>
       </div>
       <p className="small" style={{ color: "var(--text-2)", marginBottom: 20 }}>
         把其他平台正在直播的视频源地址填到下面，平台会自动拉流转推到你自己的房间。
@@ -542,6 +550,18 @@ export default function ExternalSources() {
             </button>
           </div>
         </Modal>
+      )}
+
+      {/* 📤 统一上传导入弹窗：txt/json 文件统一走 /api/content/import（复用同一共享组件） */}
+      {importOpen && (
+        <ContentImportDialog
+          tags={[]}
+          onClose={() => setImportOpen(false)}
+          onImported={() => {
+            setImportOpen(false);
+            loadSources(roomId);
+          }}
+        />
       )}
     </div>
   );

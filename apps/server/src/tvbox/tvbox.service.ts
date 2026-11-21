@@ -266,6 +266,10 @@ export class TvboxService {
        * 不再重复探测一遍；此时传入的 channels 即已验活的存活列表）
        */
       skipProbe?: boolean;
+      /** 房间归类分区；缺省沿用订阅导入的「热门影视」（统一上传导入传「精彩直播」） */
+      category?: string;
+      /** 登记订阅时 channelCount 的追加计数（统一上传导入把点播条目也计入订阅频道数） */
+      subChannelCountBonus?: number;
     },
   ): Promise<TvboxIngestResult> {
     const name = input.name;
@@ -334,7 +338,7 @@ export class TvboxService {
           id: roomId,
           title,
           ownerId: userId,
-          category: TvboxService.SUB_CATEGORY,
+          category: input.category ?? TvboxService.SUB_CATEGORY,
           status: "idle",
           playbackUrl: ch.url,
         });
@@ -359,7 +363,7 @@ export class TvboxService {
       id: genId("sub_"),
       name,
       subUrl,
-      channelCount: roomIds.length,
+      channelCount: roomIds.length + (input.subChannelCountBonus ?? 0),
       createdBy: userId,
     });
     await bindSubRooms(sub.id, roomIds);

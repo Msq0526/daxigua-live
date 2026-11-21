@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 import { BroadcastModule } from "./broadcast/broadcast.module";
 import { AdminModule } from "./admin/admin.module";
 import { AuthModule } from "./auth/auth.module";
+import { ContentImportModule } from "./content-import/content-import.module";
 import { SeedService } from "./common/seed.service";
 import { DanmakuModule } from "./danmaku/danmaku.module";
 import { ExternalModule } from "./external/external.module";
@@ -55,6 +56,7 @@ import { WalletModule } from "./wallet/wallet.module";
     RealtimeModule,
     TagsModule,
     TvboxModule,
+    ContentImportModule,
   ],
   providers: [SeedService],
 })

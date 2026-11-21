@@ -128,3 +128,35 @@ export function uploadJsonImport(
 ): Promise<JsonImportResult> {
   return uploadMultipart<JsonImportResult>(path, form, onProgress);
 }
+
+/** 统一内容导入（/api/content/import）响应：与旧 import-json/import-txt 同构，额外携带探活统计 + 分类计数 */
+export interface ContentImportResult {
+  /** 识别出的内容类型（live：建 redirect 房；vod：建点播内容不建房） */
+  kind?: "live" | "vod";
+  /** 解析出的频道总数（去重后、探活前） */
+  parsed?: number;
+  /** 探活存活数（= 进入导入管道的频道数） */
+  alive?: number;
+  /** 探活失败数 */
+  dead?: number;
+  /** vod 点播入库数（不建房，写 vod_sources） */
+  vodImported?: number;
+  imported?: number;
+  skipped?: number;
+  duplicated?: number;
+  channelCount?: number;
+  name?: string;
+  /** 自动创建的订阅记录 */
+  subscription?: { id: string; name: string; subUrl: string; channelCount: number };
+}
+
+/**
+ * 统一内容导入（用户拍板：只留一个上传接口，直播源/点播/订阅全部并入）。
+ * multipart：file（.txt/.json，1-4 个）+ name（可选）+ kind（auto/live/vod）+ tagIds（可选）。
+ */
+export function contentImport(
+  form: FormData,
+  onProgress?: (pct: number | null) => void,
+): Promise<ContentImportResult> {
+  return uploadMultipart<ContentImportResult>("/content/import", form, onProgress);
+}

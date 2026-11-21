@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Modal from "../../components/Modal";
 import BiliImportPanel from "../../components/BiliImportPanel";
 import DouyinManualPanel from "../../components/DouyinManualPanel";
 import TagPicker, { fetchAdminTags, tagNamesOf, type TagRow } from "../../components/TagPicker";
-import { ApiError, del, get, post, put, uploadJsonImport, uploadMultipart } from "../../lib/api";
+import ContentImportDialog from "../../components/ContentImportDialog";
+import { ApiError, del, get, post, put } from "../../lib/api";
 
 /**
  * 内容源管理（合并页）：🔗 直链内容（影视点播 + 外部直播源 合并）/ 🤖 TVBox 订阅 两 tab。
@@ -147,6 +148,8 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
   const [modalOpen, setModalOpen] = useState(false);
+  // 统一「📤 上传导入」弹窗
+  const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<DirectFormState>(DIRECT_EMPTY);
   const [formErr, setFormErr] = useState("");
@@ -410,6 +413,9 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
               批量删除（{validSelected.length}）
             </button>
           )}
+          <button className="btn btn-primary" onClick={() => setImportOpen(true)}>
+            📤 上传导入
+          </button>
           <button className="btn btn-primary" onClick={() => openCreate("vod")}>
             ＋ 新增点播
           </button>
@@ -690,130 +696,25 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
           </div>
         </Modal>
       )}
+
+      {/* 统一「📤 上传导入」弹窗：txt/json 文件统一走 /api/content/import */}
+      {importOpen && (
+        <ContentImportDialog
+          tags={tagList}
+          onTagsChanged={onTagsChanged}
+          onClose={() => setImportOpen(false)}
+          onImported={() => {
+            setImportOpen(false);
+            reload();
+          }}
+        />
+      )}
     </div>
   );
 }
 
 /* ---------------- tab b) TVBox 订阅源 ---------------- */
 
-/** 添加订阅弹窗的两种导入方式 */
-type TvboxImportMode = "url" | "json" | "txt";
-
-/** 20MB 上限，与后端 import-json / import-txt 校验一致 */
-const TVBOX_JSON_MAX_BYTES = 20 * 1024 * 1024;
-
-/** 最多同时选 4 个文件，与后端 maxCount 4 一致 */
-const TVBOX_MAX_FILES = 4;
-
-/** 前端轻校验结果：选中文件后 json.parse 一次 + 顶层结构预判 */
-interface JsonProbeResult {
-  ok: boolean;
-  hint: string;
-  count?: number;
-  /** 文件结构分类（用于逐文件卡片展示） */
-  kind?: "iptv_array" | "iptv_results_obj" | "streams" | "unknown";
-}
-
-/** 带原文件引用的逐文件预判结果 */
-interface JsonFileCard {
-  file: File;
-  probe: JsonProbeResult;
-}
-
-/** json.parse 一次并预判顶层结构（纯函数，便于测试） */
-function probeTvboxJson(text: string): JsonProbeResult {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, kind: "unknown", hint: "不是合法的 JSON 文件，请检查文件内容（应为测活脚本输出的 results.json / streams.json）" };
-  }
-  if (Array.isArray(parsed)) {
-    const n = parsed.length;
-    return {
-      ok: n > 0,
-      kind: "iptv_array",
-      count: n,
-      hint: n > 0 ? `IPTV 测活结果：${n} 条 URL` : "JSON 数组为空，没有可导入的 URL",
-    };
-  }
-  if (parsed && typeof parsed === "object") {
-    const o = parsed as Record<string, unknown>;
-    if (Array.isArray(o.streams)) {
-      const n = (o.streams as unknown[]).length;
-      return {
-        ok: n > 0,
-        kind: "streams",
-        count: n,
-        hint: `平台测活结果：${n} 条流（streams）`,
-      };
-    }
-    if (Array.isArray(o.results)) {
-      const n = (o.results as unknown[]).length;
-      return {
-        ok: n > 0,
-        kind: "iptv_results_obj",
-        count: n,
-        hint: `IPTV 测活结果：${n} 条 URL（results）`,
-      };
-    }
-    // 顶层是 url→{l1/kind} 键值（测活 results.json 的标准形态）：按可枚举 URL 数计
-    const entries = Object.entries(o).filter(([k]) => /^https?:\/\//i.test(k));
-    if (entries.length > 0) {
-      return {
-        ok: true,
-        kind: "iptv_results_obj",
-        count: entries.length,
-        hint: `IPTV 测活结果：${entries.length} 条 URL`,
-      };
-    }
-    return {
-      ok: false,
-      kind: "unknown",
-      hint: "JSON 合法，但未识别出已知结构（需要顶层数组，或包含 streams / results 数组 / url 键值的对象）",
-    };
-  }
-  return { ok: false, kind: "unknown", hint: "JSON 顶层既不是数组也不是对象，无法识别测活结果结构" };
-}
-
-/**
- * multipart 组包：file + name + tagIds（同时给逗号合并与重复字段两种形态，后端任选其一解析）。
- * 上传走 lib 的 uploadJsonImport（XHR，带上传进度；Content-Type 由浏览器自动生成 boundary）。
- */
-function buildJsonImportForm(files: File[], name: string, tagIds: string[]): FormData {
-  const fd = new FormData();
-  // 多文件：全部挂 file 字段（后端 maxCount 4，自动配对 streams/results 并合并解析）
-  for (const f of files) fd.append("file", f);
-  fd.append("name", name);
-  if (tagIds.length > 0) {
-    fd.append("tagIds", tagIds.join(","));
-    for (const id of tagIds) fd.append("tagIds", id);
-  }
-  return fd;
-}
-
-/** POST /tvbox/import-txt 响应（parsed/alive/dead 为服务端探活统计；imported/skipped 为别名兜底） */
-interface TvboxTxtImportResult {
-  imported?: number;
-  skipped?: number;
-  duplicated?: number;
-  channelCount?: number;
-  parsed?: number;
-  alive?: number;
-  dead?: number;
-}
-
-/** TXT 导入 multipart 组包：file(txt,可多选≤4) + name + tagIds，形态与 JSON 组包一致 */
-function buildTxtImportForm(files: File[], name: string, tagIds: string[]): FormData {
-  const fd = new FormData();
-  for (const f of files) fd.append("file", f);
-  fd.append("name", name);
-  if (tagIds.length > 0) {
-    fd.append("tagIds", tagIds.join(","));
-    for (const id of tagIds) fd.append("tagIds", id);
-  }
-  return fd;
-}
 
 interface TvboxSubRow {
   id: string;
@@ -829,23 +730,15 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [flashMsg, flash] = useFlash();
-  const [modalOpen, setModalOpen] = useState(false);
+  // 统一「📤 上传导入」弹窗（用户拍板：JSON/TXT 文件统一走 /api/content/import）
+  const [importOpen, setImportOpen] = useState(false);
+  // 「📡 订阅地址」URL 手动导入（保留为次要入口：拉取远端 URL）
+  const [urlModalOpen, setUrlModalOpen] = useState(false);
   const [name, setName] = useState("");
   const [subUrl, setSubUrl] = useState("");
   const [tagIds, setTagIds] = useState<string[]>([]);
   const [formErr, setFormErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  // 「📁 本地 JSON 导入」模式状态（与「📡 订阅地址」共用 name/tagIds/submitting）
-  const [importMode, setImportMode] = useState<TvboxImportMode>("url");
-  const [jsonCards, setJsonCards] = useState<JsonFileCard[]>([]);
-  const [jsonProbe, setJsonProbe] = useState<JsonProbeResult | null>(null);
-  const [uploadPct, setUploadPct] = useState<number | null>(null);
-  const [jsonDragging, setJsonDragging] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  // 「📄 TXT 导入」模式状态：txt 不做内容预判（服务端探活），卡片只存文件名+大小
-  const [txtCards, setTxtCards] = useState<File[]>([]);
-  const [txtDragging, setTxtDragging] = useState(false);
-  const txtInputRef = useRef<HTMLInputElement>(null);
   // 批量勾选删除
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
@@ -873,146 +766,15 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
     setSubUrl("");
     setTagIds([]);
     setFormErr("");
-    setImportMode("url");
-    setJsonCards([]);
-    setJsonProbe(null);
-    setUploadPct(null);
-    setTxtCards([]);
-    setModalOpen(true);
+    setImportOpen(true);
   };
 
-  /** 「📁 本地 JSON 导入」：选择文件（支持多选）后逐文件预判（能识别的进列表，识别不了的单独标红可删） */
-  const onPickJsonFiles = (files: FileList | undefined | null) => {
-    if (!files || files.length === 0) return;
-    const incoming = Array.from(files).slice(0, 4);
-    // 追加去重（同名文件跳过）；总数不超 4；单文件超 20MB 直接剔除并提示
-    const usable: File[] = [];
-    const tooBig: string[] = [];
-    for (const f of incoming) {
-      if (f.size > TVBOX_JSON_MAX_BYTES) {
-        tooBig.push(`${f.name} (${(f.size / 1024 / 1024).toFixed(1)} MB)`);
-        continue;
-      }
-      usable.push(f);
-    }
-    const merged = [...jsonCards.filter((old) => !usable.some((n) => n.name === old.file.name)).map((c) => c.file)];
-    for (const f of usable) {
-      if (merged.length >= 4) break;
-      if (merged.some((m) => m.name === f.name)) continue;
-      merged.push(f);
-    }
-    if (tooBig.length > 0) {
-      setFormErr(`已跳过超过 20MB 的文件：${tooBig.join("、")}`);
-    }
-    Promise.all(
-      merged.map(async (f): Promise<JsonFileCard> => {
-        try {
-          const text = await f.text();
-          return { file: f, probe: probeTvboxJson(text) };
-        } catch {
-          return { file: f, probe: { ok: false, kind: "unknown", hint: "读取文件失败" } };
-        }
-      }),
-    )
-      .then((cards) => {
-        setJsonCards(cards);
-        const bad = cards.filter((c) => !c.probe.ok);
-        const total = cards.reduce((s, c) => s + (c.probe.count ?? 0), 0);
-        setJsonProbe({
-          ok: bad.length < cards.length, // 只要有一个能识别就可导入
-          count: total,
-          hint:
-            cards.length > 1
-              ? `已选 ${cards.length} 个文件，共 ${total} 条候选源`
-              : cards[0]?.probe.hint ?? "",
-        });
-        if (bad.length === cards.length) {
-          setFormErr(bad[0]?.probe.hint ?? "没有可识别的测活结果文件");
-        } else if (bad.length > 0) {
-          setFormErr(`已忽略 ${bad.length} 个无法识别的文件（${bad.map((c) => c.file.name).join("、")}），其余可正常导入`);
-        } else {
-          setFormErr("");
-        }
-      })
-      .catch(() => {
-        setJsonCards([]);
-        setJsonProbe(null);
-        setFormErr("读取文件失败，请重试");
-      });
-  };
-
-  /** 删除一张已选文件卡片 */
-  const removeJsonCard = (idx: number) => {
-    const next = jsonCards.filter((_, i) => i !== idx);
-    setJsonCards(next);
-    if (next.length === 0) {
-      setJsonProbe(null);
-      setFormErr("");
-    } else {
-      const total = next.reduce((s, c) => s + (c.probe.count ?? 0), 0);
-      setJsonProbe({
-        ok: next.some((c) => c.probe.ok),
-        count: total,
-        hint: next.length > 1 ? `已选 ${next.length} 个文件，共 ${total} 条候选源` : next[0]?.probe.hint ?? "",
-      });
-      setFormErr("");
-    }
-  };
-
-  /** 拖拽区 drop */
-  const onJsonDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setJsonDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onPickJsonFiles(e.dataTransfer.files);
-    }
-  };
-
-  /** 「📄 TXT 导入」：选择文件（多选，≤4 个）后合并进卡片列表；txt 不做内容预判，交服务端探活 */
-  const onPickTxtFiles = (files: FileList | undefined | null) => {
-    if (!files || files.length === 0) return;
-    const incoming = Array.from(files);
-    const tooBig: string[] = [];
-    const usable: File[] = [];
-    for (const f of incoming) {
-      if (f.size > TVBOX_JSON_MAX_BYTES) {
-        tooBig.push(`${f.name} (${(f.size / 1024 / 1024).toFixed(1)} MB)`);
-        continue;
-      }
-      usable.push(f);
-    }
-    setTxtCards((prev) => {
-      const merged = prev.slice();
-      for (const f of usable) {
-        if (merged.length >= TVBOX_MAX_FILES) break;
-        if (merged.some((m) => m.name === f.name)) continue;
-        merged.push(f);
-      }
-      const overflow = usable.length + prev.length - TVBOX_MAX_FILES;
-      if (overflow > 0) {
-        setFormErr(`最多同时导入 ${TVBOX_MAX_FILES} 个文件，已忽略多出的 ${overflow} 个`);
-      } else if (tooBig.length > 0) {
-        setFormErr(`已跳过超过 20MB 的文件：${tooBig.join("、")}`);
-      } else {
-        setFormErr("");
-      }
-      return merged;
-    });
-  };
-
-  /** 删除一张已选 TXT 文件卡片 */
-  const removeTxtCard = (idx: number) => {
-    setTxtCards((prev) => prev.filter((_, i) => i !== idx));
+  const openUrlModal = () => {
+    setName("");
+    setSubUrl("");
+    setTagIds([]);
     setFormErr("");
-  };
-
-  /** TXT 拖拽区 drop */
-  const onTxtDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setTxtDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onPickTxtFiles(e.dataTransfer.files);
-    }
+    setUrlModalOpen(true);
   };
 
   const submit = async () => {
@@ -1021,103 +783,33 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
       setFormErr("请填写订阅名称");
       return;
     }
-    if (importMode === "url") {
-      if (!/^https?:\/\//i.test(subUrl.trim())) {
-        setFormErr("订阅地址需以 http(s):// 开头");
-        return;
-      }
-    } else if (importMode === "json") {
-      if (jsonCards.length === 0) {
-        setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
-        return;
-      }
-      if (jsonProbe && !jsonProbe.ok) {
-        setFormErr(jsonProbe.hint);
-        return;
-      }
-    } else {
-      if (txtCards.length === 0) {
-        setFormErr("请先选择 TXT 文件（TVBox txt / m3u 清单，可多选，≤4 个）");
-        return;
-      }
+    if (!/^https?:\/\//i.test(subUrl.trim())) {
+      setFormErr("订阅地址需以 http(s):// 开头");
+      return;
     }
     setSubmitting(true);
     setFormErr("");
-    setUploadPct(0);
     try {
-      if (importMode === "url") {
-        const r = await post<{
-          channelCount: number;
-          imported: number;
-          skipped: number;
-          duplicated: number;
-        }>("/tvbox/subs", {
-          name: name.trim(),
-          subUrl: subUrl.trim(),
-          tagIds,
-        });
-        const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
-        const dupNote =
-          r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
-        flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
-        setModalOpen(false);
-        reload();
-      } else if (importMode === "txt") {
-        if (txtCards.length === 0) {
-          // 前置校验已拦截，此处仅兜底
-          setFormErr("请先选择 TXT 文件（TVBox txt / m3u 清单，可多选，≤4 个）");
-          return;
-        }
-        // txt 不做内容预判（服务端逐条探活），全部已选文件直接提交
-        const r = await uploadMultipart<TvboxTxtImportResult>(
-          "/tvbox/import-txt",
-          buildTxtImportForm(txtCards, name.trim(), tagIds),
-          (pct) => {
-            setUploadPct(pct);
-          },
-        );
-        const imported = typeof r.alive === "number" ? r.alive : (r.imported ?? 0);
-        const skipped = typeof r.dead === "number" ? r.dead : (r.skipped ?? 0);
-        const duplicated = r.duplicated ?? 0;
-        const skippedNote = skipped > 0 ? `/跳过 ${skipped} 条无效` : "";
-        const dupNote = duplicated > 0 ? `/去重 ${duplicated} 条` : "";
-        flash(`导入成功：导入 ${imported} 条(探活通过)${skippedNote}${dupNote}`);
-        setModalOpen(false);
-        reload();
-      } else {
-        if (jsonCards.length === 0) {
-          // 前置校验已拦截，此处仅兜底类型窄化
-          setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
-          return;
-        }
-        // 只提交能识别的文件（无法识别的卡片在 UI 单独标红可删，这里再兜底过滤）
-        const okFiles = jsonCards.filter((c) => c.probe.ok).map((c) => c.file);
-        const r = await uploadJsonImport(
-          "/tvbox/import-json",
-          buildJsonImportForm(okFiles.length > 0 ? okFiles : jsonCards.map((c) => c.file), name.trim(), tagIds),
-          (pct) => {
-            setUploadPct(pct);
-          },
-        );
-        if (r && typeof r.taskId === "string" && r.taskId) {
-          // 异步任务：与后端 import 协议一致——立即提示已提交，进度由服务端后台跑
-          flash(`文件已上传，导入任务已提交（task ${r.taskId.slice(0, 8)}…），完成后频道将出现在列表`);
-        } else {
-          const imported = r && typeof r.imported === "number" ? r.imported : 0;
-          const skipped = r && typeof r.skipped === "number" ? r.skipped : 0;
-          const duplicated = r && typeof r.duplicated === "number" ? r.duplicated : 0;
-          const skippedNote = skipped > 0 ? `，跳过 ${skipped} 条不可达` : "";
-          const dupNote = duplicated > 0 ? `，去重合并 ${duplicated} 条重复频道` : "";
-          flash(`导入成功：导入 ${imported} 条${skippedNote}${dupNote}`);
-        }
-        setModalOpen(false);
-        reload();
-      }
+      const r = await post<{
+        channelCount: number;
+        imported: number;
+        skipped: number;
+        duplicated: number;
+      }>("/tvbox/subs", {
+        name: name.trim(),
+        subUrl: subUrl.trim(),
+        tagIds,
+      });
+      const skippedNote = r.skipped > 0 ? `，跳过 ${r.skipped} 条不可达` : "";
+      const dupNote =
+        r.duplicated > 0 ? `，去重合并 ${r.duplicated} 条重复频道` : "";
+      flash(`订阅成功：导入 ${r.imported} 条${skippedNote}${dupNote}`);
+      setUrlModalOpen(false);
+      reload();
     } catch (e) {
       setFormErr(friendlyError(e));
     } finally {
       setSubmitting(false);
-      setUploadPct(null);
     }
   };
 
@@ -1207,7 +899,10 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
             </button>
           )}
           <button className="btn btn-primary" onClick={openCreate}>
-            ＋ 添加订阅源
+            📤 上传导入
+          </button>
+          <button className="btn" onClick={openUrlModal}>
+            📡 订阅地址
           </button>
         </span>
       </div>
@@ -1219,7 +914,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         <div className="empty">加载中…</div>
       ) : subs.length === 0 ? (
         <div className="empty" style={{ padding: "40px 0" }}>
-          还没有订阅源，点「添加订阅源」导入第一批频道
+          还没有订阅源，点「📤 上传导入」导入第一批频道
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
@@ -1280,49 +975,23 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         </Modal>
       )}
 
-      {modalOpen && (
-        <Modal title="添加 TVBox 订阅源" onClose={() => setModalOpen(false)} width={480}>
-          {formErr && <div className="alert alert-error">{formErr}</div>}
+      {/* 统一「📤 上传导入」弹窗：txt/json 文件统一走 /api/content/import */}
+      {importOpen && (
+        <ContentImportDialog
+          tags={tagList}
+          onTagsChanged={onTagsChanged}
+          onClose={() => setImportOpen(false)}
+          onImported={() => {
+            setImportOpen(false);
+            reload();
+          }}
+        />
+      )}
 
-          {/* 导入方式切换：📡 订阅地址 / 📁 本地 JSON 导入 / 📄 TXT 导入 */}
-          <div className="field">
-            <label>导入方式</label>
-            <div className="flex" style={{ gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className={importMode === "url" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                disabled={submitting}
-                onClick={() => {
-                  setImportMode("url");
-                  setFormErr("");
-                }}
-              >
-                📡 订阅地址
-              </button>
-              <button
-                type="button"
-                className={importMode === "json" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                disabled={submitting}
-                onClick={() => {
-                  setImportMode("json");
-                  setFormErr("");
-                }}
-              >
-                📁 JSON 文件
-              </button>
-              <button
-                type="button"
-                className={importMode === "txt" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                disabled={submitting}
-                onClick={() => {
-                  setImportMode("txt");
-                  setFormErr("");
-                }}
-              >
-                📄 TXT 文件
-              </button>
-            </div>
-          </div>
+      {/* 📡 订阅地址 URL 手动导入（次要入口：拉取远端 URL 解析导入） */}
+      {urlModalOpen && (
+        <Modal title="添加 TVBox 订阅源" onClose={() => !submitting && setUrlModalOpen(false)} width={480}>
+          {formErr && <div className="alert alert-error">{formErr}</div>}
 
           <div className="field">
             <label>订阅名称 *</label>
@@ -1331,301 +1000,40 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
               value={name}
               maxLength={128}
               placeholder="例如：综合频道包"
+              disabled={submitting}
               onChange={(e) => setName(e.target.value)}
             />
           </div>
 
-          {importMode === "url" ? (
-            <div className="field">
-              <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
-              <input
-                className="input"
-                value={subUrl}
-                maxLength={512}
-                placeholder="例如 https://example.com/live.txt"
-                onChange={(e) => setSubUrl(e.target.value)}
-              />
-            </div>
-          ) : importMode === "txt" ? (
-            <div className="field">
-              <label>TXT 清单文件 *（TVBox txt / m3u，可多选 ≤4 个，单文件 ≤20MB）</label>
-              <div
-                style={{
-                  border: `1px dashed ${txtDragging ? "var(--accent)" : "var(--border)"}`,
-                  borderRadius: 10,
-                  padding: "18px 14px",
-                  textAlign: "center",
-                  background: txtDragging ? "rgba(127,127,127,.12)" : "transparent",
-                  cursor: submitting ? "not-allowed" : "pointer",
-                }}
-                onClick={() => {
-                  if (!submitting) txtInputRef.current?.click();
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (!submitting) setTxtDragging(true);
-                }}
-                onDragLeave={() => setTxtDragging(false)}
-                onDrop={onTxtDrop}
-              >
-                {txtCards.length > 0 ? (
-                  <div style={{ display: "grid", gap: 8 }}>
-                    {txtCards.map((f, i) => (
-                      <div
-                        key={`${f.name}_${i}`}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                          padding: "10px 12px",
-                          borderRadius: 12,
-                          border: "1px solid rgba(var(--fg-rgb),0.12)",
-                          background: "rgba(var(--fg-rgb),0.04)",
-                        }}
-                      >
-                        <span style={{ fontSize: 20, flexShrink: 0 }}>📄</span>
-                        <div style={{ minWidth: 0, flex: 1, textAlign: "left" }}>
-                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                            <b style={{ fontSize: 13 }}>{f.name}</b>
-                            <span className="muted small">{(f.size / 1024).toFixed(0)} KB</span>
-                          </div>
-                          <div className="muted small" style={{ marginTop: 2 }}>
-                            提交后由服务端解析并逐条探活
-                          </div>
-                        </div>
-                        <button
-                          className="btn btn-sm"
-                          aria-label={`移除 ${f.name}`}
-                          title="移除此文件"
-                          disabled={submitting}
-                          onClick={() => removeTxtCard(i)}
-                          style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
-                        >
-                          🗑
-                        </button>
-                      </div>
-                    ))}
-                    <div
-                      className="muted small"
-                      style={{ textAlign: "center", cursor: submitting ? "not-allowed" : "pointer", padding: "6px 0" }}
-                      onClick={() => {
-                        if (!submitting) txtInputRef.current?.click();
-                      }}
-                    >
-                      ＋ 继续添加文件（最多 4 个）
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div style={{ fontSize: 22 }}>📄</div>
-                    <div className="small" style={{ marginTop: 4 }}>
-                      点击选择或拖拽 TXT 文件到此处（可多选）
-                    </div>
-                    <div className="muted small" style={{ marginTop: 2 }}>
-                      支持 TVBox「分类,#genre#」清单 / m3u / 纯 URL 列表，服务端自动识别并探活
-                    </div>
-                  </>
-                )}
-              </div>
-              {/* 原生 file input：accept 限定 .txt/.m3u；点击拖拽区触发 */}
-              <input
-                ref={txtInputRef}
-                type="file"
-                accept=".txt,.m3u,.m3u8,text/plain"
-                multiple
-                style={{ display: "none" }}
-                disabled={submitting}
-                onChange={(e) => {
-                  onPickTxtFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-            </div>
-          ) : (
-            <div className="field">
-              <label>测活结果 JSON 文件 *（results.json / streams.json，≤20MB）</label>
-              <div
-                style={{
-                  border: `1px dashed ${jsonDragging ? "var(--accent)" : "var(--border)"}`,
-                  borderRadius: 10,
-                  padding: "18px 14px",
-                  textAlign: "center",
-                  background: jsonDragging ? "rgba(127,127,127,.12)" : "transparent",
-                  cursor: submitting ? "not-allowed" : "pointer",
-                }}
-                onClick={() => {
-                  if (!submitting) fileInputRef.current?.click();
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (!submitting) setJsonDragging(true);
-                }}
-                onDragLeave={() => setJsonDragging(false)}
-                onDrop={onJsonDrop}
-              >
-                {jsonCards.length > 0 ? (
-                  <div style={{ display: "grid", gap: 8 }}>
-                    {jsonCards.map((c, i) => (
-                      <div
-                        key={`${c.file.name}_${i}`}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                          padding: "10px 12px",
-                          borderRadius: 12,
-                          border: `1px solid ${c.probe.ok ? "rgba(var(--fg-rgb),0.12)" : "rgba(239,68,68,0.45)"}`,
-                          background: c.probe.ok ? "rgba(var(--fg-rgb),0.04)" : "rgba(239,68,68,0.08)",
-                        }}
-                      >
-                        <span style={{ fontSize: 20, flexShrink: 0 }}>
-                          {c.probe.ok ? (c.probe.kind === "streams" ? "🛰" : "📡") : "⚠️"}
-                        </span>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                            <b style={{ fontSize: 13 }}>{c.file.name}</b>
-                            <span className="muted small">{(c.file.size / 1024).toFixed(0)} KB</span>
-                            {c.probe.ok && c.probe.count != null && (
-                              <span
-                                className="small"
-                                style={{
-                                  color: "var(--accent, #3b82f6)",
-                                  background: "rgba(59,130,246,0.12)",
-                                  borderRadius: 999,
-                                  padding: "1px 8px",
-                                }}
-                              >
-                                {c.probe.count} 条候选
-                              </span>
-                            )}
-                            {!c.probe.ok && (
-                              <span
-                                className="small"
-                                style={{ color: "#ef4444", background: "rgba(239,68,68,0.12)", borderRadius: 999, padding: "1px 8px" }}
-                              >
-                                无法识别
-                              </span>
-                            )}
-                          </div>
-                          <div className="muted small" style={{ marginTop: 2 }}>
-                            {c.probe.ok ? c.probe.hint : c.probe.hint.slice(0, 60)}
-                          </div>
-                        </div>
-                        <button
-                          className="btn btn-sm"
-                          aria-label={`移除 ${c.file.name}`}
-                          title="移除此文件"
-                          disabled={submitting}
-                          onClick={() => removeJsonCard(i)}
-                          style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
-                        >
-                          🗑
-                        </button>
-                      </div>
-                    ))}
-                    <div
-                      className="muted small"
-                      style={{ textAlign: "center", cursor: submitting ? "not-allowed" : "pointer", padding: "6px 0" }}
-                      onClick={() => {
-                        if (!submitting) fileInputRef.current?.click();
-                      }}
-                    >
-                      ＋ 继续添加文件（最多 4 个，自动配对解析）
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div style={{ fontSize: 22 }}>📁</div>
-                    <div className="small" style={{ marginTop: 4 }}>
-                      点击选择或拖拽 JSON 文件到此处（可多选）
-                    </div>
-                    <div className="muted small" style={{ marginTop: 2 }}>
-                      支持测活脚本输出的 results.json / streams.json，多文件自动配对解析
-                    </div>
-                  </>
-                )}
-              </div>
-              {/* 原生 file input：accept 限定 .json；点击拖拽区触发 */}
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                multiple
-                style={{ display: "none" }}
-                disabled={submitting}
-                onChange={(e) => {
-                  onPickJsonFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-            </div>
-          )}
-
-          {/* 所属标签：导入的频道批量绑标签（可多选可不选） */}
           <div className="field">
-            <label>所属标签（导入频道统一挂上，可多选可不选）</label>
+            <label>订阅地址 *（http(s):// 的 TXT / M3U / config.json）</label>
+            <input
+              className="input"
+              value={subUrl}
+              maxLength={512}
+              placeholder="例如 https://example.com/live.txt"
+              disabled={submitting}
+              onChange={(e) => setSubUrl(e.target.value)}
+            />
+          </div>
+
+          {/* 所属标签：可多选可不选 */}
+          <div className="field">
+            <label>所属标签（导入的频道批量绑标签，可多选可不选）</label>
             <TagPicker tags={tagList} selected={tagIds} onChange={setTagIds} disabled={submitting} onTagsChanged={onTagsChanged} />
           </div>
 
-          {importMode === "url" ? (
-            <p className="muted small" style={{ margin: "0 0 14px" }}>
-              提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
-              解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），大订阅（数百频道）全程约 2-3 分钟，
-              <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重（同一频道多个源只保留先导入的），
-              导入完成后提示「导入 N 条 / 跳过 M 条不可达 / 去重合并 D 条重复频道」。
-            </p>
-          ) : importMode === "txt" ? (
-            <p className="muted small" style={{ margin: "0 0 14px" }}>
-              上传 TVBox txt / m3u / 纯 URL 清单文件，服务端解析（「分类,#genre#」分类行自动识别）后
-              <strong>逐条探测可达性</strong>（5 秒超时，并发 8），<strong>只导入探活通过的频道</strong>，
-              无效条目跳过不入库，与其他订阅重复的自动去重；
-              导入完成后提示「导入 N 条(探活通过) / 跳过 M 条无效 / 去重 D」。
-            </p>
-          ) : (
-            <p className="muted small" style={{ margin: "0 0 14px" }}>
-              上传本地测活结果 JSON（直播源测活脚本输出的 results.json / streams.json），服务端解析后
-              <strong>自动导入其中已存活的直播源</strong>；与其他频道重复的自动去重，无效条目跳过不入库。
-              另有 📄 TXT 模式支持 TVBox txt / m3u 清单。
-            </p>
-          )}
-
-          {/* 上传进度条（JSON / TXT 模式、XHR 上传期间显示） */}
-          {(importMode === "json" || importMode === "txt") && uploadPct !== null && (
-            <div className="field">
-              <div className="flex between small" style={{ marginBottom: 4 }}>
-                <span>上传中…</span>
-                <span className="muted">{uploadPct}%</span>
-              </div>
-              <div style={{ height: 8, borderRadius: 4, background: "rgba(127,127,127,.25)", overflow: "hidden" }}>
-                <div
-                  style={{
-                    width: `${Math.max(2, uploadPct)}%`,
-                    height: "100%",
-                    background: "var(--accent)",
-                    transition: "width .2s ease",
-                  }}
-                />
-              </div>
-            </div>
-          )}
+          <p className="muted small" style={{ margin: "0 0 14px" }}>
+            提交后服务端立即拉取解析：TXT「名称,url」、M3U #EXTINF、config.json 三种格式自动识别；
+            解析出的每条频道会先<strong>逐条探测可达性</strong>（5 秒超时，并发 8），
+            <strong>不可达的频道直接跳过不入库</strong>，与其他订阅重复的频道自动去重。
+          </p>
 
           <div className="flex" style={{ gap: 10 }}>
-            <button
-              className="btn btn-primary"
-              disabled={submitting}
-              onClick={() => void submit()}
-            >
-              {submitting
-                ? importMode !== "url"
-                  ? typeof uploadPct === "number"
-                    ? `上传中 ${uploadPct}%…`
-                    : "解析探活导入中，请勿关闭…"
-                  : "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）"
-                : importMode !== "url"
-                  ? "开始导入"
-                  : "添加订阅"}
+            <button className="btn btn-primary" disabled={submitting} onClick={() => void submit()}>
+              {submitting ? "拉取解析+逐条预检中…（大订阅约2-3分钟，请勿关闭）" : "添加订阅"}
             </button>
-            <button className="btn" onClick={() => setModalOpen(false)}>
+            <button className="btn" disabled={submitting} onClick={() => setUrlModalOpen(false)}>
               取消
             </button>
           </div>
@@ -1808,16 +1216,12 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
 
 /* ---------------- 合并页主体 ---------------- */
 
-type TabKey = "direct" | "tvbox" | "tags" | "bili" | "huya" | "douyu" | "douyin";
+type TabKey = "direct" | "tools";
 
+/** 主视图分区：内容管理默认展示，工具（平台遍历/标签）作为折叠入口 */
 const TABS: { key: TabKey; label: string }[] = [
-  { key: "direct", label: "🔗 直链内容" },
-  { key: "tvbox", label: "🤖 TVBox 订阅" },
-  { key: "tags", label: "🏷 标签管理" },
-  { key: "bili", label: "📺 哔哩哔哩" },
-  { key: "huya", label: "🦌 虎牙" },
-  { key: "douyu", label: "🐟 斗鱼" },
-  { key: "douyin", label: "🎵 抖音" },
+  { key: "direct", label: "🔗 内容源" },
+  { key: "tools", label: "🛠 平台遍历与标签" },
 ];
 
 export default function AdminContentSources() {
@@ -1857,13 +1261,21 @@ export default function AdminContentSources() {
         ))}
       </div>
 
-      {tab === "direct" && <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />}
-      {tab === "tvbox" && <TvboxPanel tags={tags} onTagsChanged={reloadTags} />}
-      {tab === "tags" && <TagManagePanel tags={tags} onChanged={reloadTags} />}
-      {tab === "bili" && <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={reloadTags} />}
-      {tab === "huya" && <BiliImportPanel platform="huya" label="虎牙" emoji="🦌" onChanged={reloadTags} />}
-      {tab === "douyu" && <BiliImportPanel platform="douyu" label="斗鱼" emoji="🐟" onChanged={reloadTags} />}
-      {tab === "douyin" && <DouyinManualPanel onChanged={reloadTags} />}
+      {tab === "direct" && (
+        <div style={{ display: "grid", gap: 18 }}>
+          <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />
+          <TvboxPanel tags={tags} onTagsChanged={reloadTags} />
+        </div>
+      )}
+      {tab === "tools" && (
+        <div style={{ display: "grid", gap: 18 }}>
+          <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={reloadTags} />
+          <BiliImportPanel platform="huya" label="虎牙" emoji="🦌" onChanged={reloadTags} />
+          <BiliImportPanel platform="douyu" label="斗鱼" emoji="🐟" onChanged={reloadTags} />
+          <DouyinManualPanel onChanged={reloadTags} />
+          <TagManagePanel tags={tags} onChanged={reloadTags} />
+        </div>
+      )}
     </div>
   );
 }
