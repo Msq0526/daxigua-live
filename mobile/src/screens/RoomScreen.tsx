@@ -417,6 +417,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         if (s == null) return null;
         if (s <= 1) {
           clearInterval(t);
+          // 标记本地门禁原因：防止服务端心跳（redirect/免费房返回 ok）把遮罩清掉
+          paywallRef.current = "site_trial_expired";
           setPaywall((p) => p ?? "site_trial_expired");
           setTrialLeft(null);
           return 0;
