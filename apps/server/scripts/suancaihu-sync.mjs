@@ -9,15 +9,21 @@
  *    → 把当前清单作为 TXT 走统一导入管道（探活过滤死链 → 建房上架直播广场）；
  * 4. 无变化则跳过本轮。
  *
- * 运行：node apps/server/scripts/suancaihu-sync.mjs
+ * 运行：node apps/server/scripts/suancaihu-sync.mjs          （常驻循环，24h 无人值守）
+ *       node apps/server/scripts/suancaihu-sync.mjs --once   （单轮同步后退出，适合 cron）
+ * Linux 服务器（无显示器）：Chrome 以「有头」模式跑在 Xvfb 虚拟屏幕里，Turnstile 才能通过：
+ *   apt install -y xvfb chromium-browser   （或 google-chrome-stable）
+ *   xvfb-run -a node apps/server/scripts/suancaihu-sync.mjs
+ * 常驻自启：见 apps/server/scripts/install-sync-linux.sh（systemd）与
+ *           apps/server/scripts/install-sync-windows.ps1（Windows 计划任务）。
  * 配置（.env 或环境变量）：
  *   SUANCAIHU_URL        站点地址（默认 https://live.suancaihu.eu.org/）
  *   SUANCAIHU_PASSWORD   访问密码（默认 ghs）
  *   SYNC_INTERVAL_MINUTES 同步间隔分钟（默认 30）
  *   PLATFORM_URL         平台地址（默认 http://localhost:3000）
  *   SYNC_BOT_USER / SYNC_BOT_PASS  平台同步机器人账号（默认 sync-bot）
- *   CHROME_PATH          Chrome 可执行路径（默认自动探测）
- *   HEADLESS             true = 无头模式（默认 false，Turnstile 对有头窗口更稳）
+ *   CHROME_PATH          Chrome 可执行路径（默认自动探测：Windows/Linux 常见路径）
+ *   HEADLESS             true = 无头模式（默认 false；Linux 下配合 xvfb-run 保持有头）
  */
 
 import puppeteer from "puppeteer-core";
@@ -52,9 +58,16 @@ const SUB_NAME = "聚合站同步";
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
+  // Windows
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
   process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe") : "",
+  // Linux
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium-browser",
+  "/usr/bin/chromium",
+  "/snap/bin/chromium",
 ].filter(Boolean);
 
 function log(...args) {
@@ -239,6 +252,8 @@ async function syncOnce(page) {
   return { ok: true, count: channels.length, ...result };
 }
 
+const ONCE = process.argv.includes("--once");
+
 async function main() {
   const chromePath = findChrome();
   log(`启动 Chrome（${HEADLESS ? "无头" : "有头"}）：${chromePath}`);
@@ -256,7 +271,6 @@ async function main() {
   const page = (await browser.pages())[0] || (await browser.newPage());
   await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
 
-  log(`同步机器人启动：每 ${INTERVAL_MIN} 分钟同步一次（Ctrl+C 退出）`);
   let running = false;
   const tick = async () => {
     if (running) return;
@@ -264,15 +278,35 @@ async function main() {
     try {
       const r = await syncOnce(page);
       if (r.reason) log(`本轮未同步：${r.reason}`);
+      return !r.ok ? false : true;
     } catch (e) {
       log(`⚠️ 同步出错：${e instanceof Error ? e.message : String(e)}（下轮重试）`);
+      return false;
     } finally {
       running = false;
     }
   };
 
+  // 单轮模式（--once）：同步一轮后退出——给 cron/调度器用
+  if (ONCE) {
+    const ok = await tick();
+    await browser.close().catch(() => undefined);
+    process.exit(ok ? 0 : 1);
+  }
+
+  log(`同步机器人启动：每 ${INTERVAL_MIN} 分钟同步一次（Ctrl+C 退出）`);
   await tick(); // 启动即同步一轮
-  setInterval(() => void tick(), INTERVAL_MIN * 60_000);
+  const timer = setInterval(() => void tick(), INTERVAL_MIN * 60_000);
+  timer.unref?.();
+
+  // 优雅退出（systemd stop / Ctrl+C）：关浏览器释放 profile 锁
+  const shutdown = async () => {
+    log("收到退出信号，关闭浏览器…");
+    await browser.close().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 main().catch((e) => {
