@@ -17,7 +17,9 @@ import {
   danmakuApi,
   giftApi,
   loadToken,
+  lotteryApi,
   micApi,
+  redpacketApi,
   roomApi,
   vipApi,
   walletApi,
@@ -25,7 +27,10 @@ import {
   type DanmakuItem,
   type EntryEffectTier,
   type GiftDef,
+  type LotteryInfo,
+  type LotteryStatus,
   type MicInfo,
+  type RedpacketItem,
   type RoomEntryMessage,
   type RoomListItem,
   type VipStatus,
@@ -99,6 +104,25 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const [payBusy, setPayBusy] = useState(false);
   const [payMsg, setPayMsg] = useState("");
   const [banner, setBanner] = useState<RoomEntryMessage | null>(null);
+  /** 红包/抽奖面板开关（与礼物行同级的图标按钮切换） */
+  const [panel, setPanel] = useState<"none" | "redpacket" | "lottery">("none");
+  const [redpackets, setRedpackets] = useState<RedpacketItem[]>([]);
+  const [lottery, setLottery] = useState<LotteryInfo | null>(null);
+  const [lotteryStatus, setLotteryStatus] = useState<LotteryStatus | null>(null);
+  /** 抢红包结果 toast（金额 / 错误文案，3s 自动消失） */
+  const [rpToast, setRpToast] = useState<{ text: string; ok: boolean } | null>(null);
+  const rpToastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 抽奖倒计时（每秒跳一次，仅面板打开且有活动抽奖时计算） */
+  const [lotteryTick, setLotteryTick] = useState(Date.now());
+  /** 面板发送表单 */
+  const [rpTotal, setRpTotal] = useState("100");
+  const [rpCount, setRpCount] = useState("10");
+  const [rpMode, setRpMode] = useState<"random" | "equal">("random");
+  const [rpBusy, setRpBusy] = useState(false);
+  const [ltTitle, setLtTitle] = useState("幸运抽奖");
+  const [ltWinners, setLtWinners] = useState("1");
+  const [ltDuration, setLtDuration] = useState("60");
+  const [ltBusy, setLtBusy] = useState(false);
   const bannerAnim = useRef(new Animated.Value(0)).current;
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const socketRef = useRef<Socket | null>(null);
@@ -147,6 +171,58 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 红包列表刷新（web 同款：初始拉一次 + redpacket.created/claimed ws 事件驱动） */
+  const loadRedpackets = useCallback(() => {
+    redpacketApi
+      .list(roomId)
+      .then(setRedpackets)
+      .catch(() => undefined);
+  }, [roomId]);
+
+  /** 当前抽奖刷新（lottery.started/joined/drawn ws 事件驱动） */
+  const loadLottery = useCallback(() => {
+    lotteryApi
+      .get(roomId)
+      .then(setLottery)
+      .catch(() => undefined);
+  }, [roomId]);
+
+  /** 房主抽奖配额（非房主返回 null；admin 不拉） */
+  const loadLotteryStatus = useCallback(() => {
+    if (!user?.isSuperAdmin)
+      lotteryApi
+        .status(roomId)
+        .then(setLotteryStatus)
+        .catch(() => undefined);
+  }, [roomId, user?.isSuperAdmin]);
+
+  useEffect(() => {
+    loadRedpackets();
+    loadLottery();
+    loadLotteryStatus();
+  }, [loadRedpackets, loadLottery, loadLotteryStatus]);
+
+  /** 面板 toast：抢红包金额/失败文案，3s 自动消失 */
+  const showRpToast = useCallback((text: string, ok: boolean) => {
+    if (rpToastTimer.current) clearTimeout(rpToastTimer.current);
+    setRpToast({ text, ok });
+    rpToastTimer.current = setTimeout(() => setRpToast(null), 3000);
+  }, []);
+
+  // 抽奖进行中每秒跳一次倒计时（面板打开时才渲染剩余时间）
+  useEffect(() => {
+    if (panel !== "lottery" || !lottery || lottery.drawn) return;
+    const t = setInterval(() => setLotteryTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [panel, lottery]);
+
+  // 卸载清理 toast 定时器
+  useEffect(() => {
+    return () => {
+      if (rpToastTimer.current) clearTimeout(rpToastTimer.current);
+    };
+  }, []);
 
   // 观看心跳：每 10 秒；房主自己（mode=owner）跳过；402 → 弹付费墙并停发心跳（购买成功后由 resumeRef 恢复）
   const resumeHeartbeatRef = useRef<(() => void) | null>(null);
@@ -258,6 +334,41 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket.on("mic.updated", () => {
         void micApi.list(roomId).then(setMic).catch(() => undefined);
       });
+      // 红包/抽奖事件驱动刷新（与 Web Room.tsx 同一套事件）
+      socket.on("redpacket.created", (p: { roomId?: string }) => {
+        if (p?.roomId && p.roomId !== roomId) return;
+        loadRedpackets();
+      });
+      socket.on("redpacket.claimed", (p: { roomId?: string }) => {
+        if (p?.roomId && p.roomId !== roomId) return;
+        loadRedpackets();
+      });
+      socket.on("lottery.started", (p: { roomId?: string }) => {
+        if (p?.roomId && p.roomId !== roomId) return;
+        loadLottery();
+        loadLotteryStatus();
+      });
+      socket.on("lottery.joined", (p: { roomId?: string }) => {
+        if (p?.roomId && p.roomId !== roomId) return;
+        loadLottery();
+      });
+      // 开奖后服务端清掉「当前抽奖」：用事件快照直接展示中奖结果（重拉会变 null）
+      socket.on(
+        "lottery.drawn",
+        (p: { id: string; roomId?: string; winnerNames?: string[]; winners?: string[]; participants?: number }) => {
+          if (p?.roomId && p.roomId !== roomId) return;
+          setLottery((prev) =>
+            prev && prev.id === p.id
+              ? {
+                  ...prev,
+                  drawn: true,
+                  winners: p.winnerNames ?? p.winners ?? [],
+                  participants: p.participants ?? prev.participants,
+                }
+              : prev,
+          );
+        },
+      );
       socket.on("presence", (p: { registeredCount: number }) => {
         setRoom((prev) => (prev ? { ...prev, viewerCount: p.registeredCount } : prev));
       });
@@ -338,6 +449,100 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     }
   };
 
+  /* ---------------- 红包：抢 / 发（成功后刷新列表 + 余额） ---------------- */
+
+  const claimRedpacket = async (id: string) => {
+    try {
+      const r = await redpacketApi.claim(id);
+      showRpToast(`🎉 抢到 ${r.amount} 币`, true);
+    } catch (e) {
+      showRpToast((e as Error).message, false);
+    } finally {
+      loadRedpackets();
+      const w = await walletApi.balance().catch(() => null);
+      if (w) setCoins(w.coins);
+    }
+  };
+
+  const createRedpacket = async () => {
+    if (rpBusy) return;
+    const total = Math.floor(Number(rpTotal));
+    const count = Math.floor(Number(rpCount));
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(count) || count < 1) {
+      showRpToast("请填写有效的金额与个数", false);
+      return;
+    }
+    setRpBusy(true);
+    try {
+      await redpacketApi.create(roomId, total, count, rpMode);
+      showRpToast("🧧 红包已发出", true);
+      loadRedpackets();
+      const w = await walletApi.balance().catch(() => null);
+      if (w) setCoins(w.coins);
+    } catch (e) {
+      showRpToast((e as Error).message, false);
+    } finally {
+      setRpBusy(false);
+    }
+  };
+
+  /* ---------------- 抽奖：参与 / 开奖 / 发起 ---------------- */
+
+  const joinLottery = async (id: string) => {
+    try {
+      await lotteryApi.join(id);
+      showRpToast("✅ 已参与抽奖", true);
+    } catch (e) {
+      showRpToast((e as Error).message, false);
+    } finally {
+      loadLottery();
+    }
+  };
+
+  const drawLottery = async (id: string) => {
+    if (ltBusy) return;
+    setLtBusy(true);
+    try {
+      const r = await lotteryApi.draw(id);
+      // 开奖后服务端已清除当前抽奖：直接用返回值展示中奖名单
+      setLottery((prev) =>
+        prev && prev.id === id
+          ? { ...prev, drawn: true, winners: r.winnerNames ?? r.winners }
+          : prev,
+      );
+      showRpToast(`🎊 开奖完成：${(r.winnerNames ?? r.winners).join("、") || "无人参与"}`, true);
+    } catch (e) {
+      showRpToast((e as Error).message, false);
+    } finally {
+      setLtBusy(false);
+    }
+  };
+
+  const createLottery = async () => {
+    if (ltBusy) return;
+    const winnerCount = Math.floor(Number(ltWinners));
+    const durationSec = Math.floor(Number(ltDuration));
+    if (!Number.isFinite(winnerCount) || winnerCount < 1) {
+      showRpToast("中奖人数至少 1 人", false);
+      return;
+    }
+    if (!Number.isFinite(durationSec) || durationSec < 10) {
+      showRpToast("倒计时至少 10 秒", false);
+      return;
+    }
+    setLtBusy(true);
+    try {
+      const r = await lotteryApi.create(roomId, ltTitle.trim() || "幸运抽奖", winnerCount, durationSec);
+      showRpToast(r.free ? "🎰 抽奖已发起（今日免费额度内）" : `🎰 已发起（扣 ${r.charged} 币）`, true);
+      loadLottery();
+      loadLotteryStatus();
+    } catch (e) {
+      showRpToast((e as Error).message, false);
+    } finally {
+      setLtBusy(false);
+    }
+  };
+
   // 付费墙内购买 VIP：成功 → 解除付费墙并恢复心跳（恢复后立即跳一拍拿新权限）
   const buyVip = async () => {
     setPayBusy(true);
@@ -381,6 +586,49 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
 
   /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦入口（与 Web 端一致） */
   const viewOnly = room.roomType === "redirect";
+
+  /** 抽奖剩余秒数（面板打开且活动抽奖未开奖时显示） */
+  const lotteryLeftSec =
+    panel === "lottery" && lottery && !lottery.drawn
+      ? Math.max(0, Math.ceil((lottery.endsAt - lotteryTick) / 1000))
+      : 0;
+  const isOwner = !!user && user.id === room.ownerId;
+
+  /** 红包面板列表项（可抢状态 = 未过期且未抢完） */
+  const renderRedpacketRow = (r: RedpacketItem) => {
+    const done = r.expired || r.empty;
+    return (
+      <View key={r.id} style={[styles.rpRow, done && styles.rpRowDone]}>
+        <Text style={styles.rpIcon}>🧧</Text>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.rpTitle}>
+            {r.total} 币
+            <Text style={styles.rpMeta}>
+              {"  "}
+              {r.mode === "random" ? "拼手气" : "均分"} · {r.claimed}/{r.count} 已抢
+            </Text>
+          </Text>
+          <View style={styles.rpProgressBg}>
+            <View
+              style={[
+                styles.rpProgressBar,
+                { width: `${Math.min(100, (r.claimed / Math.max(1, r.count)) * 100)}%` as `${number}%` },
+              ]}
+            />
+          </View>
+        </View>
+        <Pressable
+          style={[styles.rpClaimBtn, done && styles.rpClaimBtnDone]}
+          disabled={done || !user}
+          onPress={() => void claimRedpacket(r.id)}
+        >
+          <Text style={[styles.rpClaimText, done && styles.rpClaimTextDone]}>
+            {r.expired ? "已过期" : r.empty ? "已抢光" : "抢"}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  };
 
   return (
     <KeyboardAvoidingView
@@ -554,6 +802,173 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
                 <Text style={styles.giftPrice}>{g.price} 币</Text>
               </Pressable>
             ))}
+          </View>
+        ) : null}
+
+        {/* 互动入口行：与礼物行同级（红包🧧 / 抽奖🎁图标）；admin 只看不玩，隐藏入口 */}
+        {!viewOnly && !isSuperAdmin ? (
+          <View style={styles.interactRow}>
+            <Pressable
+              style={[styles.interactBtn, panel === "redpacket" && styles.interactBtnActive]}
+              onPress={() => setPanel((p) => (p === "redpacket" ? "none" : "redpacket"))}
+            >
+              <Text style={styles.interactIcon}>🧧</Text>
+              <Text style={[styles.interactLabel, panel === "redpacket" && styles.interactLabelActive]}>
+                红包
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[styles.interactBtn, panel === "lottery" && styles.interactBtnActive]}
+              onPress={() => setPanel((p) => (p === "lottery" ? "none" : "lottery"))}
+            >
+              <Text style={styles.interactIcon}>🎁</Text>
+              <Text style={[styles.interactLabel, panel === "lottery" && styles.interactLabelActive]}>
+                抽奖
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {/* 红包面板 */}
+        {!viewOnly && !isSuperAdmin && panel === "redpacket" ? (
+          <View style={styles.panelCard}>
+            <Text style={styles.panelTitle}>🧧 红包</Text>
+            {redpackets.length === 0 ? (
+              <Text style={styles.panelEmpty}>暂无红包，发一个活跃气氛吧</Text>
+            ) : (
+              redpackets.map(renderRedpacketRow)
+            )}
+            {/* 发红包表单（未登录隐藏） */}
+            {user ? (
+              <>
+                <View style={styles.rpFormRow}>
+                  <TextInput
+                    style={styles.rpInput}
+                    keyboardType="number-pad"
+                    value={rpTotal}
+                    onChangeText={setRpTotal}
+                    placeholder="总金额"
+                    placeholderTextColor="#6b7280"
+                  />
+                  <TextInput
+                    style={styles.rpInput}
+                    keyboardType="number-pad"
+                    value={rpCount}
+                    onChangeText={setRpCount}
+                    placeholder="个数"
+                    placeholderTextColor="#6b7280"
+                  />
+                  <Pressable
+                    style={styles.rpModeBtn}
+                    onPress={() => setRpMode((m) => (m === "random" ? "equal" : "random"))}
+                  >
+                    <Text style={styles.rpModeText}>{rpMode === "random" ? "拼手气" : "均分"}</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.rpSendBtn, rpBusy && { opacity: 0.6 }]}
+                    disabled={rpBusy}
+                    onPress={() => void createRedpacket()}
+                  >
+                    <Text style={styles.rpSendText}>{rpBusy ? "发送中…" : "发红包"}</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.rpHint}>金额 1-99999 币 · 个数 1-100 · 24 小时有效</Text>
+              </>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 抽奖面板 */}
+        {!viewOnly && !isSuperAdmin && panel === "lottery" ? (
+          <View style={styles.panelCard}>
+            <View style={styles.ltHead}>
+              <Text style={styles.panelTitle}>🎰 抽奖 · 免费连麦 ×1</Text>
+              {lottery ? (
+                <Text style={styles.ltBadge}>👥 {lottery.participants}</Text>
+              ) : null}
+            </View>
+            {lottery ? (
+              <>
+                <Text style={styles.ltTitle}>{lottery.title}</Text>
+                <Text style={styles.ltMeta}>
+                  {lottery.drawn
+                    ? `已开奖 · 中奖 ${lottery.winnerCount} 人`
+                    : `⏳ 剩余 ${lotteryLeftSec}s · 中奖 ${lottery.winnerCount} 人`}
+                </Text>
+                {lottery.winners && lottery.winners.length > 0 ? (
+                  <Text style={styles.ltWinners}>🎉 中奖：{lottery.winners.join("、")}</Text>
+                ) : null}
+                <View style={styles.ltActions}>
+                  {!lottery.drawn && user ? (
+                    <Pressable style={styles.ltJoinBtn} onPress={() => void joinLottery(lottery.id)}>
+                      <Text style={styles.ltJoinText}>参与</Text>
+                    </Pressable>
+                  ) : null}
+                  {!lottery.drawn && isOwner ? (
+                    <Pressable
+                      style={[styles.ltDrawBtn, ltBusy && { opacity: 0.6 }]}
+                      disabled={ltBusy}
+                      onPress={() => void drawLottery(lottery.id)}
+                    >
+                      <Text style={styles.ltDrawText}>{ltBusy ? "开奖中…" : "开奖"}</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </>
+            ) : (
+              <Text style={styles.panelEmpty}>暂无进行中的抽奖</Text>
+            )}
+            {/* 房主发起表单（非房主隐藏） */}
+            {isOwner ? (
+              <>
+                <View style={styles.rpFormRow}>
+                  <TextInput
+                    style={[styles.rpInput, { flex: 2 }]}
+                    value={ltTitle}
+                    onChangeText={setLtTitle}
+                    placeholder="抽奖标题"
+                    placeholderTextColor="#6b7280"
+                  />
+                  <TextInput
+                    style={styles.rpInput}
+                    keyboardType="number-pad"
+                    value={ltWinners}
+                    onChangeText={setLtWinners}
+                    placeholder="人数"
+                    placeholderTextColor="#6b7280"
+                  />
+                  <TextInput
+                    style={styles.rpInput}
+                    keyboardType="number-pad"
+                    value={ltDuration}
+                    onChangeText={setLtDuration}
+                    placeholder="秒"
+                    placeholderTextColor="#6b7280"
+                  />
+                  <Pressable
+                    style={[styles.rpSendBtn, ltBusy && { opacity: 0.6 }]}
+                    disabled={ltBusy}
+                    onPress={() => void createLottery()}
+                  >
+                    <Text style={styles.rpSendText}>{ltBusy ? "发起中…" : "发起"}</Text>
+                  </Pressable>
+                </View>
+                {lotteryStatus ? (
+                  <Text style={styles.rpHint}>
+                    {lotteryStatus.freeLeft > 0
+                      ? `今日免费 ${lotteryStatus.freeLeft}/${lotteryStatus.dailyFree} 次，用完后每次 ${lotteryStatus.price} 币`
+                      : `今日免费次数已用完，下次发起需 ${lotteryStatus.price} 币`}
+                  </Text>
+                ) : null}
+              </>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 抢红包/抽奖结果 toast */}
+        {rpToast ? (
+          <View style={styles.rpToastBox} pointerEvents="none">
+            <Text style={[styles.rpToastText, !rpToast.ok && styles.rpToastErr]}>{rpToast.text}</Text>
           </View>
         ) : null}
       </ScrollView>
@@ -742,4 +1157,118 @@ const styles = StyleSheet.create({
     zIndex: 5,
   },
   trialText: { color: "#fff", fontSize: 11, fontWeight: "600" },
+  /* 红包/抽奖互动入口行（与礼物行同级） */
+  interactRow: { flexDirection: "row", paddingHorizontal: 12, paddingTop: 4, gap: 10 },
+  interactBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: "#141a24",
+    borderWidth: 1,
+    borderColor: "#1e293b",
+    gap: 6,
+  },
+  interactBtnActive: { borderColor: "#f59e0b", backgroundColor: "rgba(245,158,11,.12)" },
+  interactIcon: { fontSize: 18 },
+  interactLabel: { color: "#94a3b8", fontSize: 13, fontWeight: "600" },
+  interactLabelActive: { color: "#fbbf24" },
+  /* 面板卡片（红包/抽奖共用，同 micCard 底色） */
+  panelCard: { margin: 12, marginTop: 10, padding: 12, backgroundColor: "#141a24", borderRadius: 12 },
+  panelTitle: { color: "#e2e8f0", fontSize: 13, fontWeight: "600" },
+  panelEmpty: { color: "#475569", fontSize: 12, paddingVertical: 10 },
+  /* 红包列表行 */
+  rpRow: { flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 10 },
+  rpRowDone: { opacity: 0.45 },
+  rpIcon: { fontSize: 22 },
+  rpTitle: { color: "#f1f5f9", fontSize: 14, fontWeight: "600" },
+  rpMeta: { color: "#8b97a8", fontSize: 11, fontWeight: "400" },
+  rpProgressBg: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: "rgba(148,163,184,.18)",
+    marginTop: 6,
+    overflow: "hidden",
+  },
+  rpProgressBar: { height: 4, borderRadius: 2, backgroundColor: "#f59e0b" },
+  rpClaimBtn: {
+    backgroundColor: "#f59e0b",
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  rpClaimBtnDone: { backgroundColor: "#334155" },
+  rpClaimText: { color: "#1c1206", fontSize: 13, fontWeight: "700" },
+  rpClaimTextDone: { color: "#94a3b8" },
+  /* 发送表单行 */
+  rpFormRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10 },
+  rpInput: {
+    flex: 1,
+    minWidth: 56,
+    backgroundColor: "rgba(148,163,184,.10)",
+    borderWidth: 1,
+    borderColor: "#334155",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    color: "#f1f5f9",
+    fontSize: 13,
+  },
+  rpModeBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#475569",
+  },
+  rpModeText: { color: "#cbd5e1", fontSize: 12 },
+  rpSendBtn: { backgroundColor: "#f59e0b", borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
+  rpSendText: { color: "#1c1206", fontSize: 12, fontWeight: "700" },
+  rpHint: { color: "#64748b", fontSize: 11, marginTop: 8 },
+  /* 抽奖面板 */
+  ltHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  ltBadge: { color: "#94a3b8", fontSize: 12 },
+  ltTitle: { color: "#f1f5f9", fontSize: 15, fontWeight: "700", marginTop: 8 },
+  ltMeta: { color: "#8b97a8", fontSize: 12, marginTop: 4 },
+  ltWinners: { color: "#34d399", fontSize: 12, marginTop: 6 },
+  ltActions: { flexDirection: "row", gap: 10, marginTop: 10 },
+  ltJoinBtn: {
+    backgroundColor: "#2563eb",
+    borderRadius: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  ltJoinText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+  ltDrawBtn: {
+    backgroundColor: "#f59e0b",
+    borderRadius: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  ltDrawText: { color: "#1c1206", fontSize: 13, fontWeight: "700" },
+  /* 抢红包/抽奖 toast（屏幕下方悬浮） */
+  rpToastBox: {
+    position: "absolute",
+    bottom: 90,
+    left: 0,
+    right: 0,
+    alignItems: "center",
+    zIndex: 60,
+    elevation: 60,
+  },
+  rpToastText: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "600",
+    backgroundColor: "rgba(15,23,42,.92)",
+    borderWidth: 1,
+    borderColor: "#22c55e",
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    overflow: "hidden",
+  },
+  rpToastErr: { borderColor: "#f87171" },
 });

@@ -12,7 +12,7 @@ import {
   View,
 } from "react-native";
 import { encode as qrEncode } from "uqr";
-import { api, systemApi, vipApi, walletApi, type VipStatus } from "../api/client";
+import { api, sessionApi, systemApi, vipApi, walletApi, type LiveSessionItem, type VipStatus } from "../api/client";
 import { absoluteUrl } from "../config";
 import { useAuth } from "../auth/AuthContext";
 import ProfileScreen from "./ProfileScreen";
@@ -64,6 +64,27 @@ const PROV_TEXT: Record<string, string> = {
 
 /** 快捷金额（元） */
 const QUICK_AMOUNTS = [1, 5, 10, 50, 100];
+
+/** 场次列表每页条数（my-sessions 服务端上限 100） */
+const SESSION_PAGE_SIZE = 20;
+
+/** 开播时间戳 → 「YYYY-MM-DD HH:mm」（my-sessions started_at 为毫秒） */
+function fmtSessionTime(ms: number): string {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "--";
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 场次时长文案：ended_at 缺失（仍在播）按当前时间计 */
+function fmtSessionDuration(startedAt: number, endedAt: number | null): string {
+  const end = endedAt && endedAt > 0 ? endedAt : Date.now();
+  const sec = Math.max(0, Math.floor((end - startedAt) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (h > 0) return `${h}小时${m}分`;
+  return `${m}分钟`;
+}
 
 type RechargeChannel = "epay" | "alipay" | "wechat" | "manual";
 
@@ -207,7 +228,52 @@ export default function MeScreen() {
     categories?: string[];
     registrationEnabled?: boolean;
   } | null>(null);
+  /** 直播收益：入口切换 + 场次分页列表（my-sessions，snake_case 字段原样使用） */
+  const [showSessions, setShowSessions] = useState(false);
+  const [sessions, setSessions] = useState<LiveSessionItem[]>([]);
+  const [sessionTotal, setSessionTotal] = useState(0);
+  const [sessionPage, setSessionPage] = useState(1);
+  const [sessionLoading, setSessionLoading] = useState(false);
+  const [sessionLoadingMore, setSessionLoadingMore] = useState(false);
+  const [sessionError, setSessionError] = useState("");
   const syncingRef = useRef(false);
+
+  /** 场次列表首页（进收益页时拉取） */
+  const loadSessions = useCallback(async () => {
+    setSessionLoading(true);
+    setSessionError("");
+    try {
+      const r = await sessionApi.list(1, SESSION_PAGE_SIZE);
+      setSessions(r.items ?? []);
+      setSessionTotal(r.total ?? 0);
+      setSessionPage(1);
+    } catch (e) {
+      setSessionError((e as Error).message);
+    } finally {
+      setSessionLoading(false);
+    }
+  }, []);
+
+  /** 加载更多（追加到列表，按 total 判断是否还有下一页） */
+  const loadMoreSessions = useCallback(async () => {
+    if (sessionLoadingMore || sessionLoading) return;
+    if (sessions.length >= sessionTotal) return;
+    setSessionLoadingMore(true);
+    try {
+      const next = sessionPage + 1;
+      const r = await sessionApi.list(next, SESSION_PAGE_SIZE);
+      setSessions((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...(r.items ?? []).filter((x) => !seen.has(x.id))];
+      });
+      setSessionPage(next);
+      setSessionTotal(r.total ?? 0);
+    } catch (e) {
+      setSessionError((e as Error).message);
+    } finally {
+      setSessionLoadingMore(false);
+    }
+  }, [sessionLoadingMore, sessionLoading, sessions.length, sessionTotal, sessionPage]);
 
   const load = useCallback(async () => {
     const [w, o, s, v] = await Promise.all([
@@ -418,6 +484,84 @@ export default function MeScreen() {
     );
   }
 
+  // 直播收益：场次列表（my-sessions，分页）
+  if (showSessions) {
+    const hasMore = sessions.length < sessionTotal;
+    return (
+      <ScrollView style={styles.wrap} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+        <View style={styles.sessHead}>
+          <Pressable hitSlop={10} onPress={() => setShowSessions(false)}>
+            <Text style={styles.sessBack}>‹ 返回</Text>
+          </Pressable>
+          <Text style={styles.sessTitle}>📊 直播收益</Text>
+          <View style={{ width: 52 }} />
+        </View>
+        <Text style={styles.sessSub}>
+          共 {sessionTotal} 场直播 · 每场礼物总收入 / 礼物笔数（服务端按开始时间倒序）
+        </Text>
+
+        {sessionLoading ? (
+          <View style={styles.sessCenter}>
+            <ActivityIndicator color="#60a5fa" />
+          </View>
+        ) : sessionError && sessions.length === 0 ? (
+          <>
+            <Text style={styles.error}>{sessionError}</Text>
+            <Pressable style={styles.btn} onPress={() => void loadSessions()}>
+              <Text style={styles.btnText}>重试</Text>
+            </Pressable>
+          </>
+        ) : sessions.length === 0 ? (
+          <Text style={styles.sessEmpty}>
+            {sessionError ? sessionError : "还没有直播场次，开播后收益会记录在这里"}
+          </Text>
+        ) : (
+          sessions.map((s) => (
+            <View key={s.id} style={styles.sessCard}>
+              <View style={styles.sessCardHead}>
+                <Text style={styles.sessCardTitle} numberOfLines={1}>
+                  {s.title || "未命名直播"}
+                </Text>
+                <Text style={[styles.sessStatus, s.status === "live" && styles.sessStatusLive]}>
+                  {s.status === "live" ? "直播中" : "已结束"}
+                </Text>
+              </View>
+              <Text style={styles.sessMeta}>
+                🕐 {fmtSessionTime(s.started_at)} · 时长 {fmtSessionDuration(s.started_at, s.ended_at)}
+              </Text>
+              <View style={styles.sessStats}>
+                <View style={styles.sessStat}>
+                  <Text style={styles.sessStatVal}>{s.gift_total}</Text>
+                  <Text style={styles.sessStatLabel}>礼物总收入（币）</Text>
+                </View>
+                <View style={styles.sessStat}>
+                  <Text style={styles.sessStatVal}>{s.gift_count}</Text>
+                  <Text style={styles.sessStatLabel}>礼物笔数</Text>
+                </View>
+              </View>
+            </View>
+          ))
+        )}
+
+        {hasMore ? (
+          <Pressable
+            style={[styles.btn, styles.sessMoreBtn, sessionLoadingMore && { opacity: 0.6 }]}
+            disabled={sessionLoadingMore}
+            onPress={() => void loadMoreSessions()}
+          >
+            {sessionLoadingMore ? (
+              <ActivityIndicator color="#fff" />
+            ) : (
+              <Text style={styles.btnText}>加载更多（{sessions.length}/{sessionTotal}）</Text>
+            )}
+          </Pressable>
+        ) : sessions.length > 0 ? (
+          <Text style={styles.sessEnd}>— 已加载全部 {sessionTotal} 场 —</Text>
+        ) : null}
+      </ScrollView>
+    );
+  }
+
   return (
     <ScrollView style={styles.wrap} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
       <Pressable style={styles.header} onPress={() => setShowProfile(true)}>
@@ -462,6 +606,15 @@ export default function MeScreen() {
           充值比例 1 元 = {sys?.coinRatio ?? 100} {sys?.currencySymbol ?? ""}
         </Text>
       </View>
+
+      {/* 直播收益入口：主播场次列表（观众无场次显示空态；admin 只读可看） */}
+      <Pressable style={styles.sessEntry} onPress={() => void loadSessions().then(() => setShowSessions(true))}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.sessEntryTitle}>📊 直播收益</Text>
+          <Text style={styles.sessEntrySub}>我的直播场次 · 每场礼物收入 / 笔数</Text>
+        </View>
+        <Text style={styles.sessEntryChevron}>›</Text>
+      </Pressable>
 
       {/* admin 只读：当前系统配置卡（公开配置展示，不做任何修改；修改请在 Web 管理后台操作） */}
       {isAdmin ? (
@@ -897,4 +1050,49 @@ const styles = StyleSheet.create({
   adminKey: { color: "#8b97a8", fontSize: 13 },
   adminVal: { color: "#e2e8f0", fontSize: 13, fontWeight: "600" },
   adminHint: { color: "#64748b", fontSize: 11, marginTop: 10 },
+  error: { color: "#f87171", fontSize: 13, marginBottom: 12 },
+  /* 直播收益入口 */
+  sessEntry: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#141a24",
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 16,
+  },
+  sessEntryTitle: { color: "#e2e8f0", fontSize: 14, fontWeight: "700" },
+  sessEntrySub: { color: "#8b97a8", fontSize: 11, marginTop: 3 },
+  sessEntryChevron: { color: "#475569", fontSize: 22 },
+  /* 直播收益列表页 */
+  sessHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 },
+  sessBack: { color: "#60a5fa", fontSize: 15 },
+  sessTitle: { color: "#f1f5f9", fontSize: 16, fontWeight: "700" },
+  sessSub: { color: "#64748b", fontSize: 11, marginBottom: 14 },
+  sessCenter: { paddingVertical: 40, alignItems: "center" },
+  sessEmpty: { color: "#64748b", fontSize: 13, textAlign: "center", paddingVertical: 40 },
+  sessCard: {
+    backgroundColor: "#141a24",
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: "#1e293b",
+  },
+  sessCardHead: { flexDirection: "row", alignItems: "center" },
+  sessCardTitle: { flex: 1, color: "#f1f5f9", fontSize: 14, fontWeight: "700", marginRight: 8 },
+  sessStatus: { color: "#8b97a8", fontSize: 11 },
+  sessStatusLive: { color: "#22c55e", fontWeight: "700" },
+  sessMeta: { color: "#8b97a8", fontSize: 12, marginTop: 5 },
+  sessStats: { flexDirection: "row", marginTop: 10, gap: 12 },
+  sessStat: {
+    flex: 1,
+    backgroundColor: "rgba(148,163,184,.08)",
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: "center",
+  },
+  sessStatVal: { color: "#fbbf24", fontSize: 17, fontWeight: "700" },
+  sessStatLabel: { color: "#8b97a8", fontSize: 10, marginTop: 2 },
+  sessMoreBtn: { marginTop: 14, alignSelf: "center", paddingHorizontal: 24 },
+  sessEnd: { color: "#475569", fontSize: 11, textAlign: "center", marginTop: 18 },
 });

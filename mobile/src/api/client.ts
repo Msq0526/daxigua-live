@@ -368,6 +368,99 @@ export const micApi = {
   end: (applicationId: string) => api.post("/mic/end", { applicationId }),
 };
 
+/* ---------------- 红包（对齐 Web RedpacketPanel：/redpacket/*） ---------------- */
+
+/** /redpacket/list 返回项（服务端 list 已算好 claimed/expired/empty） */
+export interface RedpacketItem {
+  id: string;
+  roomId: string;
+  senderId: string;
+  total: number;
+  count: number;
+  mode: "random" | "equal";
+  createdAt: number;
+  expiresAt: number;
+  claimed: number;
+  expired: boolean;
+  empty: boolean;
+}
+
+export const redpacketApi = {
+  /** 房间红包列表（公开接口，最新 50 个，倒序） */
+  list: (roomId: string) => api.get<RedpacketItem[]>(`/redpacket/list?roomId=${roomId}`),
+  /** 发红包：扣发送方余额，重复/超额由后端报错（admin 账号 403「管理员账号不支持发红包」） */
+  create: (roomId: string, total: number, count: number, mode: "random" | "equal") =>
+    api.post<{ id: string }>("/redpacket/create", { roomId, total, count, mode }),
+  /** 抢红包：成功返回本份金额；重复领取 6001「你已经领取过该红包」 */
+  claim: (redpacketId: string) => api.post<{ amount: number }>("/redpacket/claim", { redpacketId }),
+};
+
+/* ---------------- 抽奖（对齐 Web LotteryPanel：/lottery/*） ---------------- */
+
+/** /lottery/get 返回的进行中抽奖（无活动抽奖时为 null；开奖后服务端即清除） */
+export interface LotteryInfo {
+  id: string;
+  roomId: string;
+  ownerId: string;
+  title: string;
+  winnerCount: number;
+  startedAt: number;
+  endsAt: number;
+  drawn: boolean;
+  participants: number;
+  /** 开奖后前端写入的中奖名单（服务端 get 开奖即清 null，web 同款用事件/开奖返回值回填展示） */
+  winners?: string[];
+}
+
+/** /lottery/status 返回（非房主为 null）：今日免费次数与扣费单价（前端提示用） */
+export interface LotteryStatus {
+  freeLeft: number;
+  used: number;
+  dailyFree: number;
+  price: number;
+  nextCost: number;
+}
+
+export const lotteryApi = {
+  /** 当前房间进行中的抽奖（公开；null = 无） */
+  get: (roomId: string) => api.get<LotteryInfo | null>(`/lottery/get?roomId=${roomId}`),
+  /** 房主发起配额状态（非房主返回 null，调用方按 null 处理） */
+  status: (roomId: string) => api.get<LotteryStatus | null>(`/lottery/status?roomId=${roomId}`),
+  /** 发起抽奖（仅房主；每日前 3 次免费，第 4 次起 charged = 连麦单价） */
+  create: (roomId: string, title: string, winnerCount: number, durationSec: number) =>
+    api.post<{ id: string; endsAt: number; prize: string; free: boolean; charged: number }>(
+      "/lottery/create",
+      { roomId, title, winnerCount, durationSec, prize: "mic" },
+    ),
+  /** 参与抽奖（重复参与 ALREADY_JOINED） */
+  join: (lotteryId: string) => api.post<{ ok: true }>("/lottery/join", { lotteryId }),
+  /** 开奖（仅房主）：返回中奖者；开奖后当前抽奖被清除，直接用返回值展示 */
+  draw: (lotteryId: string) =>
+    api.post<{ winners: string[]; winnerNames: string[]; prize: string }>("/lottery/draw", { lotteryId }),
+};
+
+/* ---------------- 主播直播场次收益（对齐 /room/my-sessions） ---------------- */
+
+/** 场次行：后端直接下发 snake_case 列字段，前端原样使用 */
+export interface LiveSessionItem {
+  id: string;
+  room_id: string;
+  title: string | null;
+  started_at: number;
+  ended_at: number | null;
+  gift_total: number;
+  gift_count: number;
+  status: "live" | "ended";
+}
+
+export const sessionApi = {
+  /** 我的直播场次收益（按开始时间倒序，分页） */
+  list: (page = 1, pageSize = 20) =>
+    api.get<{ items: LiveSessionItem[]; total: number }>(
+      `/room/my-sessions?page=${page}&pageSize=${pageSize}`,
+    ),
+};
+
 export const walletApi = {
   balance: () => api.get<{ coins: number; totalRecharged: number; totalWithdrawn: number }>("/balance"),
   orders: () => api.get<unknown[]>("/payment/orders"),
