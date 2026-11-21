@@ -27,6 +27,9 @@ export interface HealthRoundStats {
  * 用 GET 而非 HEAD：不少 m3u8 源站对 HEAD 返回 405。2xx 可达；4xx/5xx/超时/连接错误均不可达。
  */
 export async function probeUrlOnce(url: string, timeoutMs: number): Promise<boolean> {
+  // 手动跟随重定向时需回传 Set-Cookie：MediaMTX v1.21+ 的 HLS 端点有 cookieCheck——
+  // 首次请求 302 + Set-Cookie(cookieCheck=...)，带 cookie 重试才返回 m3u8，否则 302 循环。
+  let cookieJar = "";
   for (let redirectLeft = 3; redirectLeft >= 0; redirectLeft--) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -35,10 +38,16 @@ export async function probeUrlOnce(url: string, timeoutMs: number): Promise<bool
         method: "GET",
         redirect: "manual",
         signal: ctrl.signal,
-        headers: { "User-Agent": PROBE_UA, Accept: "*/*" },
+        headers: {
+          "User-Agent": PROBE_UA,
+          Accept: "*/*",
+          ...(cookieJar ? { Cookie: cookieJar } : {}),
+        },
       });
       // 只看状态码判定可达，不下载 body（m3u8 虽小但视频类直链可能很大）
       void res.body?.cancel().catch(() => undefined);
+      const setCookie = res.headers.get("set-cookie");
+      if (setCookie) cookieJar = setCookie.split(";")[0];
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
         if (loc && redirectLeft > 0) {
@@ -147,6 +156,13 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
             stats.recovered += 1;
             await setRoomCheckFailed(roomId, false);
           }
+          // 双向对账：探测通过 = MediaMTX 上有真实分片（ffmpeg 在推流），但房间可能仍是
+          // idle——如启动竞态（startPull 置 active 后、流 ready 前被 RoomReconciler 打回 idle）。
+          // 流活着就把房间拉回 active，广场/列表恢复展示；只对 redirect 房生效（探测范围即 redirect）。
+          const room = await getRoom(roomId).catch(() => null);
+          if (room && room.status !== "active") {
+            await setRoomStatus(roomId, "active").catch(() => undefined);
+          }
           return;
         }
         stats.dead += 1;
@@ -220,12 +236,22 @@ export async function probePlayable(url: string, timeoutMs = 8000): Promise<bool
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       let cur = u;
+      // 手动跟随重定向需回传 Set-Cookie：MediaMTX v1.21+ HLS cookieCheck（302 + Set-Cookie，
+      // 带 cookie 重试才返回内容，否则 302 循环直到重定向次数耗尽 → 恒判死）
+      let cookieJar = "";
       for (let i = 0; i < 4; i++) {
         const res = await fetch(cur, {
           redirect: "manual",
           signal: ctrl.signal,
-          headers: { "User-Agent": PROBE_UA, Accept: "*/*", Range: range },
+          headers: {
+            "User-Agent": PROBE_UA,
+            Accept: "*/*",
+            Range: range,
+            ...(cookieJar ? { Cookie: cookieJar } : {}),
+          },
         });
+        const setCookie = res.headers.get("set-cookie");
+        if (setCookie) cookieJar = setCookie.split(";")[0];
         if (res.status >= 300 && res.status < 400) {
           const loc = res.headers.get("location");
           if (!loc) return { ok: false, bytes: 0, finalUrl: cur };

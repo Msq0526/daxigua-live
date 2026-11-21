@@ -85,7 +85,11 @@ describe("ExternalService.update（合并页直播编辑）", () => {
     const r = await svc.update("src_1", "u_owner", { sourceUrl: "https://a/new.m3u8" });
 
     expect(r.sourceUrl).toBe("https://a/new.m3u8");
-    expect(store.updateExternalSource).toHaveBeenCalledWith("src_1", { sourceUrl: "https://a/new.m3u8" });
+    // 原始输入同步到 originUrl：平台源签名直链过期后重解析要用它拿新签名
+    expect(store.updateExternalSource).toHaveBeenCalledWith("src_1", {
+      sourceUrl: "https://a/new.m3u8",
+      originUrl: "https://a/new.m3u8",
+    });
     // 重新拉起（原状态 pulling）：1 次重启
     expect(spawnMock.spawn).toHaveBeenCalledTimes(1);
   });

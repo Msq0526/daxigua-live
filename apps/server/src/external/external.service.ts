@@ -124,7 +124,9 @@ export class ExternalService implements OnModuleInit {
     const batch = dead.slice(0, 10);
     for (const src of batch) {
       try {
-        const normalized = await normalizeSourceUrl(src.sourceUrl);
+        // 平台源签名直链会过期（B站约 40min）：必须用管理员原始输入重新解析拿新签名，
+        // 对签名直链本身重解析只会被 resolver 透传 → 403 秒退死循环
+        const normalized = await normalizeSourceUrl(src.originUrl || src.sourceUrl);
         const still = await getExternalSource(src.id).catch(() => null);
         if (!still || still.status !== "error" || this.procs.has(src.id)) continue; // 期间被删/手动处理
         if (normalized.sourceUrl !== src.sourceUrl) {
@@ -202,6 +204,9 @@ export class ExternalService implements OnModuleInit {
       id,
       roomId,
       sourceUrl: resolvedUrl,
+      // 原始输入单存一份：平台源签名直链有效期短（B站约 40min），断流重拉/恢复轮询
+      // 必须用原始输入重新解析拿新签名——对签名直链重解析只会透传过期地址
+      originUrl: sourceUrl,
       consent: true,
       createdBy: userId,
     });
@@ -315,7 +320,7 @@ export class ExternalService implements OnModuleInit {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "源无法访问，已取消修改");
       }
       this.killProc(id);
-      updated = (await updateExternalSource(id, { sourceUrl: resolvedUrl })) ?? source;
+      updated = (await updateExternalSource(id, { sourceUrl: resolvedUrl, originUrl: sourceUrl })) ?? source;
       // 重新拉流：仅当原状态为 pulling（用户主动停止的不自动重启）
       if (source.status === "pulling") {
         this.startPull(id, resolvedUrl, source.roomId, normalized.platform, normalized.referer);
@@ -898,13 +903,12 @@ export class ExternalService implements OnModuleInit {
             const cur = await getExternalSource(id).catch(() => null);
             if (!cur || cur.status !== "error") return; // 期间被删/手动处理 → 放弃
             let url = cur.sourceUrl;
-            // 平台源重解析拿新签名（旧签名可能已过期）。
-            // 注意：cur.sourceUrl 已是带签名的 m3u8/flv 直链——normalizeSourceUrl 对这类输入
-            // 会重走完整解析（含开播状态检查），主播下播时会抛错。此时该源本来就该停（下播无流可拉），
-            // 静默用旧 URL 重试只会再吃 403。故：解析失败且源是平台签名直链 → 直接放弃重拉（置 error 停留）。
+            // 平台源重解析拿新签名（旧签名可能已过期）：必须用 originUrl（管理员原始输入）——
+            // 对签名直链本身重解析会被 resolver 透传，拿不到新签名。
+            // 解析失败（主播下播/风控）→ 直接放弃重拉（停留 error），等恢复轮询/手动处理。
             try {
               const { normalizeSourceUrl } = await import("./stream-resolver");
-              const n = await normalizeSourceUrl(cur.sourceUrl);
+              const n = await normalizeSourceUrl(cur.originUrl || cur.sourceUrl);
               url = n.sourceUrl;
               if (url !== cur.sourceUrl) await updateExternalSource(id, { sourceUrl: url });
             } catch (e) {

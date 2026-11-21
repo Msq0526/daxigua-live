@@ -43,6 +43,38 @@ function hlsProxy(target: string) {
         headers: { ...req.headers, host: base.host },
       },
       (proxyRes) => {
+        // MediaMTX v1.21+ 的 HLS cookieCheck：首次请求 302 + Set-Cookie(cookieCheck=…)，
+        // 要求客户端带 cookie 重试才返回 m3u8/分片。浏览器在 http://localhost 下可自动处理
+        // （Secure cookie 豁免），但 HTTP 非本机部署与程序化探测会 302 循环失败。
+        // 反代在服务端消化：检测到 302+Set-Cookie 时自动带 cookie 重试一次，最终响应透传，
+        // 对所有客户端（浏览器/hls.js/健康探测/生产 HTTP 部署）透明。
+        const setCookies = proxyRes.headers["set-cookie"];
+        if (proxyRes.statusCode === 302 && setCookies?.length) {
+          const cookie = setCookies.map((c) => c.split(";")[0]).join("; ");
+          const loc = proxyRes.headers.location;
+          const retryPath = loc && !/^https?:\/\//i.test(loc) ? loc : undefined;
+          if (retryPath) {
+            const retryReq = client.request(
+              {
+                agent,
+                hostname: base.hostname,
+                port: base.port || (isHttps ? 443 : 80),
+                path: retryPath,
+                method: req.method,
+                headers: { ...req.headers, host: base.host, cookie },
+              },
+              (retryRes) => {
+                res.writeHead(retryRes.statusCode ?? 502, retryRes.headers);
+                retryRes.pipe(res);
+              },
+            );
+            retryReq.on("error", () => {
+              if (!res.headersSent) res.status(502);
+              res.end("hls upstream unavailable");
+            });
+            return;
+          }
+        }
         res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
         proxyRes.pipe(res);
       },

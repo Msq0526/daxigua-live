@@ -5,7 +5,10 @@ export type ExternalSourceStatus = "pulling" | "stopped" | "error";
 export interface ExternalSource {
   id: string;
   roomId: string;
+  /** 当前生效的拉流地址（平台源为带签名的直链，会随重解析更新） */
   sourceUrl: string;
+  /** 管理员原始输入（房间号/直播间链接/直链）——断流重拉与恢复轮询用它重新解析拿新签名 */
+  originUrl: string;
   consent: boolean;
   status: ExternalSourceStatus;
   createdBy: string | null;
@@ -16,6 +19,7 @@ interface Row {
   id: string;
   room_id: string;
   source_url: string;
+  origin_url: string;
   consent: number;
   status: ExternalSourceStatus;
   created_by: string | null;
@@ -27,6 +31,8 @@ function toSource(r: Row): ExternalSource {
     id: r.id,
     roomId: r.room_id,
     sourceUrl: r.source_url,
+    // 迁移 024 前的旧行 origin_url 恒空：回填前防御性兜底为 source_url
+    originUrl: r.origin_url || r.source_url,
     consent: Number(r.consent) === 1,
     status: r.status,
     createdBy: r.created_by,
@@ -34,19 +40,22 @@ function toSource(r: Row): ExternalSource {
   };
 }
 
-const COLS = `id, room_id, source_url, consent, status, created_by, created_at`;
+const COLS = `id, room_id, source_url, origin_url, consent, status, created_by, created_at`;
 
 export async function createExternalSource(input: {
   id: string;
   roomId: string;
   sourceUrl: string;
+  /** 管理员原始输入；缺省视为直链（与 sourceUrl 相同） */
+  originUrl?: string;
   consent: boolean;
   createdBy: string;
 }): Promise<ExternalSource> {
+  const origin = input.originUrl ?? input.sourceUrl;
   await exec(
-    `INSERT INTO external_sources (id, room_id, source_url, consent, status, created_by, created_at)
-     VALUES (?, ?, ?, ?, 'pulling', ?, ?)`,
-    [input.id, input.roomId, input.sourceUrl, input.consent ? 1 : 0, input.createdBy, Date.now()],
+    `INSERT INTO external_sources (id, room_id, source_url, origin_url, consent, status, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, 'pulling', ?, ?)`,
+    [input.id, input.roomId, input.sourceUrl, origin, input.consent ? 1 : 0, input.createdBy, Date.now()],
   );
   const row = await q1<Row>(`SELECT ${COLS} FROM external_sources WHERE id = ?`, [input.id]);
   return toSource(row!);
@@ -80,15 +89,16 @@ export async function setExternalSourceStatus(
   await exec(`UPDATE external_sources SET status = ? WHERE id = ?`, [status, id]);
 }
 
-/** 更新源地址（拉流地址变更后由 service 重启拉流） */
+/** 更新源地址（拉流地址变更后由 service 重启拉流）；originUrl 仅在管理员改原始输入时同步 */
 export async function updateExternalSource(
   id: string,
-  patch: { sourceUrl?: string },
+  patch: { sourceUrl?: string; originUrl?: string },
 ): Promise<ExternalSource | null> {
   const cur = await getExternalSource(id);
   if (!cur) return null;
-  await exec("UPDATE external_sources SET source_url = ? WHERE id = ?", [
+  await exec("UPDATE external_sources SET source_url = ?, origin_url = ? WHERE id = ?", [
     patch.sourceUrl ?? cur.sourceUrl,
+    patch.originUrl ?? cur.originUrl,
     id,
   ]);
   return getExternalSource(id);
