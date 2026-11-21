@@ -1,0 +1,281 @@
+/**
+ * 聚合站（live.suancaihu.eu.org）自动同步脚本——监控 122 平台主播，自动同步到直播广场。
+ *
+ * 工作原理：
+ * 1. puppeteer-core 驱动本机 Chrome（持久 profile，headed 窗口）打开站点，
+ *    自动填访问密码（Turnstile 人机验证在正常浏览器环境自动通过）保持登录态；
+ * 2. 每 SYNC_INTERVAL_MINUTES 分钟在页面上下文抓取全部平台主播流地址（带站点登录 cookie）；
+ * 3. 与上一轮快照对比：地址有变化 → 删除旧「聚合站同步」订阅（连带删旧频道房）
+ *    → 把当前清单作为 TXT 走统一导入管道（探活过滤死链 → 建房上架直播广场）；
+ * 4. 无变化则跳过本轮。
+ *
+ * 运行：node apps/server/scripts/suancaihu-sync.mjs
+ * 配置（.env 或环境变量）：
+ *   SUANCAIHU_URL        站点地址（默认 https://live.suancaihu.eu.org/）
+ *   SUANCAIHU_PASSWORD   访问密码（默认 ghs）
+ *   SYNC_INTERVAL_MINUTES 同步间隔分钟（默认 30）
+ *   PLATFORM_URL         平台地址（默认 http://localhost:3000）
+ *   SYNC_BOT_USER / SYNC_BOT_PASS  平台同步机器人账号（默认 sync-bot）
+ *   CHROME_PATH          Chrome 可执行路径（默认自动探测）
+ *   HEADLESS             true = 无头模式（默认 false，Turnstile 对有头窗口更稳）
+ */
+
+import puppeteer from "puppeteer-core";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// ── 读取项目根 .env（与 server 同源配置） ──
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "../../..");
+try {
+  const envText = fs.readFileSync(path.join(ROOT, ".env"), "utf8");
+  for (const line of envText.split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+  }
+} catch {
+  /* 无 .env 时跳过 */
+}
+
+const SITE_URL = process.env.SUANCAIHU_URL || "https://live.suancaihu.eu.org/";
+const SITE_PASSWORD = process.env.SUANCAIHU_PASSWORD || "ghs";
+const INTERVAL_MIN = Number(process.env.SYNC_INTERVAL_MINUTES || 30);
+const PLATFORM_URL = (process.env.PLATFORM_URL || "http://localhost:3000").replace(/\/+$/, "");
+const BOT_USER = process.env.SYNC_BOT_USER || "sync-bot";
+const BOT_PASS = process.env.SYNC_BOT_PASS || "sync-bot-2026-secure";
+const HEADLESS = process.env.HEADLESS === "true";
+const SUB_NAME = "聚合站同步";
+
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe") : "",
+].filter(Boolean);
+
+function log(...args) {
+  console.log(`[${new Date().toLocaleString("zh-CN", { hour12: false })}]`, ...args);
+}
+
+function findChrome() {
+  for (const p of CHROME_CANDIDATES) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  throw new Error("找不到 Chrome，请设置 CHROME_PATH 环境变量");
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 页面内抓取全部平台主播（在站点登录态下执行） */
+async function scrapeAll(page) {
+  return page.evaluate(async () => {
+    const pl = (await (await fetch("/api/platforms")).json()).data || [];
+    const out = [];
+    let idx = 0;
+    const CONC = 3;
+    async function worker() {
+      while (idx < pl.length) {
+        const p = pl[idx++];
+        try {
+          let page = 1;
+          for (;;) {
+            const r = await (await fetch(`/api/streamers/${encodeURIComponent(p.code)}?page=${page}&pageSize=30`)).json();
+            const arr = r.data || [];
+            for (const s of arr) {
+              if (s.address) out.push({ name: `${p.name}-${s.title}`, url: s.address, platform: p.name });
+            }
+            if (!r.pagination || !r.pagination.hasNext || page >= 50) break;
+            page++;
+          }
+        } catch {
+          /* 单平台失败跳过 */
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: CONC }, worker));
+    // URL 去重（站点多个「平台」是同一批流的马甲）
+    const seen = new Set();
+    const uniq = [];
+    for (const s of out) {
+      if (seen.has(s.url)) continue;
+      seen.add(s.url);
+      const name = String(s.name || "").replace(/[,\r\n#]/g, " ").trim().slice(0, 60) || "未命名";
+      uniq.push({ name, url: s.url, platform: s.platform });
+    }
+    return uniq;
+  });
+}
+
+/** 平台侧：登录拿会话 cookie */
+async function platformLogin() {
+  const resp = await fetch(`${PLATFORM_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account: BOT_USER, password: BOT_PASS }),
+  });
+  const setCookie = resp.headers.get("set-cookie");
+  if (!resp.ok || !setCookie) throw new Error(`平台登录失败 HTTP ${resp.status}`);
+  // set-cookie 可能多段（session + 其他），全部带上
+  return setCookie.split(/,(?=[^;]+=)/).map((c) => c.split(";")[0]).join("; ");
+}
+
+/** 平台侧：找到并删除「聚合站同步」订阅（连带删除其频道房） */
+async function deleteOldSub(cookie) {
+  const list = await (await fetch(`${PLATFORM_URL}/api/tvbox/subs`, { headers: { cookie } })).json();
+  const subs = list?.data || [];
+  const mine = subs.find((s) => s.name === SUB_NAME);
+  if (!mine) return false;
+  const del = await fetch(`${PLATFORM_URL}/api/tvbox/subs`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", cookie },
+    body: JSON.stringify({ id: mine.id }),
+  });
+  if (!del.ok) throw new Error(`删除旧订阅失败 HTTP ${del.status}`);
+  return true;
+}
+
+/** 平台侧：把清单作为 TXT 上传走统一导入（探活过滤 + 建房上架） */
+async function importChannels(cookie, channels) {
+  const txt = channels.map((c) => `${c.name},${c.url}`).join("\n");
+  const fd = new FormData();
+  fd.append("file", new Blob([txt], { type: "text/plain" }), "suancaihu-sync.txt");
+  fd.append("name", SUB_NAME);
+  fd.append("kind", "live");
+  const resp = await fetch(`${PLATFORM_URL}/api/content/import`, {
+    method: "POST",
+    headers: { cookie },
+    body: fd,
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (resp.status === 400 && /探活失败/.test(body.message || "")) {
+    return { imported: 0, skipped: channels.length, note: body.message };
+  }
+  if (!resp.ok || body.code !== 0) {
+    throw new Error(`导入失败 HTTP ${resp.status}: ${body.message || "未知错误"}`);
+  }
+  return body.data;
+}
+
+/** 站点登录：检测验证页并自动提交密码 */
+async function ensureLogin(page) {
+  const needLogin = await page.evaluate(() => !!document.querySelector("#password"));
+  if (!needLogin) return true;
+  log("站点要求登录，自动填密码提交…");
+  await page.evaluate((pwd) => {
+    const el = document.querySelector("#password");
+    if (el) el.value = pwd;
+  }, SITE_PASSWORD);
+  // 等 Turnstile token 就绪（widget async 加载，自动挑战通常 1-5s 出 token）
+  let token = "";
+  for (let i = 0; i < 25; i++) {
+    await sleep(1000);
+    token = await page.evaluate(() => document.querySelector('[name="cf-turnstile-response"]')?.value || "");
+    if (token) break;
+  }
+  if (!token) {
+    log("⚠️ Turnstile token 未生成（20s），下轮重试");
+    return false;
+  }
+  await page.click("#passwordForm button[type=submit]");
+  // 等待登录完成（最长 15s）
+  for (let i = 0; i < 15; i++) {
+    await sleep(1000);
+    const ok = await page.evaluate(() => !document.querySelector("#password"));
+    if (ok) {
+      log("站点登录成功");
+      return true;
+    }
+  }
+  const err = await page.evaluate(() => document.querySelector("#errorMessage")?.textContent || "");
+  log(`⚠️ 站点登录未完成（${err || "无错误提示"}），下轮重试`);
+  return false;
+}
+
+async function syncOnce(page) {
+  // 1. 确保站点登录态
+  if (!(await ensureLogin(page))) return { ok: false, reason: "site-login" };
+
+  // 2. 抓全量
+  const channels = await scrapeAll(page);
+  if (channels.length === 0) {
+    return { ok: false, reason: "抓取 0 条（登录态可能失效，下轮重走登录）" };
+  }
+  log(`抓取完成：${channels.length} 个唯一流地址`);
+
+  // 3. 快照对比（地址集合一致 → 无需同步）
+  const snapPath = path.join(ROOT, "logs", "suancaihu-last-snapshot.json");
+  let last = { urls: [] };
+  try {
+    last = JSON.parse(fs.readFileSync(snapPath, "utf8"));
+  } catch {
+    /* 首轮无快照 */
+  }
+  const currentUrls = channels.map((c) => c.url).sort();
+  const lastUrls = (last.urls || []).sort();
+  const same = currentUrls.length === lastUrls.length && currentUrls.every((u, i) => u === lastUrls[i]);
+  if (same) {
+    log(`清单与上轮一致（${channels.length} 条），跳过同步`);
+    return { ok: true, skipped: true, count: channels.length };
+  }
+  const added = currentUrls.filter((u) => !lastUrls.includes(u)).length;
+  const removed = lastUrls.filter((u) => !currentUrls.includes(u)).length;
+  log(`检测到变化：新增 ${added} 个地址，移除 ${removed} 个 → 开始同步`);
+
+  // 4. 平台侧：删旧订阅（连带删旧房）→ 导入新清单
+  const cookie = await platformLogin();
+  const hadOld = await deleteOldSub(cookie);
+  const result = await importChannels(cookie, channels);
+  fs.writeFileSync(snapPath, JSON.stringify({ urls: currentUrls, at: Date.now() }), "utf8");
+  log(
+    `同步完成：${hadOld ? "已移除旧频道房，" : ""}导入 ${result.imported} 条` +
+      (result.skipped ? `（探活跳过 ${result.skipped} 条死链）` : "") +
+      (result.duplicated ? `，去重 ${result.duplicated}` : "") +
+      `——直播广场已更新`,
+  );
+  return { ok: true, count: channels.length, ...result };
+}
+
+async function main() {
+  const chromePath = findChrome();
+  log(`启动 Chrome（${HEADLESS ? "无头" : "有头"}）：${chromePath}`);
+  const profileDir = path.join(ROOT, "logs", "chrome-profile");
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(path.join(ROOT, "logs"), { recursive: true });
+
+  const browser = await puppeteer.launch({
+    executablePath: chromePath,
+    headless: HEADLESS ? "new" : false,
+    userDataDir: profileDir,
+    args: ["--window-size=1100,760", "--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"],
+    defaultViewport: null,
+  });
+  const page = (await browser.pages())[0] || (await browser.newPage());
+  await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+
+  log(`同步机器人启动：每 ${INTERVAL_MIN} 分钟同步一次（Ctrl+C 退出）`);
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      const r = await syncOnce(page);
+      if (r.reason) log(`本轮未同步：${r.reason}`);
+    } catch (e) {
+      log(`⚠️ 同步出错：${e instanceof Error ? e.message : String(e)}（下轮重试）`);
+    } finally {
+      running = false;
+    }
+  };
+
+  await tick(); // 启动即同步一轮
+  setInterval(() => void tick(), INTERVAL_MIN * 60_000);
+}
+
+main().catch((e) => {
+  log("启动失败:", e.message);
+  process.exit(1);
+});
