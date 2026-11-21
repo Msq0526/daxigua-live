@@ -707,6 +707,14 @@ interface JsonProbeResult {
   ok: boolean;
   hint: string;
   count?: number;
+  /** 文件结构分类（用于逐文件卡片展示） */
+  kind?: "iptv_array" | "iptv_results_obj" | "streams" | "unknown";
+}
+
+/** 带原文件引用的逐文件预判结果 */
+interface JsonFileCard {
+  file: File;
+  probe: JsonProbeResult;
 }
 
 /** json.parse 一次并预判顶层结构（纯函数，便于测试） */
@@ -715,14 +723,15 @@ function probeTvboxJson(text: string): JsonProbeResult {
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { ok: false, hint: "不是合法的 JSON 文件，请检查文件内容（应为测活脚本输出的 results.json / streams.json）" };
+    return { ok: false, kind: "unknown", hint: "不是合法的 JSON 文件，请检查文件内容（应为测活脚本输出的 results.json / streams.json）" };
   }
   if (Array.isArray(parsed)) {
     const n = parsed.length;
     return {
       ok: n > 0,
+      kind: "iptv_array",
       count: n,
-      hint: n > 0 ? `检测到 IPTV 测活结果：${n} 条 URL` : "JSON 数组为空，没有可导入的 URL",
+      hint: n > 0 ? `IPTV 测活结果：${n} 条 URL` : "JSON 数组为空，没有可导入的 URL",
     };
   }
   if (parsed && typeof parsed === "object") {
@@ -731,24 +740,37 @@ function probeTvboxJson(text: string): JsonProbeResult {
       const n = (o.streams as unknown[]).length;
       return {
         ok: n > 0,
+        kind: "streams",
         count: n,
-        hint: `检测到平台测活结果：${n} 条流（streams）`,
+        hint: `平台测活结果：${n} 条流（streams）`,
       };
     }
     if (Array.isArray(o.results)) {
       const n = (o.results as unknown[]).length;
       return {
         ok: n > 0,
+        kind: "iptv_results_obj",
         count: n,
-        hint: `检测到 IPTV 测活结果：${n} 条 URL（results）`,
+        hint: `IPTV 测活结果：${n} 条 URL（results）`,
+      };
+    }
+    // 顶层是 url→{l1/kind} 键值（测活 results.json 的标准形态）：按可枚举 URL 数计
+    const entries = Object.entries(o).filter(([k]) => /^https?:\/\//i.test(k));
+    if (entries.length > 0) {
+      return {
+        ok: true,
+        kind: "iptv_results_obj",
+        count: entries.length,
+        hint: `IPTV 测活结果：${entries.length} 条 URL`,
       };
     }
     return {
       ok: false,
-      hint: "JSON 合法，但未识别出已知结构（需要顶层数组，或包含 streams / results 数组的对象）",
+      kind: "unknown",
+      hint: "JSON 合法，但未识别出已知结构（需要顶层数组，或包含 streams / results 数组 / url 键值的对象）",
     };
   }
-  return { ok: false, hint: "JSON 顶层既不是数组也不是对象，无法识别测活结果结构" };
+  return { ok: false, kind: "unknown", hint: "JSON 顶层既不是数组也不是对象，无法识别测活结果结构" };
 }
 
 /**
@@ -789,7 +811,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
   const [submitting, setSubmitting] = useState(false);
   // 「📁 本地 JSON 导入」模式状态（与「📡 订阅地址」共用 name/tagIds/submitting）
   const [importMode, setImportMode] = useState<TvboxImportMode>("url");
-  const [jsonFiles, setJsonFiles] = useState<File[]>([]);
+  const [jsonCards, setJsonCards] = useState<JsonFileCard[]>([]);
   const [jsonProbe, setJsonProbe] = useState<JsonProbeResult | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [jsonDragging, setJsonDragging] = useState(false);
@@ -822,48 +844,88 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
     setTagIds([]);
     setFormErr("");
     setImportMode("url");
-    setJsonFiles([]);
+    setJsonCards([]);
     setJsonProbe(null);
     setUploadPct(null);
     setModalOpen(true);
   };
 
-  /** 「📁 本地 JSON 导入」：选择文件（支持多选）后先前端轻校验（json.parse + 结构预判） */
+  /** 「📁 本地 JSON 导入」：选择文件（支持多选）后逐文件预判（能识别的进列表，识别不了的单独标红可删） */
   const onPickJsonFiles = (files: FileList | undefined | null) => {
     if (!files || files.length === 0) return;
-    const list = Array.from(files).slice(0, 4); // 后端 maxCount 4
-    for (const f of list) {
+    const incoming = Array.from(files).slice(0, 4);
+    // 追加去重（同名文件跳过）；总数不超 4；单文件超 20MB 直接剔除并提示
+    const usable: File[] = [];
+    const tooBig: string[] = [];
+    for (const f of incoming) {
       if (f.size > TVBOX_JSON_MAX_BYTES) {
-        setJsonFiles([]);
-        setJsonProbe(null);
-        setFormErr(`文件 ${f.name} 太大（${(f.size / 1024 / 1024).toFixed(1)} MB），JSON 文件需 ≤ 20MB`);
-        return;
+        tooBig.push(`${f.name} (${(f.size / 1024 / 1024).toFixed(1)} MB)`);
+        continue;
       }
+      usable.push(f);
     }
-    Promise.all(list.map((f) => f.text()))
-      .then((texts) => {
-        // 逐个预判；多文件时合并展示总条数
-        const probes = texts.map((t) => probeTvboxJson(t));
-        const total = probes.reduce((s, p) => s + (p.count ?? 0), 0);
-        const okAll = probes.every((p) => p.ok);
-        setJsonFiles(list);
+    const merged = [...jsonCards.filter((old) => !usable.some((n) => n.name === old.file.name)).map((c) => c.file)];
+    for (const f of usable) {
+      if (merged.length >= 4) break;
+      if (merged.some((m) => m.name === f.name)) continue;
+      merged.push(f);
+    }
+    if (tooBig.length > 0) {
+      setFormErr(`已跳过超过 20MB 的文件：${tooBig.join("、")}`);
+    }
+    Promise.all(
+      merged.map(async (f): Promise<JsonFileCard> => {
+        try {
+          const text = await f.text();
+          return { file: f, probe: probeTvboxJson(text) };
+        } catch {
+          return { file: f, probe: { ok: false, kind: "unknown", hint: "读取文件失败" } };
+        }
+      }),
+    )
+      .then((cards) => {
+        setJsonCards(cards);
+        const bad = cards.filter((c) => !c.probe.ok);
+        const total = cards.reduce((s, c) => s + (c.probe.count ?? 0), 0);
         setJsonProbe({
-          ok: okAll,
+          ok: bad.length < cards.length, // 只要有一个能识别就可导入
           count: total,
-          hint: okAll
-            ? list.length > 1
-              ? `已选 ${list.length} 个文件，共检测到 ${total} 条候选源（自动配对解析）`
-              : probes[0]?.hint ?? ""
-            : probes.find((p) => !p.ok)?.hint ?? "",
+          hint:
+            cards.length > 1
+              ? `已选 ${cards.length} 个文件，共 ${total} 条候选源`
+              : cards[0]?.probe.hint ?? "",
         });
-        if (!okAll) setFormErr(probes.find((p) => !p.ok)?.hint ?? "");
-        else setFormErr("");
+        if (bad.length === cards.length) {
+          setFormErr(bad[0]?.probe.hint ?? "没有可识别的测活结果文件");
+        } else if (bad.length > 0) {
+          setFormErr(`已忽略 ${bad.length} 个无法识别的文件（${bad.map((c) => c.file.name).join("、")}），其余可正常导入`);
+        } else {
+          setFormErr("");
+        }
       })
       .catch(() => {
-        setJsonFiles([]);
+        setJsonCards([]);
         setJsonProbe(null);
         setFormErr("读取文件失败，请重试");
       });
+  };
+
+  /** 删除一张已选文件卡片 */
+  const removeJsonCard = (idx: number) => {
+    const next = jsonCards.filter((_, i) => i !== idx);
+    setJsonCards(next);
+    if (next.length === 0) {
+      setJsonProbe(null);
+      setFormErr("");
+    } else {
+      const total = next.reduce((s, c) => s + (c.probe.count ?? 0), 0);
+      setJsonProbe({
+        ok: next.some((c) => c.probe.ok),
+        count: total,
+        hint: next.length > 1 ? `已选 ${next.length} 个文件，共 ${total} 条候选源` : next[0]?.probe.hint ?? "",
+      });
+      setFormErr("");
+    }
   };
 
   /** 拖拽区 drop */
@@ -887,7 +949,7 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         return;
       }
     } else {
-      if (jsonFiles.length === 0) {
+      if (jsonCards.length === 0) {
         setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
         return;
       }
@@ -918,14 +980,16 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
         setModalOpen(false);
         reload();
       } else {
-        if (jsonFiles.length === 0) {
+        if (jsonCards.length === 0) {
           // 前置校验已拦截，此处仅兜底类型窄化
           setFormErr("请先选择测活结果 JSON 文件（results.json / streams.json，可多选）");
           return;
         }
+        // 只提交能识别的文件（无法识别的卡片在 UI 单独标红可删，这里再兜底过滤）
+        const okFiles = jsonCards.filter((c) => c.probe.ok).map((c) => c.file);
         const r = await uploadJsonImport(
           "/tvbox/import-json",
-          buildJsonImportForm(jsonFiles, name.trim(), tagIds),
+          buildJsonImportForm(okFiles.length > 0 ? okFiles : jsonCards.map((c) => c.file), name.trim(), tagIds),
           (pct) => {
             setUploadPct(pct);
           },
@@ -1187,23 +1251,76 @@ function TvboxPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; onTagsCh
                 onDragLeave={() => setJsonDragging(false)}
                 onDrop={onJsonDrop}
               >
-                {jsonFiles.length > 0 ? (
-                  <>
-                    <div style={{ fontSize: 22, marginBottom: 4 }}>
-                      📄 {jsonFiles.length === 1 ? jsonFiles[0].name : `${jsonFiles.length} 个文件`}
-                    </div>
-                    <div className="muted small">
-                      {jsonFiles
-                        .map((f) => `${f.name} (${(f.size / 1024).toFixed(0)} KB)`)
-                        .join("、")}
-                      {" · 点击可重新选择"}
-                    </div>
-                    {jsonProbe && (
-                      <div className="small" style={{ marginTop: 8 }}>
-                        {jsonProbe.hint}
+                {jsonCards.length > 0 ? (
+                  <div style={{ display: "grid", gap: 8 }}>
+                    {jsonCards.map((c, i) => (
+                      <div
+                        key={`${c.file.name}_${i}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 10,
+                          padding: "10px 12px",
+                          borderRadius: 12,
+                          border: `1px solid ${c.probe.ok ? "rgba(var(--fg-rgb),0.12)" : "rgba(239,68,68,0.45)"}`,
+                          background: c.probe.ok ? "rgba(var(--fg-rgb),0.04)" : "rgba(239,68,68,0.08)",
+                        }}
+                      >
+                        <span style={{ fontSize: 20, flexShrink: 0 }}>
+                          {c.probe.ok ? (c.probe.kind === "streams" ? "🛰" : "📡") : "⚠️"}
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                            <b style={{ fontSize: 13 }}>{c.file.name}</b>
+                            <span className="muted small">{(c.file.size / 1024).toFixed(0)} KB</span>
+                            {c.probe.ok && c.probe.count != null && (
+                              <span
+                                className="small"
+                                style={{
+                                  color: "var(--accent, #3b82f6)",
+                                  background: "rgba(59,130,246,0.12)",
+                                  borderRadius: 999,
+                                  padding: "1px 8px",
+                                }}
+                              >
+                                {c.probe.count} 条候选
+                              </span>
+                            )}
+                            {!c.probe.ok && (
+                              <span
+                                className="small"
+                                style={{ color: "#ef4444", background: "rgba(239,68,68,0.12)", borderRadius: 999, padding: "1px 8px" }}
+                              >
+                                无法识别
+                              </span>
+                            )}
+                          </div>
+                          <div className="muted small" style={{ marginTop: 2 }}>
+                            {c.probe.ok ? c.probe.hint : c.probe.hint.slice(0, 60)}
+                          </div>
+                        </div>
+                        <button
+                          className="btn btn-sm"
+                          aria-label={`移除 ${c.file.name}`}
+                          title="移除此文件"
+                          disabled={submitting}
+                          onClick={() => removeJsonCard(i)}
+                          style={{ flexShrink: 0, width: 28, height: 28, padding: 0, borderRadius: 8 }}
+                        >
+                          🗑
+                        </button>
                       </div>
-                    )}
-                  </>
+                    ))}
+                    <div
+                      className="muted small"
+                      style={{ textAlign: "center", cursor: submitting ? "not-allowed" : "pointer", padding: "6px 0" }}
+                      onClick={() => {
+                        if (!submitting) fileInputRef.current?.click();
+                      }}
+                    >
+                      ＋ 继续添加文件（最多 4 个，自动配对解析）
+                    </div>
+                  </div>
                 ) : (
                   <>
                     <div style={{ fontSize: 22 }}>📁</div>
