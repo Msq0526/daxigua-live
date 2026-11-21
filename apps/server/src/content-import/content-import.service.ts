@@ -10,6 +10,21 @@ import {
   expandSubscriptionRows,
   type TxtEntry,
 } from "../tvbox/txt-import.service";
+import { classifyChannel } from "./auto-classify";
+import { createTag, getTagByName } from "../tags/tag-store";
+
+/** 按名取标签，不存在则创建（并发撞名时重查兜底） */
+async function ensureTagByName(name: string): Promise<{ id: string; name: string }> {
+  const exist = await getTagByName(name);
+  if (exist) return exist;
+  try {
+    return await createTag(name);
+  } catch {
+    const again = await getTagByName(name);
+    if (again) return again;
+    throw new Error(`标签创建失败: ${name}`);
+  }
+}
 import { createVodSource } from "../vod/vod-store";
 
 /**
@@ -284,6 +299,8 @@ export class ContentImportService {
     }
 
     // ---- 4. kind 归类（基于探活存活列表，死链不入库） ----
+    // genre 索引：dedupe/探活过程会丢 genre 字段，按 url 找回（自动归类要用清单自带分组）
+    const genreByUrl = new Map(entries.map((e) => [e.url, e.genre ?? ""]));
     const liveChannels = aliveEntries.filter((c) => classifyKind(kindInput, c.url) === "live");
     const vodChannels = aliveEntries.filter((c) => classifyKind(kindInput, c.url) === "vod");
 
@@ -304,14 +321,16 @@ export class ContentImportService {
       // live：走 ingestChannels 管道建房（归「精彩直播」）。
       // 探活：txt 条目已由 probeTxtEntries 内置完成（skipProbe 避免重复预检）；
       // json 条目已在解析层存活过滤，同样传入 skipProbe（其探活已在解析层做）
+      // 自动归类：每条频道按规则打标签（福利视频/电视频道/体育/电影…，标签不存在自动创建）
       tvboxResult = await this.tvbox.ingestChannels(userId, {
         name,
         subUrl,
-        channels: liveChannels.map((c) => ({ name: c.name, url: c.url })),
+        channels: liveChannels.map((c) => ({ name: c.name, url: c.url, genre: c.genre })),
         tagIds,
         probeTimeoutMs: 5000,
         category: "精彩直播",
         skipProbe: true,
+        autoTagger: (ch) => classifyChannel(ch.name, ch.url, genreByUrl.get(ch.url) ?? ""),
       });
       imported = tvboxResult.imported;
       skipped = tvboxResult.skipped;
@@ -323,10 +342,13 @@ export class ContentImportService {
       // vod：不建房，写 vod_sources（用户在「影视」页观看；会员门禁不变）
       for (const c of vodChannels) {
         try {
+          // 自动归类：点播也按规则打标签（影视页可按标签筛选）
+          const autoName = classifyChannel(c.name, c.url, genreByUrl.get(c.url) ?? "");
+          const autoTag = await ensureTagByName(autoName);
           await createVodSource({
             name: cleanChannelName(c.name) || nameFromUrl(c.url),
             url: c.url,
-            tagIds,
+            tagIds: [...tagIds, autoTag.id],
           });
           vodImported += 1;
         } catch {

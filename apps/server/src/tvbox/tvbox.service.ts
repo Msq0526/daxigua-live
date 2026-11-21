@@ -12,7 +12,20 @@ import {
   setRoomStatus,
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
-import { addContentTag } from "../tags/tag-store";
+import { addContentTag, createTag, getTagByName } from "../tags/tag-store";
+
+/** 按名取标签，不存在则创建（并发撞名时重查兜底） */
+async function ensureTag(name: string): Promise<{ id: string; name: string }> {
+  const exist = await getTagByName(name);
+  if (exist) return exist;
+  try {
+    return await createTag(name);
+  } catch {
+    const again = await getTagByName(name);
+    if (again) return again;
+    throw new Error(`标签创建失败: ${name}`);
+  }
+}
 import { MixService } from "../mix/mix.service";
 import {
   bindSubRooms,
@@ -270,6 +283,8 @@ export class TvboxService {
       category?: string;
       /** 登记订阅时 channelCount 的追加计数（统一上传导入把点播条目也计入订阅频道数） */
       subChannelCountBonus?: number;
+      /** 每频道自动归类标签回调：返回标签名则 ensure 标签并绑定到频道房（null 跳过） */
+      autoTagger?: (ch: { name: string; url: string }) => string | null;
     },
   ): Promise<TvboxIngestResult> {
     const name = input.name;
@@ -351,6 +366,18 @@ export class TvboxService {
       roomIds.push(roomId);
       // 标签绑定（可多选可不选）：tvbox_channel 口径按房间 id 记
       for (const t of tagIds) await addContentTag("tvbox_channel", roomId, t);
+      // 自动归类标签：按规则判定（福利视频/电视频道/体育/电影…），标签不存在自动创建
+      if (input.autoTagger) {
+        try {
+          const autoName = input.autoTagger(ch);
+          if (autoName) {
+            const tag = await ensureTag(autoName);
+            await addContentTag("tvbox_channel", roomId, tag.id);
+          }
+        } catch {
+          // 自动标签失败不影响入库
+        }
+      }
       createdRooms.push({ id: roomId, title, status: "idle" });
     }
     if (roomIds.length === 0 && duplicated === 0) {

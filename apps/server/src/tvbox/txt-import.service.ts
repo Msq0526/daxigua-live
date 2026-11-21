@@ -188,6 +188,7 @@ export function parseTvboxTxt(text: string): TxtEntry[] {
   const out: TxtEntry[] = [];
   let genre = "";
   let pendingName: string | null = null;
+  let pendingGenre: string | null = null;
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -202,9 +203,11 @@ export function parseTvboxTxt(text: string): TxtEntry[] {
       continue;
     }
     if (/^#EXTINF/i.test(line)) {
-      // m3u：名称 = 最后一个逗号之后的内容（属性段 tvg-name/group-title 可能含逗号）
+      // m3u：名称 = 最后一个逗号之后的内容（属性段 tvg-name/group-title 可能含逗号）；
+      // group-title 属性是站方分组（iptv-org 的 News/Movies/Sports 等）——提取给自动归类用
       const commaIdx = line.lastIndexOf(",");
       pendingName = commaIdx >= 0 ? cleanChannelName(line.slice(commaIdx + 1)) : "";
+      pendingGenre = line.match(/group-title="([^"]*)"/i)?.[1]?.trim() || null;
       continue;
     }
     if (line.startsWith("#")) continue;
@@ -214,10 +217,11 @@ export function parseTvboxTxt(text: string): TxtEntry[] {
         out.push({
           name: pendingName || nameFromBareUrl(line, i + 1),
           url: line,
-          genre,
+          genre: pendingGenre || genre,
         });
       }
       pendingName = null;
+      pendingGenre = null;
       continue;
     }
     const commaIdx = line.indexOf(",");

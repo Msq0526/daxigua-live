@@ -26,6 +26,10 @@ const db = vi.hoisted(() => {
     if (s.includes("FROM tags WHERE id = ?")) {
       return { id: String(params[0]), name: "t", created_at: 0 };
     }
+    // tag-store.getTagByName：自动归类 ensure 用，id 确定性派生便于断言
+    if (s.includes("FROM tags WHERE name = ?")) {
+      return { id: "tag_" + String(params[0]), name: String(params[0]), created_at: 0 };
+    }
     return null;
   });
   const exec = vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -318,11 +322,13 @@ describe("ContentImportService.importContent：链路", () => {
     expect(roomStore.createRedirectRoom).not.toHaveBeenCalled();
   });
 
-  it("标签绑定：tagIds 按房间 id 写 tvbox_channel 映射", async () => {
+  it("标签绑定：tagIds 按房间 id 写 tvbox_channel 映射（自动归类标签随房绑定）", async () => {
     const txt = `台A,http://x.example.com/a.m3u8`;
     await newService().importContent("admin1", { files: [upFile(txt)], tagIds: ["tag_sports"] });
+    // 手动 tag_sports + 自动归类（「台A」无关键词命中 → 其他 → id 按名派生 tag_其他）
     expect(db.state.contentTags).toEqual([
       { content_type: "tvbox_channel", content_id: roomStore.createRedirectRoom.mock.calls[0][0].id, tag_id: "tag_sports" },
+      { content_type: "tvbox_channel", content_id: roomStore.createRedirectRoom.mock.calls[0][0].id, tag_id: "tag_其他" },
     ]);
   });
 
