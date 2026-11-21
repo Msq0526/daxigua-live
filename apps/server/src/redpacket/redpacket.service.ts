@@ -1,12 +1,13 @@
 import { Injectable } from "@nestjs/common";
-import { ErrorCode, Keys, type Redpacket, type RedpacketMode } from "@starlive/shared";
+import { createHash } from "crypto";
+import { ErrorCode, type Redpacket, type RedpacketMode } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
-import { acquireLock } from "../common/lock";
+import { q, q1, tx } from "../common/mysql";
 import { redis, redisPipeline } from "../common/redis";
 import { getRoom } from "../common/room-store";
-import { addTransaction, getBalance } from "../common/wallet-store";
+import { Keys } from "@starlive/shared";
 
 const EXPIRE_MS = 24 * 60 * 60 * 1000;
 
@@ -29,6 +30,28 @@ function splitAmounts(total: number, count: number, mode: RedpacketMode): number
   return parts;
 }
 
+interface RedpacketRow {
+  id: string;
+  room_id: string;
+  sender_id: string;
+  total: string | number;
+  count: string | number;
+  mode: RedpacketMode;
+  amounts: string;
+  remaining_count: string | number;
+  created_at: string | number;
+  expires_at: string | number;
+}
+
+/**
+ * 红包资金全走 MySQL 事务（C3 修复）：
+ * - create：同一事务内原子扣发送方余额（UPDATE ... WHERE coins >= ? 影响行数=0 即余额不足）
+ *   + 写红包行 + 写发送方流水，杜绝「MySQL 校验、Redis 扣款」的两本账。
+ * - claim：同一事务内 FOR UPDATE 锁红包行，取下一个份数序号，原子扣红包剩余份数
+ *   + 加领取方余额 + 写 (redpacket_id, user_id) 领取记录（主键唯一兜底防重复领取）
+ *   + 写领取方流水。DB 唯一约束 (redpacket_id, seq) 兜底「同一份金额并发领两次」（双花）。
+ * - Redis 仅保留房间红包索引（zset，供 list 接口拉取 ID），不再是资金事实源。
+ */
 @Injectable()
 export class RedpacketService {
   async create(input: {
@@ -56,112 +79,222 @@ export class RedpacketService {
       }
     }
 
-    const release = await acquireLock(`balance:${input.senderId}`, 15000);
-    if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
-    try {
-      const b = await getBalance(input.senderId);
-      if (b.coins < total) throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+    const id = genId("rp_");
+    const now = Date.now();
+    const amounts = splitAmounts(total, count, input.mode);
 
-      // 扣款返回新余额，免重读
-      const [afterRaw] = await redisPipeline<string>((p) => {
-        p.hincrbyfloat(Keys.userBalance(input.senderId), "coins", -total);
-      });
-      await addTransaction(input.senderId, "redpacket_send", -total, Number(afterRaw));
+    // 钱包行预建在事务外（幂等 UPSERT），减少事务内锁范围
+    await q(
+      `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+       VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+      [input.senderId, now],
+    );
 
-      const id = genId("rp_");
-      const now = Date.now();
-      const amounts = splitAmounts(total, count, input.mode);
-      const packet: Redpacket = {
-        id,
-        roomId: input.roomId,
-        senderId: input.senderId,
-        total,
-        count,
-        mode: input.mode,
-        createdAt: now,
-        expiresAt: now + EXPIRE_MS,
-      };
-      await redisPipeline((p) => {
-        p.hset(Keys.redpacket(id), {
-          ...packet,
-          total: String(total),
-          count: String(count),
-          createdAt: String(now),
-          expiresAt: String(now + EXPIRE_MS),
-          amounts: JSON.stringify(amounts),
-          remaining: JSON.stringify(amounts),
-        });
-        p.zadd(Keys.roomRedpackets(input.roomId), now, id);
-      });
+    await tx(async (conn) => {
+      // 原子条件扣款：WHERE coins >= ? 保证并发下不会扣成负数（影响行数=0 即余额不足）
+      const [res] = await conn.execute(
+        `UPDATE wallets SET coins = coins - ?, updated_at = ? WHERE user_id = ? AND coins >= ?`,
+        [total, now, input.senderId, total],
+      );
+      if (Number((res as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+      }
+      const balRow = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1", [
+        input.senderId,
+      ])) as unknown as [{ coins: string | number }[]];
+      const after = Number(balRow[0][0]?.coins ?? 0);
 
-      publishEvent(EVT.REDPACKET_CREATED, { id, roomId: input.roomId, total, count, mode: input.mode, ts: now });
-      return { id };
-    } finally {
-      await release();
-    }
+      await conn.execute(
+        `INSERT INTO redpackets (id, room_id, sender_id, total, count, mode, amounts, remaining_count, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, input.roomId, input.senderId, total, count, input.mode, JSON.stringify(amounts), count, now, now + EXPIRE_MS],
+      );
+      await conn.execute(
+        `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, ref_id, meta, created_at)
+         VALUES (?, ?, 'redpacket_send', ?, ?, ?, ?, ?)`,
+        [genId("tx_"), input.senderId, -total, after, id, `redpacket:${id}`, Date.now()],
+      );
+    });
+
+    const packet: Redpacket = {
+      id,
+      roomId: input.roomId,
+      senderId: input.senderId,
+      total,
+      count,
+      mode: input.mode,
+      createdAt: now,
+      expiresAt: now + EXPIRE_MS,
+    };
+    // 房间红包索引进 Redis zset（仅 ID 索引供 list 用；资金与领取态全在 MySQL）
+    await redisPipeline((p) => {
+      p.zadd(Keys.roomRedpackets(input.roomId), now, id);
+    });
+
+    publishEvent(EVT.REDPACKET_CREATED, { id, roomId: input.roomId, total, count, mode: input.mode, ts: now });
+    return { id: packet.id };
   }
 
   async claim(redpacketId: string, userId: string) {
-    const release = await acquireLock(`redpacket:${redpacketId}`, 15000);
-    if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    const now = Date.now();
+
+    // 领取记录主键 (redpacket_id, user_id)：先撞一次唯一约束，快速路径免锁。
+    // 占位行 seq 用「每用户唯一」的负数（-userId 哈希），避免两个并发占位行撞
+    // (redpacket_id, seq) 唯一键；真实 seq 在事务内更新。
+    const placeholderSeq = -1 - Math.abs(parseInt(createHash("md5").update(userId).digest("hex").slice(0, 6), 16) % 1_000_000_000);
     try {
-      // 红包数据与领取记录并发读取（一次往返）
-      const [raw, already] = await Promise.all([
-        redis().hgetall(Keys.redpacket(redpacketId)),
-        redis().sismember(Keys.redpacketClaims(redpacketId), userId),
-      ]);
-      if (!raw || !raw.id) throw new BizException(ErrorCode.NOT_FOUND, "红包不存在");
-      if (Number(raw.expiresAt) < Date.now()) {
-        throw new BizException(ErrorCode.REDPACKET_EXPIRED, "红包已过期");
+      await q(
+        `INSERT INTO redpacket_claims (redpacket_id, user_id, amount, seq, created_at)
+         VALUES (?, ?, 0, ?, ?)`,
+        [redpacketId, userId, placeholderSeq, now],
+      );
+    } catch (e) {
+      if ((e as Error & { code?: string }).code === "ER_DUP_ENTRY") {
+        throw new BizException(ErrorCode.DUPLICATE_CLAIM, "你已经领取过该红包");
       }
-      if (already) throw new BizException(ErrorCode.DUPLICATE_CLAIM, "你已经领取过该红包");
+      throw e;
+    }
 
-      const remaining: number[] = raw.remaining ? JSON.parse(raw.remaining) : [];
-      if (remaining.length === 0) throw new BizException(ErrorCode.REDPACKET_EMPTY, "红包已抢完");
+    // 钱包行预建在事务外（幂等 UPSERT）
+    await q(
+      `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+       VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+      [userId, now],
+    );
 
-      const amount = remaining.shift() as number;
-      // 入账 + 领取标记 + 剩余额度更新合并一次往返（hincrbyfloat 返回新余额，免重读）
-      const [afterRaw] = await redisPipeline<string>((p) => {
-        p.hincrbyfloat(Keys.userBalance(userId), "coins", amount);
-        p.sadd(Keys.redpacketClaims(redpacketId), userId);
-        p.hset(Keys.redpacket(redpacketId), { remaining: JSON.stringify(remaining) });
+    try {
+      const amount = await tx(async (conn) => {
+        const rows = (await conn.query("SELECT * FROM redpackets WHERE id = ? LIMIT 1 FOR UPDATE", [
+          redpacketId,
+        ])) as unknown as [RedpacketRow[]];
+        const rp = rows[0][0];
+        if (!rp) throw new BizException(ErrorCode.NOT_FOUND, "红包不存在");
+        if (Number(rp.expires_at) < now) {
+          throw new BizException(ErrorCode.REDPACKET_EXPIRED, "红包已过期");
+        }
+        const remaining = Number(rp.remaining_count);
+        if (remaining <= 0) throw new BizException(ErrorCode.REDPACKET_EMPTY, "红包已抢完");
+
+        // mysql2 遇 JSON 列 + dateStrings:true 时返回的可能是已解析对象而非字符串：
+        // 两种形态都兼容（string → JSON.parse；object → 直接用），避免 "Unexpected non-whitespace
+        // character after JSON"（对已解析数组再 parse 会得到 "[5,5]" 处的歧义错误）
+        const amountsRaw = rp.amounts as unknown;
+        const amounts: number[] =
+          typeof amountsRaw === "string"
+            ? (JSON.parse(amountsRaw) as number[])
+            : Array.isArray(amountsRaw)
+              ? (amountsRaw as number[])
+              : (JSON.parse(String(amountsRaw)) as number[]);
+        const seq = amounts.length - remaining; // 按序领取：下一位 = 总份数 - 剩余份数
+        const amount = amounts[seq];
+        if (!Number.isFinite(amount) || amount <= 0) {
+          throw new BizException(ErrorCode.INTERNAL, "红包拆分数据异常");
+        }
+
+        // 原子扣剩余份数：WHERE remaining_count = ? 保证并发下只有一请求成功扣同一份
+        const [decRes] = await conn.execute(
+          `UPDATE redpackets SET remaining_count = remaining_count - 1 WHERE id = ? AND remaining_count = ?`,
+          [redpacketId, remaining],
+        );
+        if (Number((decRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          throw new BizException(ErrorCode.REDPACKET_EMPTY, "红包已抢完");
+        }
+
+        // 加领取方余额（事务内，无需再校验：入账恒为正数）
+        await conn.execute(
+          `UPDATE wallets SET coins = coins + ?, updated_at = ? WHERE user_id = ?`,
+          [amount, now, userId],
+        );
+        const balRow = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1", [
+          userId,
+        ])) as unknown as [{ coins: string | number }[]];
+        const after = Number(balRow[0][0]?.coins ?? 0);
+
+        // 领取记录落地（快速路径占位行更新金额与 seq；(redpacket_id, seq) 唯一键兜底双花）
+        await conn.execute(
+          `UPDATE redpacket_claims SET amount = ?, seq = ? WHERE redpacket_id = ? AND user_id = ?`,
+          [amount, seq, redpacketId, userId],
+        );
+        await conn.execute(
+          `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, ref_id, meta, created_at)
+           VALUES (?, ?, 'redpacket_receive', ?, ?, ?, ?, ?)`,
+          [genId("tx_"), userId, amount, after, redpacketId, `redpacket:${redpacketId}`, now],
+        );
+
+        return amount;
       });
-      await addTransaction(userId, "redpacket_receive", amount, Number(afterRaw), redpacketId);
 
-      publishEvent(EVT.REDPACKET_CLAIMED, { redpacketId, roomId: raw.roomId, userName: userId, amount, ts: Date.now() });
+      publishEvent(EVT.REDPACKET_CLAIMED, {
+        redpacketId,
+        roomId: await this.roomIdOf(redpacketId),
+        userName: userId,
+        amount,
+        ts: Date.now(),
+      });
       return { amount };
-    } finally {
-      await release();
+    } catch (e) {
+      // 业务失败（抢完/过期/数据异常）时清掉占位行，允许用户后续再试其它红包状态
+      if ((e as { code?: number })?.code !== ErrorCode.DUPLICATE_CLAIM) {
+        await q("DELETE FROM redpacket_claims WHERE redpacket_id = ? AND user_id = ? AND amount = 0", [
+          redpacketId,
+          userId,
+        ]).catch(() => undefined);
+      }
+      throw e;
     }
   }
 
   async list(roomId: string) {
     const now = Date.now();
-    // 只取最新 50 个：房间历史红包会持续累积，避免无界拉取
+    // 只取最新 50 个 ID（Redis zset 仅作索引），详情一律以 MySQL 为准
     const ids = await redis().zrevrange(Keys.roomRedpackets(roomId), 0, 49);
-    const rows = await redisPipeline<Record<string, string>>((p) => {
-      for (const id of ids) p.hgetall(Keys.redpacket(id));
-    });
+    if (ids.length === 0) return [];
+
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = await q<RedpacketRow & { claimed_count: string | number }>(
+      `SELECT r.id, r.room_id, r.sender_id, r.total, r.count, r.mode, r.remaining_count, r.created_at, r.expires_at,
+              (SELECT COUNT(*) FROM redpacket_claims c WHERE c.redpacket_id = r.id) AS claimed_count
+         FROM redpackets r
+        WHERE r.id IN (${placeholders})
+        ORDER BY r.created_at DESC`,
+      ids,
+    );
     const out: Array<Record<string, unknown>> = [];
     for (const r of rows) {
-      if (!r || !r.id) continue;
-      const remaining: number[] = r.remaining ? JSON.parse(r.remaining) : [];
-      const claimed = Number(r.count) - remaining.length;
+      if (!r?.id) continue;
+      const total = Number(r.total);
+      const count = Number(r.count);
+      const claimed = Number(r.claimed_count);
+      const remainingCount = Number(r.remaining_count);
+      // 已领金额 = total - 剩余份数对应金额；展示层只需要 claimed 数量
+      void total;
       out.push({
         id: r.id,
-        roomId: r.roomId,
-        senderId: r.senderId,
-        total: Number(r.total),
-        count: Number(r.count),
+        roomId: r.room_id,
+        senderId: r.sender_id,
+        total,
+        count,
         mode: r.mode,
-        createdAt: Number(r.createdAt),
-        expiresAt: Number(r.expiresAt),
+        createdAt: Number(r.created_at),
+        expiresAt: Number(r.expires_at),
         claimed,
-        expired: Number(r.expiresAt) < now,
-        empty: remaining.length === 0,
+        expired: Number(r.expires_at) < now,
+        empty: remainingCount <= 0,
       });
     }
-    // zrevrange 已按最新在前返回，无需再反转
     return out;
+  }
+
+  /** 单个红包详情（抢红包前校验可用性） */
+  async detail(redpacketId: string) {
+    return q1<Record<string, unknown>>("SELECT * FROM redpackets WHERE id = ? LIMIT 1", [redpacketId]);
+  }
+
+  /** 领取事件广播需要 roomId：从红包行补读（事务外，容错） */
+  private async roomIdOf(redpacketId: string): Promise<string> {
+    const r = await q1<{ room_id: string }>("SELECT room_id FROM redpackets WHERE id = ? LIMIT 1", [
+      redpacketId,
+    ]);
+    return r?.room_id ?? "";
   }
 }

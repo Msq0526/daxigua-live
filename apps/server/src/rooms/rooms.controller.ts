@@ -42,8 +42,13 @@ export class RoomsController {
 
   /** 自建房间直播封面（ffmpeg 截帧），失败/未开播返回 404，前端回退占位图 */
   @Get("thumbnail")
-  async thumbnail(@Query("roomId") roomId: string, @Res() res: Response) {
+  async thumbnail(@Req() req: AuthedRequest, @Query("roomId") roomId: string, @Res() res: Response) {
+    // 审计 M3 修复：按来源 IP 限流（60 次/分）——每次缓存未命中都会 spawn ffmpeg 抓帧进程，
+    // 不限流可被循环换 roomId 打成 CPU DoS
+    const ip = req.socket?.remoteAddress ?? "unknown";
+    const { assertRateLimit } = await import("../common/rate-limit");
     try {
+      await assertRateLimit(`thumb:${ip}`, 60, 60, "封面请求过于频繁，请稍后再试");
       const buf = await this.thumbs.capture(roomId);
       res.setHeader("Content-Type", "image/jpeg");
       res.setHeader("Cache-Control", "public, max-age=10");

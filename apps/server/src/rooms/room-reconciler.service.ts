@@ -42,6 +42,20 @@ export class RoomReconciler implements OnModuleInit {
   }
 
   async reconcile() {
+    // 审计一致性修复：僵尸 live 场次对账 —— server 崩溃时 start 写了、end 丢失，
+    // 场次永久 live 持续虚增收益统计。凡房间已非 active 的 live 场次一律封盘。
+    try {
+      await q(
+        `UPDATE live_sessions ls
+           LEFT JOIN rooms r ON r.id = ls.room_id
+            SET ls.status = 'ended', ls.ended_at = ?, ls.updated_at = ?
+          WHERE ls.status = 'live' AND (r.id IS NULL OR r.status <> 'active')`,
+        [Date.now(), Date.now()],
+      );
+    } catch (e) {
+      this.logger.warn(`僵尸场次对账失败: ${e instanceof Error ? e.message : String(e)}`);
+    }
+
     const live = this.livePaths();
     if (live.size === 0) {
       // paths 为空时仍需处理：DB 里 active 的房间都是孤儿

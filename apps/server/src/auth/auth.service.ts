@@ -59,7 +59,9 @@ export class AuthService {
       throw new BizException(ErrorCode.FORBIDDEN, "系统正在初始化或已完成", 403);
     }
     try {
-      const created = await this.register(input);
+      // M5：首装创建超管是内部引导流程，不走邮箱验证码（emailVerifyRequired=true 时
+      // 注册要求验证码会让 setup 死锁——首装时既无账号也无邮箱验证码渠道）
+      const created = await this.register({ ...input, skipEmailVerify: true });
       await exec("UPDATE users SET is_super_admin = 1, role_id = 'super_admin' WHERE id = ?", [
         created.id,
       ]);
@@ -129,6 +131,8 @@ export class AuthService {
     password: string;
     email?: string;
     emailCode?: string;
+    /** 内部引导（setupAdmin 首装超管）跳过邮箱验证码——不暴露给任何外部路由参数 */
+    skipEmailVerify?: boolean;
   }): Promise<{ id: string; username: string }> {
     // 维护门禁：维护期间暂停注册（防绕过登录门禁新建账号）
     const maintenance = await redis().hget(Keys.systemFeatures, "maintenanceEnabled");
@@ -162,7 +166,8 @@ export class AuthService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱已被占用");
     }
     // 邮箱验证码校验（防烂注册）：必须先获取验证码，且码正确、未过期、错误次数未超限
-    if (config.emailVerifyRequired) {
+    // （M5：首装引导 skipEmailVerify=true 时不校验——setupAdmin 内部创建超管不走验证码）
+    if (config.emailVerifyRequired && !input.skipEmailVerify) {
       const code = (input.emailCode ?? "").trim();
       if (!code) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "请先获取邮箱验证码");
@@ -318,6 +323,24 @@ export class AuthService {
     };
   }
 
+  /**
+   * M2：OAuth redirect 白名单校验——只允许站内相对路径（/ 开头且非 // 开头），
+   * 防 https://evil.com / /\evil.com / //evil.com 等开放重定向钓鱼。
+   * 不合法一律回落 "/"。
+   */
+  private safeRedirectPath(redirect: string): string {
+    const raw = (redirect ?? "").trim();
+    if (!raw) return "/";
+    if (!raw.startsWith("/")) return "/";
+    if (raw.startsWith("//")) return "/";
+    if (raw.startsWith("/\\")) return "/";
+    // 控制字符/空白注入（如 /\t/evil.com、/\r）拒绝
+    if (/[\s\u0000-\u001f]/.test(raw)) return "/";
+    // 反斜杠 trick（浏览器把 \ 当 / 处理：/\evil.com 是协议相对 URL）→ 替换后须仍以单 / 开头
+    if (raw.replace(/\\/g, "/").startsWith("//")) return "/";
+    return raw;
+  }
+
   async oauthAuthorizeUrl(redirect: string): Promise<string> {
     const { getOAuthConfig } = await import("../common/runtime-config");
     const oauth = await getOAuthConfig();
@@ -329,9 +352,15 @@ export class AuthService {
       redirect_uri: oauth.redirectUri,
       response_type: "code",
       scope: "read",
-      state: encodeURIComponent(redirect || "/"),
+      state: encodeURIComponent(this.safeRedirectPath(redirect)),
     });
     return `${oauth.authUrl}?${params.toString()}`;
+  }
+
+  /** OAuth 回跳地址（oauth-callback 用，同一套白名单校验） */
+  safeOAuthRedirect(state: string): string {
+    const raw = state ? decodeURIComponent(state) : "/";
+    return this.safeRedirectPath(raw);
   }
 
   /** 用授权码换取 OAuth 身份（token 交换 + 用户信息） */

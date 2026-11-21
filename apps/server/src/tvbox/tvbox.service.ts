@@ -164,11 +164,14 @@ export class TvboxService {
     return Number(row?.n ?? 0) > 0;
   }
 
-  /** 校验 ?token=：合法 JWT（任意服务端签发登录态）+ 会员有效才放行 */
+  /** 校验 ?token=：必须是 TVBox 专用 token（scope=tvbox，30 天）+ 会员有效才放行。
+   *  M3：普通登录 JWT（无 scope 或 scope≠tvbox）一律拒绝——
+   *  否则 7 天会话 token 可被当 30 天订阅 token 使用，语义混淆且无法独立吊销。 */
   async authorize(token: string | undefined): Promise<{ ok: boolean; userId?: string }> {
     if (!token) return { ok: false };
     const payload = await verifyJwt(token);
     if (!payload?.sub) return { ok: false };
+    if (payload.scope !== "tvbox") return { ok: false };
     if (!(await this.isMember(payload.sub))) return { ok: false };
     return { ok: true, userId: payload.sub };
   }

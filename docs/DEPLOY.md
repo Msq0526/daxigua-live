@@ -229,11 +229,17 @@ PAYMENT_MOCK_ENABLED=false
 | `ADMIN_USER_IDS` | 空 | 逗号分隔的用户 ID，强制授予超管（忘记管理员密码时的兜底） |
 | `MYSQL_POOL_SIZE` | `10` | MySQL 连接池上限 |
 | `WEB_DIST` | 空（用 `apps/web/dist`） | 前端产物目录 |
-| `TRANSCODE_PROFILE` | `low` | 外部源转码档位：`low`=ultrafast+720p+25fps（单路约 43% CPU，8 核本机/低配）；`high`=veryfast+1080p+30fps（画质帧率优先，服务器多核）；`copy`=不转码直拷（仅无 B 帧源，B站禁用） |
+| `TRANSCODE_PROFILE` | `high` | 外部源转码档位：`high`=veryfast+1080p+30fps（画质帧率优先，**默认**）；`low`=ultrafast+720p+25fps（单路约 43% CPU，低配机省 CPU 时手动设）；`copy`=不转码直拷（仅无 B 帧源，B站禁用） |
 | `TRANSCODE_FPS` | `25` | 转码目标帧率（high 档用 30；服务器可再调高，如 60） |
 | `TRANSCODE_HEIGHT` | `720` | 转码目标高度像素（自定义档位用；low=720 / high=1080） |
-| `BILI_IMPORT_CONCURRENCY` | `6` | B站批量导入同时启动转码的路数上限（8 核本机 6；服务器多核可调大，每路约 43% CPU） |
-| `MAX_TOTAL_PULLS` | `12` | 活跃拉流总量熔断（转码常驻进程累积上限；8 核本机 12，实测 20 路 → Load 200 拖垮；服务器多核可调大） |
+| `IMPORT_CONCURRENCY` | 未设 → CPU 自适应 | 一键遍历（虎牙/斗鱼/抖音/B站）同时接入的房间数上限。**默认按部署机器 CPU 动态计算，不硬编码低性能**：`并发 = max(2, floor(CPU核数 × 0.5))`（单路转码约 0.5 核）。优先级：`IMPORT_CONCURRENCY` > 兼容旧名 `BILI_IMPORT_CONCURRENCY` > CPU 自适应。本机 8 核 → 4；16 核服务器 → 8 |
+| `MAX_TOTAL_PULLS` | 未设 → CPU 自适应 | 活跃拉流总量熔断（转码常驻进程累积上限）。**默认按 CPU 动态计算**：`总量 = max(8, CPU核数 × 2)`（每路常驻约 0.5 核，留 2 倍余量）。候选多于熔断额度时自动排队分批拉完（不丢候选），而非截断。本机 8 核 → 16；16 核服务器 → 32。实测 8 核机 20 路 → Load 200+，勿超配 |
+
+**一键遍历并发公式（external/import-platforms.ts）**：
+- 单路转码约 0.5 核 → `IMPORT_CONCURRENCY` 默认 `max(2, floor(cores × 0.5))`；
+- 常驻拉流累积 → `MAX_TOTAL_PULLS` 默认 `max(8, cores × 2)`；
+- 容量不足时遍历任务保持 running 并每 2s 轮询拉流槽位，候选队列分批消化，最终全部处理完（或按失败计）；
+- 两项 env 均可显式覆盖自适应值（部署在共享主机/容器限核时建议手动设小）。
 
 > 业务配置（站点信息、OAuth、支付网关、功能开关、经济参数、公告）优先从管理后台写入，存 Redis 并即时生效；`.env` 中同名变量只是后台未设置时的兜底。
 

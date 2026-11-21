@@ -504,7 +504,8 @@ export class AdminService {
 
   async adminRoomDelete(roomId: string, adminId: string) {
     const room = await getRoom(roomId);
-    if (!room) throw new Error("room_not_found");
+    // 审计 L1 修复：裸 Error 会走 500（泄堆栈），改 BizException 走 404 语义
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
     await deleteRoom(roomId);
     await writeAdminAuditLog("admin_room_delete", adminId, { roomId });
     return { ok: true };

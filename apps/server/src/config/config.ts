@@ -9,6 +9,49 @@ function envInt(key: string, def: number): number {
   return Number.isFinite(v) ? v : def;
 }
 
+/** NODE_ENV 是否生产环境（启动安全闸口的统一判定） */
+export const isProduction = env("NODE_ENV", "development") === "production";
+
+// ── H1：JWT_SECRET 兜底安全 ─────────────────────────────
+// production 且未显式配置 JWT_SECRET：拒绝启动（兜底密钥可离线伪造 isSuperAdmin token）。
+// dev/test 保留兜底方便本地起服务，但必须 console.warn 提醒。
+const JWT_SECRET_DEFAULT = "dev-secret-change-me";
+const jwtSecretRaw = env("JWT_SECRET", "");
+if (!jwtSecretRaw) {
+  if (isProduction) {
+    throw new Error(
+      "[config] 生产环境必须显式设置 JWT_SECRET（openssl rand -hex 32），拒绝使用不安全兜底密钥启动",
+    );
+  }
+  // eslint-disable-next-line no-console
+  console.warn(
+    "[config] JWT_SECRET 未设置，开发环境使用不安全兜底密钥（生产环境将拒绝启动）",
+  );
+}
+
+// ── C4：mock 支付网关生产硬禁 ────────────────────────────
+// mock 网关 queryOrder 恒 paid：生产环境必须显式 PAYMENT_MOCK_ENABLED=true 才允许注册
+// （明知道有风险仍要开——例如生产压测），未显式声明时启动即拒绝。
+const paymentMockExplicit = env("PAYMENT_MOCK_ENABLED", "");
+if (isProduction && paymentMockExplicit !== "true") {
+  throw new Error(
+    "[config] 生产环境禁止启用 mock 支付网关（queryOrder 恒 paid = 任意免费充值）。" +
+      "如确为生产压测需临时开启，请显式设置 PAYMENT_MOCK_ENABLED=true",
+  );
+}
+const paymentMockEnabled = paymentMockExplicit === "true" ? true : !isProduction;
+
+// ── M6：dev bypass 生产强制关闭 ─────────────────────────
+// EMAIL_VERIFY_DEV_BYPASS 会把验证码直接返回给前端（注册门禁失效），生产一律视为 false。
+const emailVerifyDevBypassRaw = env("EMAIL_VERIFY_DEV_BYPASS", "") === "true";
+if (emailVerifyDevBypassRaw && isProduction) {
+  // eslint-disable-next-line no-console
+  console.warn(
+    "[config] 生产环境检测到 EMAIL_VERIFY_DEV_BYPASS=true，已强制关闭（验证码不得绕过邮箱验证下发）",
+  );
+}
+const emailVerifyDevBypass = emailVerifyDevBypassRaw && !isProduction;
+
 export const config = {
   port: envInt("PORT", 3000),
   // 监听地址：默认全接口（容器/公网部署），仅本机访问可设 HOST=127.0.0.1
@@ -22,7 +65,19 @@ export const config = {
 
   redisUrl: env("REDIS_URL", "redis://localhost:6379"),
 
-  jwtSecret: env("JWT_SECRET", "dev-secret-change-me"),
+  // ── H2：反向代理信任开关 ────────────────────────────────
+  // false（默认）：clientIp 只取 socket 远端 IP，不读 X-Forwarded-For（防止伪造 XFF 绕过限流）
+  // true：部署在 nginx/负载均衡后面时开启，取 XFF 从右往左第一个非可信条目
+  trustProxy: env("TRUST_PROXY", "false") === "true",
+
+  // ── M1：CORS 白名单 ───────────────────────────────────
+  // 逗号分隔的允许来源；未配置时：dev 宽松（反射任意源 + warn），production 只允许同源
+  corsOrigins: env("CORS_ORIGINS", "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+
+  jwtSecret: jwtSecretRaw || JWT_SECRET_DEFAULT,
   sessionTtl: envInt("SESSION_TTL", 604800),
   sessionCookie: "session",
   viewerCookie: "viewer_session",
@@ -81,13 +136,8 @@ export const config = {
   // Stripe 计费货币：订单金额（元）按该货币单位直接计费
   stripeCurrency: env("STRIPE_CURRENCY", "usd").toLowerCase(),
 
-  // mock 支付网关：可无条件入账，仅限沙箱联调；生产环境需显式开启
-  paymentMockEnabled:
-    env("PAYMENT_MOCK_ENABLED", "") === "true"
-      ? true
-      : env("PAYMENT_MOCK_ENABLED", "") === "false"
-        ? false
-        : env("NODE_ENV", "development") !== "production",
+  // mock 支付网关：可无条件入账，仅限沙箱联调；生产环境启动即拒绝（见文件顶部 C4 闸口）
+  paymentMockEnabled,
 
   adminUserIds: env("ADMIN_USER_IDS", "")
     .split(",")
@@ -105,14 +155,14 @@ export const config = {
   emailVerifyRequired: env("EMAIL_VERIFY_REQUIRED", "true") === "true",
   // 验证码有效期（分钟）
   emailVerifyExpireMinutes: envInt("EMAIL_VERIFY_EXPIRE_MINUTES", 10),
-  // 开发旁路：无 SMTP 时验证码直接返回给前端展示（仅限开发，生产禁用）
-  emailVerifyDevBypass: env("EMAIL_VERIFY_DEV_BYPASS", "false") === "true",
+  // 开发旁路：无 SMTP 时验证码直接返回给前端展示（生产环境强制视为 false，见文件顶部 M6）
+  emailVerifyDevBypass,
 
   // ── 外部源转码档位（服务器性能远强于本地，不可拿本机性能把质量定死）──
   // low    = ultrafast + 720p（单路约 43% CPU，8 核本机可 12-18 路；本地/低配默认）
   // high   = veryfast + 1080p（画质/帧率优先，服务器多核可支撑；生产推荐）
   // copy   = 不转码直拷（仅无 B 帧的普通源；B站等带 B 帧源必须转码否则 DTS 报错）
-  transcodeProfile: env("TRANSCODE_PROFILE", "low") as "low" | "high" | "copy",
+  transcodeProfile: env("TRANSCODE_PROFILE", "high") as "low" | "high" | "copy",
   // 目标帧率（fps），按档位：low=25 / high=30（服务器可调更高）
   transcodeFps: envInt("TRANSCODE_FPS", 25),
   // 目标高度（像素），low=720 / high=1080；档位未命中时用该值

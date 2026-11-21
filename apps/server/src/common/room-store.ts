@@ -207,6 +207,8 @@ export async function updateRoomStream(
 }
 
 export async function deleteRoom(roomId: string): Promise<void> {
+  // 审计一致性修复：删除房间时级联清理外部源，避免源成孤儿（room_id 指向已删房间）
+  await exec("DELETE FROM external_sources WHERE room_id = ?", [roomId]);
   await exec("DELETE FROM rooms WHERE id = ?", [roomId]);
   invalidateCache("rooms:list:");
 }
@@ -397,6 +399,8 @@ export async function createRedirectRoom(input: {
 export async function deleteRoomsBatch(roomIds: string[]): Promise<void> {
   if (roomIds.length === 0) return;
   const ph = roomIds.map(() => "?").join(",");
+  // 审计一致性修复：批量删除同样级联清理外部源
+  await exec(`DELETE FROM external_sources WHERE room_id IN (${ph})`, roomIds);
   await exec(`DELETE FROM rooms WHERE id IN (${ph})`, roomIds);
   invalidateCache("rooms:list:");
 }

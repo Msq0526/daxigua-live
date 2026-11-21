@@ -211,7 +211,8 @@ export class AuthController {
     try {
       const { token } = await this.auth.oauthLogin(code);
       setSessionCookie(res, token);
-      const redirect = state ? decodeURIComponent(state) : "/";
+      // M2：回跳走白名单校验（state 可被控制时防开放重定向）
+      const redirect = this.auth.safeOAuthRedirect(state ?? "");
       res.redirect(redirect);
     } catch (e) {
       // 失败回登录页展示错误，而不是落在 JSON 报错页

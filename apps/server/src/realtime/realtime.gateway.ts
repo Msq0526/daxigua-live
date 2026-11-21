@@ -97,6 +97,14 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       return;
     }
     const userId = await resolveUserId(client);
+    // 维护门禁（H4）：维护开启时普通用户禁止进房，超管放行巡查
+    const { assertNotMaintenanceForUser } = await import("../common/maintenance");
+    try {
+      await assertNotMaintenanceForUser(userId);
+    } catch {
+      client.emit("join_denied", { roomId: payload.roomId, reason: "maintenance" });
+      return;
+    }
     // admin 可进入任意直播间巡查（含被封禁房间）
     const { resolveAdmin } = await import("../common/admin");
     const admin = userId ? await resolveAdmin(userId) : null;

@@ -293,8 +293,8 @@ describe("tvbox 会员门禁：token 三态", () => {
     expect((await service.authorize("expired-user-token")).ok).toBe(false);
   });
 
-  it("有效会员 + 合法 token → 200 且格式正确", async () => {
-    jwt.tokens.set("good-token", { sub: "u_vip_ok" });
+  it("有效会员 + 合法 TVBox token（scope=tvbox）→ 200 且格式正确", async () => {
+    jwt.tokens.set("good-token", { sub: "u_vip_ok", scope: "tvbox" });
     db.state.memberUserIds.push("u_vip_ok");
     const out = await renderAll(service, { token: "good-token" });
 
@@ -313,12 +313,24 @@ describe("tvbox 会员门禁：token 三态", () => {
     expect(cfg.vod).toEqual([]);
   });
 
-  it("authorize：有效会员返回 ok=true + userId", async () => {
-    jwt.tokens.set("t1", { sub: "u_vip_ok" });
+  it("authorize：scope=tvbox 的有效会员返回 ok=true + userId", async () => {
+    jwt.tokens.set("t1", { sub: "u_vip_ok", scope: "tvbox" });
     db.state.memberUserIds.push("u_vip_ok");
     const r = await service.authorize("t1");
     expect(r.ok).toBe(true);
     expect(r.userId).toBe("u_vip_ok");
+  });
+
+  it("authorize：普通登录 JWT（无 scope）→ 拒绝（M3：登录态不得当订阅 token 用）", async () => {
+    jwt.tokens.set("login-token", { sub: "u_vip_ok" });
+    db.state.memberUserIds.push("u_vip_ok");
+    expect((await service.authorize("login-token")).ok).toBe(false);
+  });
+
+  it("authorize：scope≠tvbox（其他服务 token）→ 拒绝", async () => {
+    jwt.tokens.set("other-token", { sub: "u_vip_ok", scope: "recording" });
+    db.state.memberUserIds.push("u_vip_ok");
+    expect((await service.authorize("other-token")).ok).toBe(false);
   });
 
   it("issueMyUrls：返回三个带 token 的完整地址", async () => {

@@ -1,12 +1,13 @@
 import { Injectable } from "@nestjs/common";
 import { ErrorCode, Keys, type WithdrawalStatus } from "@starlive/shared";
+import { genId } from "../common/audit";
 import { acquireLock } from "../common/lock";
 import { BizException } from "../common/errors";
+import { q, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import {
   claimPaymentOrder,
   createPaymentOrder,
-  createWithdrawal,
   getPaymentOrder,
   getWithdrawal,
   listPaymentOrders,
@@ -223,17 +224,50 @@ export class WalletService {
         `最低提现 ${min} ${cfg.currency_name ?? "星币"}`,
       );
     }
-    const b = await getBalance(userId);
-    if (b.coins < amount) {
-      throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "余额不足");
+    if (!Number.isInteger(amount)) {
+      // 币为整数账本（BIGINT）：小数金额在冻结/退款换算时会丢分，入口直接拒绝
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "提现金额需为整数");
     }
-    const fee = Math.round(amount * feeRate) / 100;
-    await applyBalanceDelta(userId, { coins: -amount, frozenCoins: amount });
-    const id = await createWithdrawal({
-      userId,
-      amountFen: Math.round(amount * 100),
-      feeFen: Math.round(fee * 100),
-      netFen: Math.round((amount - fee) * 100),
+
+    // 钱包行预建在事务外（幂等 UPSERT）
+    await q(
+      `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+       VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+      [userId, Date.now()],
+    );
+
+    // L2：同一事务内 SELECT ... FOR UPDATE 锁钱包行再校验+扣款+冻结+写申请，
+    // 并发双提现不再依赖 CHECK 约束抛 500，而是干净地拒绝第二笔（余额不足）。
+    const id = await tx(async (conn) => {
+      const rows = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE", [
+        userId,
+      ])) as unknown as [{ coins: string | number }[]];
+      const balance = Number(rows[0][0]?.coins ?? 0);
+      if (balance < amount) {
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "余额不足");
+      }
+      const now = Date.now();
+      await conn.execute(
+        `UPDATE wallets SET coins = coins - ?, frozen_coins = frozen_coins + ?, updated_at = ? WHERE user_id = ?`,
+        [amount, amount, now, userId],
+      );
+      const fee = Math.round(amount * feeRate) / 100;
+      const wdId = genId("wd_");
+      await conn.execute(
+        `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, status, account_info, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        [
+          wdId,
+          userId,
+          Math.round(amount * 100),
+          Math.round(fee * 100),
+          Math.round((amount - fee) * 100),
+          null,
+          now,
+          now,
+        ],
+      );
+      return wdId;
     });
     return { id };
   }

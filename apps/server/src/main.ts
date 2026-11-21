@@ -10,7 +10,9 @@ import * as path from "path";
 import { AppModule } from "./app.module";
 import { AllExceptionsFilter } from "./common/filters";
 import { TransformInterceptor } from "./common/interceptor";
+import { maintenanceGuard } from "./common/maintenance";
 import { config } from "./config/config";
+import { buildCorsOptions } from "./config/cors";
 
 /** /hls 反向代理到 MediaMTX（单端口部署，路径原样透传，与 Vite 代理行为一致） */
 function hlsProxy(target: string) {
@@ -50,7 +52,13 @@ async function bootstrap(): Promise<void> {
   // rawBody: Stripe 等 Webhook 签名校验需要原始请求体
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
   app.setGlobalPrefix("api");
-  app.enableCors({ origin: true, credentials: true });
+
+  // ── M1：CORS 白名单（决策逻辑在 config/cors.ts，此处组装）──
+  app.enableCors(buildCorsOptions());
+
+  // ── H4：维护模式全局门禁（放行登录/注册/健康/公开配置；超管放行）──
+  app.use(maintenanceGuard());
+
   app.useGlobalFilters(new AllExceptionsFilter());
   app.useGlobalInterceptors(new TransformInterceptor());
 

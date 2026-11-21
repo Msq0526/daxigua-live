@@ -5,7 +5,7 @@ import { config } from "../config/config";
 /**
  * 邮件发送（注册验证码）。
  * - 已配置 SMTP：nodemailer 真实发信（SSL 465 / STARTTLS 587 自动识别）
- * - 未配置 SMTP 且 EMAIL_VERIFY_DEV_BYPASS=true：console.log 模拟发送（仅限开发）
+ * - 未配置 SMTP 且 EMAIL_VERIFY_DEV_BYPASS=true：静默模拟发送（仅限开发；验证码不进日志）
  * - 生产：QQ/163 免费邮箱 + 授权码即可，见 .env.example SMTP 段
  */
 let transporter: nodemailer.Transporter | null = null;
@@ -60,8 +60,8 @@ export async function sendVerifyCode(email: string, code: string): Promise<strin
   const minutes = config.emailVerifyExpireMinutes;
   if (!smtpConfigured()) {
     if (config.emailVerifyDevBypass) {
-      // eslint-disable-next-line no-console
-      console.log(`[mailer] SMTP 未配置，开发旁路模拟发送：${email} -> ${code}`);
+      // M6：验证码不得进日志（日志聚合/截图即泄露注册门禁）。
+      // 开发旁路仍返回 devCode 给前端展示（config 层已保证生产恒 false），但不打码到 stdout。
       return code;
     }
     throw new Error("邮件服务未配置，请联系管理员或在开发环境开启 EMAIL_VERIFY_DEV_BYPASS");

@@ -1,8 +1,26 @@
 import { Body, Controller, Post, Query } from "@nestjs/common";
+import { createHmac, timingSafeEqual } from "crypto";
 import { mapStreamKeyToRoomId, setRoomStatus } from "../common/room-store";
 import { redis } from "../common/redis";
 import { Keys } from "@starlive/shared";
+import { getMicApplication } from "../common/mic-store";
+import { getExternalSource } from "../external/external-store";
 import { StreamService } from "./stream.service";
+
+/** MediaMTX hook 请求鉴权（审计 C2 修复）：共享密钥 HMAC 校验，防外部伪造 publish/unpublish */
+function verifyHookSignature(query: Record<string, string>, body: Record<string, unknown>): boolean {
+  // 直读 env（config.ts 由并行修复任务占用）；未配置密钥时保持旧行为（本地开发零配置可用），生产建议必配
+  const secret = process.env.STREAM_HOOK_SECRET;
+  if (!secret) return true;
+  const provided = String(query.sig ?? body.sig ?? "");
+  if (!provided) return false;
+  const path = String(query.path ?? body.path ?? query.streamKey ?? body.streamKey ?? "");
+  const action = String(query.action ?? body.action ?? "");
+  const expected = createHmac("sha256", secret).update(`${action}:${path}`).digest("hex");
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 @Controller("stream")
 export class StreamController {
@@ -23,9 +41,36 @@ export class StreamController {
     const action = params.action;
     const path = params.path ?? params.streamKey ?? "";
 
+    // C2 修复：先验签（配置了 STREAM_HOOK_SECRET 时无效签名直接拒绝）
+    if (!verifyHookSignature(query, body)) {
+      return { allowed: false };
+    }
+
     if (path && (action === "publish" || action === "unpublish")) {
+      // C2 修复：路径分类鉴权 —— mic_/ext_/mix_ 是服务端自管路径，校验对应记录存在；
+      // 其余路径必须能映射到房间，未知路径一律拒绝（原来恒 allowed:true 等于任何流都能推）
+      if (/^mic_/.test(path)) {
+        const appId = path.slice(4);
+        const app = await getMicApplication(appId).catch(() => undefined);
+        if (!app) return { allowed: false };
+        return { allowed: true };
+      }
+      if (/^ext_/.test(path)) {
+        const src = await getExternalSource(path.slice(4)).catch(() => null);
+        if (!src) return { allowed: false };
+        return { allowed: true };
+      }
+      if (/^mix_/.test(path)) {
+        // 混流路径由 MixService 服务端自行推流，hook 不做房间级处理
+        return { allowed: true };
+      }
+
       const roomId = await mapStreamKeyToRoomId(path);
-      if (roomId) {
+      if (!roomId) {
+        // 未知路径（不在房间/mic/ext/mix 体系内）拒绝推流
+        return { allowed: false };
+      }
+      {
         // 开播权限收口：房间路径推流前校验房主 broadcast 权限，无权限拒绝推流
         if (action === "publish") {
           const room = await this.roomOwner(roomId);

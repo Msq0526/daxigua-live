@@ -163,7 +163,7 @@ export default function ExternalSources() {
 
       {/* 一键遍历B站直播（共享组件；完成后刷新源列表） */}
       <div style={{ marginBottom: 20 }}>
-        <BiliImportPanel onChanged={() => loadSources(roomId)} />
+        <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={() => loadSources(roomId)} />
       </div>
 
       {error && <div className="card" style={{ color: "var(--danger, #e5484d)" }}>{error}</div>}

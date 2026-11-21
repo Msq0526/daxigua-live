@@ -286,8 +286,24 @@ export class RoomsService {
       const { _roomId, ...rest } = rm;
       // 活跃混流：列表播放地址也切到 mix_<roomId>（观众点击即看合成流）
       const mixOn = rm.status === "active" && this.mix.hasActiveMix(_roomId);
+      // 安全白名单（审计 C1 修复）：列表/广场接口绝不外泄推流凭证 ——
+      // streamKey/streamId/playbackId/whipUrl 一旦泄漏，任何人可对任意房间伪装推流。
+      // 观众播放只需 whepUrl/playbackUrl/viewerCount 等展示字段。
       return {
-        ...rest,
+        id: rest.id,
+        title: rest.title,
+        ownerId: rest.ownerId,
+        isPublic: rest.isPublic,
+        category: rest.category,
+        status: rest.status,
+        announcement: rest.announcement,
+        playbackUrl: rest.playbackUrl,
+        banned: rest.banned,
+        roomType: rest.roomType,
+        createdAt: rest.createdAt,
+        isPaid: rest.isPaid,
+        pricePerMinCoins: rest.pricePerMinCoins,
+        checkFailed: rest.checkFailed,
         whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId as string),
         ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
         ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),

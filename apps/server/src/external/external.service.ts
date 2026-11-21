@@ -16,6 +16,17 @@ import { probePlayable } from "../rooms/room-health.service";
 import { normalizeSourceUrl, needsTranscode } from "./stream-resolver";
 import type { SourcePlatform } from "./stream-resolver";
 import { discoverBiliRooms } from "./bili-discovery";
+import { discoverHuyaRooms } from "./huya-discovery";
+import { discoverDouyuRooms } from "./douyu-discovery";
+import { discoverDouyinRooms } from "./douyin-discovery";
+import {
+  IMPORT_PLATFORMS,
+  effectiveImportConcurrency,
+  effectiveMaxTotalPulls,
+  importRoomDelayMs,
+  isImportPlatform,
+  type ImportPlatform,
+} from "./import-platforms";
 import { addContentTag, setContentTags } from "../tags/tag-store";
 import {
   createExternalSource,
@@ -46,9 +57,11 @@ interface PullJob {
   upgradeTranscode?: boolean;
 }
 
-/** 一键遍历 B站自动接入：任务进度快照（内存态，前端轮询） */
+/** 一键遍历自动接入：任务进度快照（内存态，前端轮询；多平台共用） */
 export interface AutoImportProgress {
   taskId: string;
+  /** 本任务的平台（huya|douyu|douyin|bili；旧快照无此字段视为 bili） */
+  platform?: ImportPlatform;
   /** running | done | error（running 期间可重复查询，done/error 为终态） */
   state: "running" | "done" | "error";
   /** 已扫描的候选房间数 */
@@ -336,16 +349,18 @@ export class ExternalService implements OnModuleInit {
     return { ok: true, removed: found.length, removedRooms: roomIds.length };
   }
 
-  /* ---------------- 一键遍历 B站自动接入 ---------------- */
+  /* ---------------- 一键遍历自动接入（多平台：虎牙/斗鱼/抖音/B站） ---------------- */
 
   /** 触发一键遍历：后台任务（不阻塞请求），立即返回 taskId，前端轮询 getAutoImportStatus */
-  startAutoImportBili(
+  startAutoImport(
+    platform: ImportPlatform,
     userId: string,
     opts: { pages?: number; concurrency?: number } = {},
   ): { taskId: string } {
     const taskId = genId("task_");
     const progress: AutoImportProgress = {
       taskId,
+      platform,
       state: "running",
       scanned: 0,
       added: 0,
@@ -362,39 +377,120 @@ export class ExternalService implements OnModuleInit {
     }
     // 快照持久化：server 重启后前端仍能看到最近一次任务（问题：重开 tab 后进度消失）
     void this.persistLastImport(progress);
-    void this.runAutoImportBili(taskId, userId, opts);
+    void this.runAutoImport(taskId, platform, userId, opts);
     return { taskId };
   }
 
-  /** 最近一次遍历任务快照写入 Redis（永久保留，重启可恢复展示） */
+  /** 兼容旧调用方：B站一键遍历（= startAutoImport("bili", …)） */
+  startAutoImportBili(
+    userId: string,
+    opts: { pages?: number; concurrency?: number } = {},
+  ): { taskId: string } {
+    return this.startAutoImport("bili", userId, opts);
+  }
+
+  /**
+   * 抖音批量直链接入（降级）：逐个 normalizeSourceUrl → 建源建房（与 runAutoImport 同口径）。
+   * 复用 AutoImportProgress 协议与每平台 Redis 快照（ext:autoimport:last:douyin）；
+   * 走与遍历相同的并发信号量 + 总量熔断（经 runAutoImportRooms 共享实现）。
+   */
+  startDouyinBatchImport(userId: string, urls: string[]): { taskId: string } {
+    const taskId = genId("task_");
+    const progress: AutoImportProgress = {
+      taskId,
+      platform: "douyin",
+      state: "running",
+      scanned: 0,
+      added: 0,
+      skipped: 0,
+      failed: 0,
+      current: "",
+      total: urls.length,
+    };
+    this.autoImportTasks.set(taskId, progress);
+    if (this.autoImportTasks.size > 200) {
+      const oldest = this.autoImportTasks.keys().next().value;
+      if (oldest) this.autoImportTasks.delete(oldest);
+    }
+    void this.persistLastImport(progress);
+    void this.runBatchImport(taskId, userId, urls);
+    return { taskId };
+  }
+
+  /** 批量直链共享执行体：直链即候选（无需发现），走 runAutoImportRooms 同口径接入 */
+  private async runBatchImport(
+    taskId: string,
+    userId: string,
+    urls: string[],
+  ): Promise<void> {
+    const progress = this.autoImportTasks.get(taskId);
+    if (!progress) return;
+    const saveSnap = (): void => void this.persistLastImport(progress);
+    try {
+      const rooms = urls.map((url, i) => ({ roomId: `u${i}`, title: "", url }));
+      await this.runAutoImportRooms(taskId, "douyin", userId, rooms, saveSnap, progress, IMPORT_PLATFORMS.douyin);
+    } catch (e) {
+      progress.state = "error";
+      progress.error = e instanceof Error ? e.message : String(e);
+      this.logger.error(`[auto-import:douyin] 批量任务 ${taskId} 异常: ${progress.error}`);
+      saveSnap();
+    }
+  }
+
+  /** 最近一次遍历任务快照写入 Redis（每平台独立 key，永久保留，重启可恢复展示） */
   private async persistLastImport(p: AutoImportProgress): Promise<void> {
     try {
       const { redis } = await import("../common/redis");
       const { Keys } = await import("@starlive/shared");
-      await redis().set(Keys.biliAutoImportLast(), JSON.stringify(p));
+      const key = p.platform
+        ? Keys.extAutoImportLast(p.platform)
+        : Keys.biliAutoImportLast(); // 旧快照兜底
+      await redis().set(key, JSON.stringify(p));
     } catch {
       /* Redis 不可用不影响主流程 */
     }
   }
 
-  /** 最近一次遍历任务（内存终态优先，重启后回落 Redis 快照） */
-  async getLastAutoImport(): Promise<AutoImportProgress | null> {
-    // 取内存中最新终态/运行态任务（Map 按插入序，取最后一个）
-    const mem = [...this.autoImportTasks.values()].at(-1) ?? null;
+  /** 最近一次遍历任务（内存终态优先，重启后回落 Redis 快照；可按平台过滤） */
+  async getLastAutoImport(
+    platform?: ImportPlatform,
+  ): Promise<AutoImportProgress | null> {
+    // 内存中该平台最新任务（Map 按插入序，从后往前找）
+    const mem = platform
+      ? [...this.autoImportTasks.values()].reverse().find((p) => p.platform === platform) ?? null
+      : [...this.autoImportTasks.values()].at(-1) ?? null;
     if (mem) return mem;
     try {
       const { redis } = await import("../common/redis");
       const { Keys } = await import("@starlive/shared");
-      const raw = await redis().get(Keys.biliAutoImportLast());
+      const key = platform ? Keys.extAutoImportLast(platform) : Keys.biliAutoImportLast();
+      const raw = await redis().get(key);
       return raw ? (JSON.parse(raw) as AutoImportProgress) : null;
     } catch {
       return null;
     }
   }
 
-  /** 按 taskId 查任务（内存 miss 回落 Redis 快照，重启后轮询旧 taskId 仍有效） */
+  /** 按 taskId 查任务（内存 miss 回落该平台 Redis 快照，重启后轮询旧 taskId 仍有效） */
   async getLastAutoImportById(taskId: string): Promise<AutoImportProgress | null> {
     if (!taskId) return null;
+    // 1) 内存命中（全平台范围找）
+    const mem = [...this.autoImportTasks.values()].find((p) => p.taskId === taskId);
+    if (mem) return mem;
+    // 2) Redis：逐平台快照找 taskId 匹配
+    for (const platform of Object.keys(IMPORT_PLATFORMS) as ImportPlatform[]) {
+      try {
+        const { redis } = await import("../common/redis");
+        const { Keys } = await import("@starlive/shared");
+        const raw = await redis().get(Keys.extAutoImportLast(platform));
+        if (!raw) continue;
+        const snap = JSON.parse(raw) as AutoImportProgress;
+        if (snap.taskId === taskId) return snap;
+      } catch {
+        /* 该平台读不到继续下一个 */
+      }
+    }
+    // 3) 旧版 B站键兜底（历史快照无 platform 字段）
     try {
       const { redis } = await import("../common/redis");
       const { Keys } = await import("@starlive/shared");
@@ -407,7 +503,7 @@ export class ExternalService implements OnModuleInit {
     }
   }
 
-  /** 已接入 B站源统计：总数/推流中/异常（供前端恢复展示「当前共有多少直播间」） */
+  /** 已接入外部源统计：总数/推流中/异常（供前端恢复展示「当前共有多少直播间」） */
   async getBiliImportStats(): Promise<{ total: number; pulling: number; error: number }> {
     const rows = await listAllExternalSources();
     return {
@@ -422,133 +518,195 @@ export class ExternalService implements OnModuleInit {
     return this.autoImportTasks.get(taskId) ?? null;
   }
 
-  /** 后台执行体：发现 → 逐房间幂等接入（失败跳过不中断），写进度快照 */
-  private async runAutoImportBili(
+  /** 平台 → 在线房间发现（抖音恒抛错：无公开列表接口，走批量直链降级） */
+  private async discoverRooms(
+    platform: ImportPlatform,
+    opts: { pages?: number; concurrency?: number },
+  ): Promise<Array<{ roomId: string; title: string; cover?: string; owner?: string }>> {
+    switch (platform) {
+      case "huya":
+        return discoverHuyaRooms(opts);
+      case "douyu":
+        return discoverDouyuRooms(opts);
+      case "douyin":
+        // 抖音列表接口被风控（调研结论见 douyin-discovery.ts）：明确报错，前端展示批量直链降级 UI
+        return discoverDouyinRooms(opts);
+      case "bili":
+        return discoverBiliRooms(opts);
+    }
+  }
+
+  /** 后台执行体：发现 → 逐房间幂等接入（失败跳过不中断），写进度快照（多平台共用） */
+  private async runAutoImport(
     taskId: string,
+    platform: ImportPlatform,
     userId: string,
     opts: { pages?: number; concurrency?: number },
   ): Promise<void> {
+    const meta = IMPORT_PLATFORMS[platform];
     const progress = this.autoImportTasks.get(taskId);
     if (!progress) return;
     // 进度变化写 Redis（每房间一次，量小无害；server 重启后仍可展示最近任务）
     const saveSnap = (): void => void this.persistLastImport(progress);
     try {
-      // 1) 发现在线房间（B站 API 有风控，内部已带重试+小并发）
-      const rooms = await discoverBiliRooms({
-        pages: opts.pages ?? 10,
-        concurrency: opts.concurrency ?? 3,
+      // 1) 发现在线房间（各平台列表 API 内部已带重试+小并发）
+      const rooms = await this.discoverRooms(platform, {
+        pages: opts.pages ?? (platform === "bili" ? 10 : 1),
+        concurrency: opts.concurrency ?? (platform === "bili" ? 3 : 2),
       });
       progress.total = rooms.length;
-      if (rooms.length === 0) {
-        progress.current = "";
-        progress.state = "done";
-        saveSnap();
-        return;
-      }
-
-      // 2) 预载已接入源（幂等判定用）：源名（room 标题）+ sourceUrl 双重口径
-      const rows = await listAllExternalSources();
-      const existingTitles = new Set<string>();
-      const existingUrls = new Set<string>();
-      for (const s of rows) {
-        existingUrls.add(s.sourceUrl);
-        const room = await getRoom(s.roomId).catch(() => null);
-        if (room?.title) existingTitles.add(room.title);
-      }
-
-      // 3) 确保「哔哩哔哩」标签存在（全动态标签体系：不存在则新建）
-      const biliTagId = await this.ensureBiliTag();
-
-      // 4) 逐房间处理（并发上限信号量 + 限流延时）
-      // 关键：B站源走 libx264 转码（极耗 CPU），同时活跃转码进程数必须封顶，
-      // 否则 8 核机器跑 20+ 路转码 → Load 200 → 转码进程被饿死/批量失败。
-      // MAX_CONCURRENT_TRANSCODE = 同时最多接入(启动转码)的房间数，其余排队等待。
-      // 档位化：本机 low(ultrafast 720p) 单路约 43% CPU 可 6 路；服务器 high/multi-core 经
-      // config.biliImportConcurrency 调大。默认 6 兼顾本地安全与导入速度。
-      const MAX_CONCURRENT_TRANSCODE = config.biliImportConcurrency;
-      // 总量熔断：每路转码常驻进程会累积——本机 12 路已接近满载（实测 20 路 → Load 200+）。
-      // 服务器多核经 config.maxTotalPulls 调大。达到上限后剩余候选全部按跳过处理，下轮遍历再补。
-      const MAX_TOTAL_PULLS = config.maxTotalPulls;
-      let active = 0;
-      const queue: (() => void)[] = [];
-      const acquire = () =>
-        new Promise<void>((resolve) => {
-          if (active < MAX_CONCURRENT_TRANSCODE) {
-            active++;
-            resolve();
-          } else {
-            queue.push(resolve);
-          }
-        });
-      const release = () => {
-        active--;
-        const next = queue.shift();
-        if (next) {
-          active++;
-          next();
-        }
-      };
-
-      for (const room of rooms) {
-        progress.scanned++;
-        progress.current = room.title || `B站-${room.roomId}`;
-        saveSnap();
-        try {
-          // 幂等：源名（房间标题）或 sourceUrl 已含该房间号 → 跳过
-          if (existingTitles.has(room.title) || this.urlContainsRoomId(existingUrls, room.roomId)) {
-            progress.skipped++;
-            saveSnap();
-            continue;
-          }
-          // 总量熔断：活跃拉流(含其他任务/手动添加的)达到机器容量上限 → 剩余不再新增
-          if (this.procs.size >= MAX_TOTAL_PULLS) {
-            progress.skipped++;
-            saveSnap();
-            continue;
-          }
-          await acquire();
-          try {
-            // 复用现有 create() 逻辑：resolveBili→预检→建房→startPull(transcode=true)
-            const created = await this.create(userId, {
-              name: room.title || `B站-${room.roomId}`,
-              sourceUrl: room.roomId, // 纯数字房间号，normalizeSourceUrl 会解析成 m3u8
-              consent: true,
-              tagIds: biliTagId ? [biliTagId] : [],
-            });
-            progress.added++;
-            existingTitles.add(room.title);
-            existingUrls.add(created.sourceUrl);
-          } finally {
-            release();
-          }
-        } catch (e) {
-          progress.failed++;
-          this.logger.warn(
-            `[auto-import] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
-          );
-        }
-        saveSnap();
-        // 限流：逐房间 500-1000ms 延时（B站 API 风控严格）
-        await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 500)));
-      }
-      progress.current = "";
-      progress.state = "done";
-      saveSnap();
+      await this.runAutoImportRooms(taskId, platform, userId, rooms, saveSnap, progress, meta);
     } catch (e) {
       progress.state = "error";
       progress.error = e instanceof Error ? e.message : String(e);
-      this.logger.error(`[auto-import] 任务 ${taskId} 异常: ${progress.error}`);
+      this.logger.error(`[auto-import:${platform}] 任务 ${taskId} 异常: ${progress.error}`);
       saveSnap();
     }
   }
 
-  /** 确保「哔哩哔哩」标签存在；失败返回 null（不阻断接入） */
-  private async ensureBiliTag(): Promise<string | null> {
+  /**
+   * 逐房间幂等接入的共享执行体（遍历与抖音批量直链共用）：
+   * 预载已接入源 → 平台标签 → 并发信号量 + 总量熔断（排队分批，候选不丢）→ 建源建房。
+   */
+  private async runAutoImportRooms(
+    taskId: string,
+    platform: ImportPlatform,
+    userId: string,
+    rooms: Array<{ roomId: string; title: string; cover?: string; owner?: string; url?: string }>,
+    saveSnap: () => void,
+    progress: AutoImportProgress,
+    meta: { titlePrefix: string; tagName: string },
+  ): Promise<void> {
+    if (rooms.length === 0) {
+      progress.current = "";
+      progress.state = "done";
+      saveSnap();
+      return;
+    }
+
+    // 预载已接入源（幂等判定用）：源名（room 标题）+ sourceUrl 双重口径
+    const rows = await listAllExternalSources();
+    const existingTitles = new Set<string>();
+    const existingUrls = new Set<string>();
+    for (const s of rows) {
+      existingUrls.add(s.sourceUrl);
+      const room = await getRoom(s.roomId).catch(() => null);
+      if (room?.title) existingTitles.add(room.title);
+    }
+
+    // 确保平台标签存在（虎牙/斗鱼/抖音/哔哩哔哩；全动态标签体系：不存在则新建）
+    const platformTagId = await this.ensurePlatformTag(meta.tagName);
+
+    // 逐房间处理（并发上限信号量 + 限流延时）
+    // 关键：平台源走 libx264 转码（极耗 CPU），同时活跃转码进程数必须封顶，
+    // 否则 8 核机器跑 20+ 路转码 → Load 200 → 转码进程被饿死/批量失败。
+    // MAX_CONCURRENT_TRANSCODE = 同时最多接入(启动转码)的房间数，其余排队等待。
+    // 性能自适应（不硬编码低性能）：env > config > CPU 自适应（0.5 核/路），见 import-platforms.ts。
+    const MAX_CONCURRENT_TRANSCODE = effectiveImportConcurrency();
+    // 总量熔断：每路转码常驻进程会累积（实测 8 核机 20 路 → Load 200+）。
+    // 档位：env MAX_TOTAL_PULLS > config.maxTotalPulls > CPU 自适应（2 路/核）。
+    // 达到上限后剩余候选进入等待队列分批拉完（不丢候选），而非按跳过丢弃。
+    const MAX_TOTAL_PULLS = effectiveMaxTotalPulls();
+    let active = 0;
+    const queue: (() => void)[] = [];
+    const acquire = () =>
+      new Promise<void>((resolve) => {
+        if (active < MAX_CONCURRENT_TRANSCODE) {
+          active++;
+          resolve();
+        } else {
+          queue.push(resolve);
+        }
+      });
+    const release = () => {
+      active--;
+      const next = queue.shift();
+      if (next) {
+        active++;
+        next();
+      }
+    };
+
+    for (const room of rooms) {
+      progress.scanned++;
+      progress.current = room.title || `${meta.titlePrefix}-${room.roomId}`;
+      saveSnap();
+      try {
+        // create() 的源地址入参：批量直链自带 url，遍历走各平台房间链接形态
+        const sourceInput = room.url ?? this.discoverySourceInput(platform, room.roomId);
+        // 幂等：源名（房间标题）或 sourceUrl 已含该房间号 → 跳过
+        const idemRoomId = this.extractRoomIdForIdem(platform, sourceInput);
+        if (
+          (room.title && existingTitles.has(room.title)) ||
+          (idemRoomId && this.urlContainsRoomId(existingUrls, idemRoomId))
+        ) {
+          progress.skipped++;
+          saveSnap();
+          continue;
+        }
+        // 总量熔断（排队版）：活跃拉流达到机器容量上限 → 挂起等待槽位释放，
+        // 候选不丢（分批拉完）；任务仍 running，前端轮询能看到排队进度。
+        while (this.procs.size >= MAX_TOTAL_PULLS) {
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+        await acquire();
+        try {
+          // 复用现有 create() 逻辑：resolve(按平台)→预检→建房→startPull
+          const created = await this.create(userId, {
+            name: room.title || `${meta.titlePrefix}-${idemRoomId || room.roomId}`,
+            sourceUrl: sourceInput,
+            consent: true,
+            tagIds: platformTagId ? [platformTagId] : [],
+          });
+          progress.added++;
+          if (room.title) existingTitles.add(room.title);
+          existingUrls.add(created.sourceUrl);
+        } finally {
+          release();
+        }
+      } catch (e) {
+        progress.failed++;
+        this.logger.warn(
+          `[auto-import:${platform}] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+      saveSnap();
+      // 限流：逐房间小随机延时（对列表/解析接口友好）
+      await new Promise((r) => setTimeout(r, importRoomDelayMs()));
+    }
+    progress.current = "";
+    progress.state = "done";
+    saveSnap();
+  }
+
+  /** 从 sourceUrl 入参提取房间号（幂等口径用；解析不出返回 null → 只按标题幂等） */
+  private extractRoomIdForIdem(platform: ImportPlatform, sourceInput: string): string | null {
+    if (platform === "bili") return /^\d+$/.test(sourceInput) ? sourceInput : null;
+    const m = /(\d+)\s*$/.exec(sourceInput);
+    return m ? m[1] : null;
+  }
+
+  /** 发现器输出 → create() 的 sourceUrl 入参（各平台可被 normalizeSourceUrl 解析的形态） */
+  private discoverySourceInput(platform: ImportPlatform, roomId: string): string {
+    switch (platform) {
+      case "huya":
+        return `https://www.huya.com/${roomId}`;
+      case "douyu":
+        return `https://www.douyu.com/${roomId}`;
+      case "douyin":
+        return `https://live.douyin.com/${roomId}`;
+      case "bili":
+        return roomId; // 纯数字房间号，normalizeSourceUrl 会解析成 m3u8
+    }
+  }
+
+  /** 确保平台标签存在（虎牙/斗鱼/抖音/哔哩哔哩）；失败返回 null（不阻断接入） */
+  private async ensurePlatformTag(name: string): Promise<string | null> {
     try {
       const { getTagByName, createTag } = await import("../tags/tag-store");
-      let tag = await getTagByName("哔哩哔哩");
+      let tag = await getTagByName(name);
       if (!tag) {
-        tag = await createTag("哔哩哔哩").catch(() => null);
+        tag = await createTag(name).catch(() => null);
       }
       return tag?.id ?? null;
     } catch {

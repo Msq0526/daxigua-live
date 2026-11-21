@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Modal from "../../components/Modal";
 import BiliImportPanel from "../../components/BiliImportPanel";
+import DouyinManualPanel from "../../components/DouyinManualPanel";
 import TagPicker, { fetchAdminTags, tagNamesOf, type TagRow } from "../../components/TagPicker";
 import { ApiError, del, get, post, put } from "../../lib/api";
 
@@ -1165,13 +1166,16 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
 
 /* ---------------- 合并页主体 ---------------- */
 
-type TabKey = "direct" | "tvbox" | "tags" | "bili";
+type TabKey = "direct" | "tvbox" | "tags" | "bili" | "huya" | "douyu" | "douyin";
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: "direct", label: "🔗 直链内容" },
   { key: "tvbox", label: "🤖 TVBox 订阅" },
   { key: "tags", label: "🏷 标签管理" },
   { key: "bili", label: "📺 哔哩哔哩" },
+  { key: "huya", label: "🦌 虎牙" },
+  { key: "douyu", label: "🐟 斗鱼" },
+  { key: "douyin", label: "🎵 抖音" },
 ];
 
 export default function AdminContentSources() {
@@ -1194,7 +1198,7 @@ export default function AdminContentSources() {
       <div className="card" style={{ marginBottom: 18, padding: "14px 18px" }}>
         <p className="small" style={{ margin: 0, lineHeight: 1.9 }}>
           <strong>🔗 直链内容</strong>：管理员直接填名称+直链地址（<strong>🎬 点播</strong> mp4/m3u8 影片在「影视」页观看、会员专享；<strong>🔴 直播</strong> 实时流自动建直播间拉流、出现在直播广场），保存前服务端先探测可达性；<strong>🏷 标签</strong>：添加时可多选，用户在影视页/精彩直播按标签筛选；
-          <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（逐条预检，不可达跳过），删除订阅时直播间一并删除；<strong>📺 哔哩哔哩</strong>：一键遍历B站推荐直播间，自动建源/建直播间并推流（自动归入「哔哩哔哩」标签）。
+          <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（逐条预检，不可达跳过），删除订阅时直播间一并删除；<strong>📺 哔哩哔哩 / 🦌 虎牙 / 🐟 斗鱼</strong>：一键遍历平台公开直播列表，自动建源/建直播间并推流（自动归入对应平台标签）；<strong>🎵 抖音</strong>：无公开列表接口，支持批量粘贴直播间直链逐个接入。
         </p>
       </div>
 
@@ -1214,7 +1218,10 @@ export default function AdminContentSources() {
       {tab === "direct" && <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />}
       {tab === "tvbox" && <TvboxPanel tags={tags} onTagsChanged={reloadTags} />}
       {tab === "tags" && <TagManagePanel tags={tags} onChanged={reloadTags} />}
-      {tab === "bili" && <BiliImportPanel onChanged={reloadTags} />}
+      {tab === "bili" && <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={reloadTags} />}
+      {tab === "huya" && <BiliImportPanel platform="huya" label="虎牙" emoji="🦌" onChanged={reloadTags} />}
+      {tab === "douyu" && <BiliImportPanel platform="douyu" label="斗鱼" emoji="🐟" onChanged={reloadTags} />}
+      {tab === "douyin" && <DouyinManualPanel onChanged={reloadTags} />}
     </div>
   );
 }
