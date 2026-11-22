@@ -96,6 +96,12 @@ interface VipPkgRow {
   label: string;
 }
 
+/** PV 时长档位编辑行（分钟 + 整档价格） */
+interface PvPkgRowMinutes {
+  minutes: string;
+  coins: string;
+}
+
 /** 付费直播全局开关：关闭后所有房间的 paid-toggle 接口返回 403 */
 const PAID_ROOM_KEYS = ["paid_room_enabled"] as const;
 
@@ -406,6 +412,8 @@ export default function AdminSettings() {
   const [pvSaving, setPvSaving] = useState(false);
   // 进行中的私密通话（监看）
   const [pvActive, setPvActive] = useState<{ callId: string; roomId: string; userName: string; status: string; minutes: number; whepUrl?: string }[]>([]);
+  // PV 时长档位编辑行（从 pvForm.pv_packages JSON 解析同步）
+  const [pvPkgRows, setPvPkgRows] = useState<PvPkgRowMinutes[]>([]);
   const [micMsg, setMicMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [micSaving, setMicSaving] = useState(false);
   const [vipForm, setVipForm] = useState<Record<string, string>>({});
@@ -563,6 +571,15 @@ export default function AdminSettings() {
     PV_KEYS.forEach((k) => {
       payload[k] = (pvForm[k] ?? "").trim();
     });
+    // 档位行序列化为 JSON（过滤空行；minutes ≥ 1）
+    payload.pv_packages = JSON.stringify(
+      pvPkgRows
+        .filter((r) => r.minutes.trim() !== "" && r.coins.trim() !== "")
+        .map((r) => ({
+          minutes: Math.max(1, Math.floor(Number(r.minutes) || 1)),
+          coins: Math.max(1, Math.floor(Number(r.coins) || 1)),
+        })),
+    );
     try {
       await post("/admin/config-update", payload);
       setPvMsg({ text: "私密通话设置已保存，立即生效", ok: true });
@@ -655,6 +672,23 @@ export default function AdminSettings() {
       /* 解析失败保持现值 */
     }
   }, [vipForm.vip_packages]);
+
+  // pv_packages JSON → PV 时长档位编辑行（回读/首次加载时同步）
+  useEffect(() => {
+    try {
+      const arr = JSON.parse(pvForm.pv_packages || "[]") as { minutes?: number; coins?: number }[];
+      if (Array.isArray(arr) && arr.length > 0) {
+        setPvPkgRows(
+          arr.map((p) => ({
+            minutes: String(p.minutes ?? 30),
+            coins: String(p.coins ?? 500),
+          })),
+        );
+      }
+    } catch {
+      /* 解析失败保持现值 */
+    }
+  }, [pvForm.pv_packages, pvForm.pv_enabled]);
 
   const loadVipConfig = () => {
     fetchVipConfig()
@@ -1204,15 +1238,52 @@ export default function AdminSettings() {
                 <option value="true">开启</option>
               </select>
             </div>
-            <div className="field">
-              <label>时长档位（JSON）</label>
-              <textarea
-                className="input"
-                rows={3}
-                value={pvForm.pv_packages ?? ""}
-                placeholder='[{"minutes":30,"coins":500},{"minutes":60,"coins":900}]'
-                onChange={(e) => setPvForm({ ...pvForm, pv_packages: e.target.value })}
-              />
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label>通话时长档位（用户发起时可选；分钟 ≥ 1，价格 = 整档一次性扣费）</label>
+              <div style={{ display: "grid", gap: 8 }}>
+                {pvPkgRows.map((row, i) => (
+                  <div key={i} className="flex" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <input
+                      className="input"
+                      style={{ width: 130 }}
+                      type="number"
+                      min={1}
+                      inputMode="numeric"
+                      placeholder="分钟"
+                      value={row.minutes}
+                      onChange={(e) =>
+                        setPvPkgRows(pvPkgRows.map((r, j) => (j === i ? { ...r, minutes: e.target.value } : r)))
+                      }
+                    />
+                    <input
+                      className="input"
+                      style={{ width: 130 }}
+                      type="number"
+                      min={1}
+                      inputMode="numeric"
+                      placeholder="价格（币）"
+                      value={row.coins}
+                      onChange={(e) =>
+                        setPvPkgRows(pvPkgRows.map((r, j) => (j === i ? { ...r, coins: e.target.value } : r)))
+                      }
+                    />
+                    <span className="muted small">分钟档 · 整档 {row.coins || "?"} 币</span>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      onClick={() => setPvPkgRows(pvPkgRows.filter((_, j) => j !== i))}
+                      title="删除该档位"
+                    >
+                      🗑
+                    </button>
+                  </div>
+                ))}
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setPvPkgRows([...pvPkgRows, { minutes: "", coins: "" }])}
+                >
+                  ＋ 新增档位
+                </button>
+              </div>
             </div>
           </div>
           <button className="btn btn-primary" onClick={savePvSettings} disabled={pvSaving}>
@@ -1259,30 +1330,6 @@ export default function AdminSettings() {
                 <option value="false">关闭</option>
                 <option value="true">开启</option>
               </select>
-            </div>
-            <div className="field">
-              <label>会员价格（币）</label>
-              <input
-                className="input"
-                type="number"
-                min={0}
-                inputMode="numeric"
-                value={vipForm.vip_price_coins ?? ""}
-                placeholder="500"
-                onChange={(e) => setVipForm({ ...vipForm, vip_price_coins: e.target.value })}
-              />
-            </div>
-            <div className="field">
-              <label>会员时长（小时）</label>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                inputMode="numeric"
-                value={vipForm.vip_duration_hours ?? ""}
-                placeholder="720"
-                onChange={(e) => setVipForm({ ...vipForm, vip_duration_hours: e.target.value })}
-              />
             </div>
             <div className="field">
               <label>免费试用（秒）</label>
