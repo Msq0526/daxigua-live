@@ -23,6 +23,8 @@ export const WS_EVENTS = {
   MUTE: "mute",
   /** 连麦麦位变化（申请/上麦/下麦） */
   MIC_UPDATED: "mic.updated",
+  /** 1v1 私密视频通话状态变化（仅双方与后台消费） */
+  PV_UPDATED: "pv.updated",
   /** 全站广播：要求所有在线页面刷新（维护模式切换 / 管理员手动触发） */
   SYSTEM_RELOAD: "system.reload",
 } as const;
@@ -165,5 +167,19 @@ export interface RoomEntryMessage {
   level: number;
   levelBadge: string;
   effectTier: EntryEffectTier;
+  ts: number;
+}
+
+/** 1v1 私密视频通话状态变化（广播不含流地址——地址仅经鉴权接口下发给双方与后台） */
+export interface PrivateCallMessage {
+  callId: string;
+  roomId: string;
+  userId: string;
+  userName: string;
+  status: "pending" | "active" | "ended" | "rejected";
+  /** 通话时长（分钟，approve 时确定） */
+  minutes: number;
+  /** 通话到期时间戳（ms），active 才有 */
+  expiresAt?: number;
   ts: number;
 }

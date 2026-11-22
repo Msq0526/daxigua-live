@@ -20,8 +20,15 @@ const DEFAULT_CONFIG: Record<string, string> = {
   vip_enabled: "true",
   vip_price_coins: "500",
   vip_duration_hours: "24",
+  // VIP 档位（JSON 数组）：days=0 表示永久会员；价格为后台可改的开通价
+  vip_packages:
+    '[{"days":1,"coins":50},{"days":3,"coins":120},{"days":7,"coins":250},{"days":30,"coins":800},{"days":0,"coins":3000}]',
   free_trial_seconds: "180",
   paid_room_enabled: "true",
+  // 1v1 私密视频通话：开关 + 时长档位（JSON 数组 [{minutes,coins}]，后台可改）
+  pv_enabled: "false",
+  pv_packages:
+    '[{"minutes":30,"coins":500},{"minutes":60,"coins":900},{"minutes":90,"coins":1500}]',
   customer_service_hours: "9:00-24:00",
 };
 

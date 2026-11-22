@@ -65,6 +65,9 @@ export type TransactionType =
   | "mic_income"
   | "mic_refund"
   | "vip_pay"
+  | "pv_pay"
+  | "pv_income"
+  | "pv_refund"
   | "room_fee"
   | "lottery_fee"
   | "lottery_income";
@@ -139,16 +142,30 @@ export interface WithdrawalRequest {
 export interface VipStatus {
   /** 会员是否生效中 */
   active: boolean;
-  /** 生效到期时间戳（ms），未开通/已过期为 0 */
+  /** 生效到期时间戳（ms），未开通/已过期为 0；永久会员为远期哨兵值（2100） */
   expiresAt: number;
-  /** 开通价格（币） */
+  /** 开通价格（币）——默认档价格，兼容旧前端 */
   priceCoins: number;
-  /** 每次续费延长时长（小时） */
+  /** 每次续费延长时长（小时）——旧单档口径 */
   durationHours: number;
   /** 会员功能总开关 */
   enabled: boolean;
   /** 免费房试看时长（秒） */
   freeTrialSeconds: number;
+  /** 是否永久会员（expires_at 已达远期哨兵） */
+  permanent?: boolean;
+  /** 会员档位列表（管理后台自定义，days=0 表示永久） */
+  packages?: VipPackage[];
+}
+
+/** VIP 会员档位（后台自定义：天数 + 价格；days=0 表示永久会员） */
+export interface VipPackage {
+  /** 时长（天）；0 = 永久会员 */
+  days: number;
+  /** 价格（币） */
+  coins: number;
+  /** 标签（可选，如「限时特惠」） */
+  label?: string;
 }
 
 /**

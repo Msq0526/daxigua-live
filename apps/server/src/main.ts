@@ -43,7 +43,9 @@ import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
 let hlsJar = ""; // cookie jar（服务端统一会话；进程级缓存）
 let hlsJarAt = 0;
 
-async function upstreamHlsFetch(url: string): Promise<Response> {
+// 返回类型推断为 undici 的 fetch Response（不显式标注——`Response` 名字在本模块
+// 被 express 的 type import 遮蔽，标注会错误绑定到 express Response）
+async function upstreamHlsFetch(url: string) {
   const headers: Record<string, string> = { accept: "*/*" };
   if (hlsJar) headers.cookie = hlsJar;
   let resp = await fetch(url, {

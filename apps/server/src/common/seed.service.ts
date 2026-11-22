@@ -2,13 +2,29 @@ import { Injectable, OnApplicationBootstrap } from "@nestjs/common";
 import { Keys } from "@starlive/shared";
 import { redis } from "../common/redis";
 
+/**
+ * 默认礼物定义（代码持有）：启动播种 Redis。
+ * name/price 每次启动覆盖写入（价格调整随代码生效）；
+ * icon 用 hsetnx 仅缺省时写「🎁」（后台上传图标后不被重启抹掉）。
+ * emoji 展示映射在 Web lib/gift-emoji.ts 与 mobile/src/lib/gift-emoji.ts。
+ */
 const DEFAULT_GIFTS = [
-  { id: "heart", name: "小心心", price: 1 },
-  { id: "rose", name: "玫瑰花", price: 5 },
-  { id: "car", name: "跑车", price: 66 },
-  { id: "rocket", name: "火箭", price: 520 },
-  { id: "crown", name: "皇冠", price: 1314 },
+  { id: "g_heart", name: "小心心", price: 1 },
+  { id: "g_bomb", name: "炸弹", price: 1 },
+  { id: "g_kiss", name: "飞吻", price: 3 },
+  { id: "g_beer", name: "啤酒", price: 3 },
+  { id: "g_rose", name: "玫瑰花", price: 5 },
+  { id: "g_car", name: "跑车", price: 88 },
+  { id: "g_fireworks", name: "烟花", price: 88 },
+  { id: "g_loveyou", name: "喜欢你", price: 88 },
+  { id: "g_plane", name: "飞机", price: 188 },
+  { id: "g_carteam", name: "跑车队", price: 388 },
+  { id: "g_carnival", name: "嘉年华", price: 888 },
+  { id: "g_arrow", name: "穿云箭", price: 888 },
 ];
+
+/** 旧礼物 id（并表前遗留）：从货架下线 */
+const LEGACY_IDS = ["heart", "rose", "car", "rocket", "crown"];
 
 @Injectable()
 export class SeedService implements OnApplicationBootstrap {
@@ -25,13 +41,15 @@ export class SeedService implements OnApplicationBootstrap {
   private async seed(): Promise<void> {
     const r = redis();
 
-    // 播种默认礼物
+    // 播种默认礼物：name/price 覆盖式（代码调整生效）；icon 只在缺省时写（保留后台配置）
     for (const g of DEFAULT_GIFTS) {
-      const exists = await r.hexists(Keys.giftDef(g.id), "id");
-      if (!exists) {
-        await r.hset(Keys.giftDef(g.id), { ...g, price: String(g.price) });
-      }
+      await r.hset(Keys.giftDef(g.id), { id: g.id, name: g.name, price: String(g.price) });
+      await r.hsetnx(Keys.giftDef(g.id), "icon", "🎁");
       await r.zadd(Keys.giftsActive, g.price, g.id);
+    }
+    // 旧 id 下架（定义保留在 Redis 不删，避免历史打赏记录渲染缺名）
+    for (const id of LEGACY_IDS) {
+      await r.zrem(Keys.giftsActive, id);
     }
 
     // 播种系统开关默认值（不覆盖已有值）

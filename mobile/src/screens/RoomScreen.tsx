@@ -46,8 +46,12 @@ import {
   ViewStyle,
 } from "react-native";
 import WhepPlayer from "../components/WhepPlayer";
+import { startWhipPublish, type WhipPublisherHandle } from "../webrtc/whip-publish";
+import GiftFxOverlay, { type GiftFxItem } from "../components/GiftFxOverlay";
+import { giftEmoji, giftTier } from "../lib/gift-emoji";
 import PaywallOverlay from "../components/PaywallOverlay";
 import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../utils/watch-access";
+import { pvApi, type PvCallView } from "../api/client";
 
 interface Props {
   roomId: string;
@@ -91,6 +95,13 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const { user } = useAuth();
   const isSuperAdmin = !!user?.isSuperAdmin;
   const [room, setRoom] = useState<RoomListItem | null>(null);
+  const [giftFx, setGiftFx] = useState<GiftFxItem | null>(null);
+  // ── 1v1 私密视频通话状态 ──
+  const [pvView, setPvView] = useState<PvCallView | null>(null);
+  const [pvPickerOpen, setPvPickerOpen] = useState(false);
+  const [pvBusy, setPvBusy] = useState(false);
+  const [pvErr, setPvErr] = useState("");
+  const pvPubRef = useRef<WhipPublisherHandle | null>(null);
   const [messages, setMessages] = useState<DanmakuItem[]>([]);
   const [gifts, setGifts] = useState<GiftDef[]>([]);
   const [coins, setCoins] = useState<number | null>(null);
@@ -178,7 +189,78 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
 
   useEffect(() => {
     void load();
+
   }, [load]);
+  // ── 1v1 私密通话：视图轮询（进房/变化时刷新；normal 房才拉） ──
+  const isNormalRoom = room?.roomType !== "redirect";
+  useEffect(() => {
+    if (!isNormalRoom) { setPvView(null); return; }
+    let cancelled = false;
+    const pull = () => {
+      void pvApi
+        .list(roomId)
+        .then((r) => {
+          if (!cancelled) setPvView(r);
+        })
+        .catch(() => undefined);
+    };
+    pull();
+    const t = setInterval(pull, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [isNormalRoom, roomId]);
+
+  const pvStop = () => {
+    pvPubRef.current?.stop();
+    pvPubRef.current = null;
+  };
+
+  const pvEnd = async () => {
+    const callId = pvView?.myCall?.callId ?? pvView?.ownerView?.active?.id;
+    if (!callId) return;
+    setPvBusy(true);
+    try {
+      await pvApi.end(callId);
+      pvStop();
+      await load();
+    } catch (e) {
+      setPvErr((e as Error).message);
+    } finally {
+      setPvBusy(false);
+    }
+  };
+
+  const pvApprove = async (callId: string, ok: boolean) => {
+    setPvBusy(true);
+    try {
+      await pvApi[ok ? "approve" : "reject"](callId);
+      await load();
+    } catch (e) {
+      setPvErr((e as Error).message);
+    } finally {
+      setPvBusy(false);
+    }
+  };
+
+  const pvApply = async (packageIndex: number) => {
+    setPvBusy(true);
+    setPvErr("");
+    try {
+      await pvApi.apply(roomId, packageIndex, user?.username ?? user?.id);
+      pvStop();
+      // WHIP 地址是 8889 端口（WebRTC），模拟器/局域网用 normalizeWhep 同款映射
+      const pub = await pvApi.publish();
+      pvPubRef.current = await startWhipPublish(normalizeWhep(pub.whipUrl) ?? pub.whipUrl);
+      await load();
+    } catch (e) {
+      setPvErr((e as Error).message);
+    } finally {
+      setPvBusy(false);
+      setPvPickerOpen(false);
+    }
+  };
 
   // ── 按需转推（redirect 房的 flv/直链源）：App 播放器只支持 HLS，
   // 打开房间时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
@@ -355,19 +437,40 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         ]);
         if ((m.effectTier ?? 0) >= 3) showBanner(m);
       });
-      socket.on("gift", (m: { fromName: string; giftName: string; count: number }) => {
-        setMessages((prev) => [
-          ...prev.slice(-199),
-          {
-            id: `gift_${Date.now()}`,
-            name: "系统",
-            content: `${m.fromName} 送出 ${m.giftName} ×${m.count}`,
-            ts: Date.now(),
-          },
-        ]);
-      });
+      socket.on(
+        "gift",
+        (m: { fromName: string; giftName: string; count: number; giftId?: string; price?: number }) => {
+          setMessages((prev) => [
+            ...prev.slice(-199),
+            {
+              id: `gift_${Date.now()}`,
+              name: "系统",
+              content: `${m.fromName} 送出 ${m.giftName} ×${m.count}`,
+              ts: Date.now(),
+            },
+          ]);
+          // 礼物特效：按档位播放覆盖层（float/drive 单 emoji，fireworks+ 全屏爆发+横幅）
+          const total = (m.price ?? 0) * m.count;
+          const emoji = giftEmoji(m.giftId ?? "", "");
+          const tier = giftTier(total);
+          const fxId = `fx_${Date.now()}`;
+          setGiftFx({ id: fxId, emoji, fromName: m.fromName, giftName: m.giftName, count: m.count, tier });
+          const dur = tier === "epic" || tier === "carteam" ? 3800 : tier === "fireworks" ? 3200 : 2600;
+          setTimeout(() => {
+            setGiftFx((prev) => (prev && prev.id === fxId ? null : prev));
+          }, dur);
+        },
+      );
       socket.on("mic.updated", () => {
         void micApi.list(roomId).then(setMic).catch(() => undefined);
+      });
+      socket.on("pv.updated", () => {
+        if (room?.roomType !== "redirect") {
+          void pvApi
+            .list(roomId)
+            .then(setPvView)
+            .catch(() => undefined);
+        }
       });
       // 红包/抽奖事件驱动刷新（与 Web Room.tsx 同一套事件）
       socket.on("redpacket.created", (p: { roomId?: string }) => {
@@ -703,6 +806,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       style={styles.wrap}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
+      {/* 礼物特效覆盖层（悬浮在最上层） */}
+      <GiftFxOverlay fx={giftFx} />
       <ScrollView contentContainerStyle={{ paddingBottom: 16 }}>
         <View>
           {isFlvRoom && !odUrl ? (
@@ -886,8 +991,65 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           </View>
         ) : null}
 
-        {/* 礼物区（观看房隐藏 + admin 不送礼物） */}
-        {!viewOnly && !isSuperAdmin && gifts.length > 0 ? (
+        {/* ── 1v1 私密视频通话（normal 房；仅发起者与主播有 UI） ── */}
+        {isNormalRoom && pvView?.pvEnabled ? (
+          <View style={{ backgroundColor: "rgba(127,127,127,0.08)", borderRadius: 12, padding: 12, marginBottom: 12 }}>
+            <Text style={{ color: "#fff", fontWeight: "700", marginBottom: 6 }}>📞 私密视频通话（仅你和对方可见）</Text>
+            {pvErr ? <Text style={{ color: "#ff6b6b", marginBottom: 6 }}>{pvErr}</Text> : null}
+
+            {/* 主播：审批队列 + 私密画面 */}
+            {pvView.isOwner ? (
+              <View>
+                {pvView.ownerView?.pending.map((p) => (
+                  <View key={p.id} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <Text style={{ color: "#ddd" }}>{p.userName} 申请私密通话</Text>
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <Pressable style={[styles.micBtn, { paddingVertical: 4, paddingHorizontal: 12, opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvApprove(p.id, true)}>
+                        <Text style={styles.micBtnText}>接通</Text>
+                      </Pressable>
+                      <Pressable style={[styles.micBtn, { paddingVertical: 4, paddingHorizontal: 12, backgroundColor: "#ef4444", opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvApprove(p.id, false)}>
+                        <Text style={styles.micBtnText}>拒绝</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))}
+                {pvView.ownerView?.active?.whepUrl ? (
+                  <View>
+                    <Text style={{ color: "#ddd", marginBottom: 4 }}>与 {pvView.ownerView!.active!.userName} 私密通话中（仅双方可见）</Text>
+                    <WhepPlayer whepUrl={pvView.ownerView!.active!.whepUrl} hlsUrl="" live />
+                  </View>
+                ) : (
+                  pvView.ownerView!.pending.length === 0 ? (
+                    <Text style={{ color: "#888" }}>暂无私密通话申请</Text>
+                  ) : null
+                )}
+              </View>
+            ) : (
+              /* 发起者视角 */
+              <View>
+                {pvView.myCall ? (
+                  <View>
+                    <Text style={{ color: "#ddd", marginBottom: 8 }}>
+                      {pvView.myCall.status === "active"
+                        ? `通话中（${pvView.myCall.minutes} 分钟档）· 到期自动挂断`
+                        : "等待主播接通…（取消全额退款）"}
+                    </Text>
+                    <Pressable style={[styles.micBtn, { opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvEnd()}>
+                      <Text style={styles.micBtnText}>{pvView.myCall.status === "active" ? "挂断" : "取消申请"}</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <Pressable style={[styles.micBtn, { opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => setPvPickerOpen(true)}>
+                    <Text style={styles.micBtnText}>发起私密视频通话</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </View>
+        ) : null}
+
+        {/* 礼物区（redirect 观看房开放礼物打赏；admin 不送礼物） */}
+        {!isSuperAdmin && gifts.length > 0 ? (
           <View style={styles.giftRow}>
             {gifts.map((g) => (
               <Pressable key={g.id} style={styles.gift} onPress={() => sendGift(g)}>
@@ -1067,6 +1229,27 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         {rpToast ? (
           <View style={styles.rpToastBox} pointerEvents="none">
             <Text style={[styles.rpToastText, !rpToast.ok && styles.rpToastErr]}>{rpToast.text}</Text>
+          </View>
+        ) : null}
+        {/* 1v1 私密通话：档位选择弹窗 */}
+        {pvPickerOpen ? (
+          <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.6)", alignItems: "center", justifyContent: "center", zIndex: 999 }}>
+            <View style={{ backgroundColor: "#1c1c1e", borderRadius: 16, padding: 18, width: "82%" }}>
+              <Text style={{ color: "#fff", fontWeight: "800", fontSize: 15, marginBottom: 12 }}>选择私密通话时长</Text>
+              {(pvView?.packages ?? []).map((p, i) => (
+                <Pressable
+                  key={i}
+                  onPress={() => void pvApply(i)}
+                  disabled={pvBusy}
+                  style={{ flexDirection: "row", justifyContent: "space-between", padding: 12, borderRadius: 10, borderWidth: 1, borderColor: "rgba(127,127,127,0.35)", marginBottom: 8 }}>
+                  <Text style={{ color: "#fff", fontWeight: "700" }}>{p.minutes} 分钟</Text>
+                  <Text style={{ color: "#3b82f6", fontWeight: "800" }}>{p.coins} 币</Text>
+                </Pressable>
+              ))}
+              <Pressable onPress={() => setPvPickerOpen(false)} style={{ alignItems: "center", padding: 8 }}>
+                <Text style={{ color: "#888" }}>取消</Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
       </ScrollView>

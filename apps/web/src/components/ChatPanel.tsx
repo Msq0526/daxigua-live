@@ -127,7 +127,7 @@ export default function ChatPanel({
       )}
       {readOnly ? (
         <div className="alert" style={{ margin: 0, textAlign: "center", fontSize: 12 }}>
-          当前直播间暂未开放互动，请尽情观看
+          该频道仅支持观看与打赏 🎁
         </div>
       ) : isMuted ? (
         <MutedBanner mutedUntil={mutedUntil} />

@@ -3,6 +3,18 @@ import type { GiftDefinition } from "@starlive/shared";
 
 /** 默认礼物 emoji（后端未配置 icon 时按 id 匹配） */
 const GIFT_EMOJI: Record<string, string> = {
+  g_heart: "💗",
+  g_bomb: "💣",
+  g_kiss: "😘",
+  g_beer: "🍺",
+  g_rose: "🌹",
+  g_car: "🏎️",
+  g_fireworks: "🎆",
+  g_loveyou: "💝",
+  g_plane: "✈️",
+  g_carteam: "🏎️",
+  g_carnival: "🎪",
+  g_arrow: "🏹",
   heart: "💗",
   rose: "🌹",
   car: "🏎️",

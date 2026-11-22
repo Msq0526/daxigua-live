@@ -1286,6 +1286,86 @@ code {
   100% { opacity: 0; transform: translateY(115vh) rotate(200deg); }
 }
 
+/* ── 烟花档（88+）：多轮绽放 ── */
+.fx-fireworks-burst {
+  position: absolute;
+  width: 0;
+  height: 0;
+  animation: fw-burst-pop 4.5s ease-out forwards;
+}
+.fx-fireworks-emoji {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  font-size: 44px;
+  filter: drop-shadow(0 0 12px rgba(255, 214, 10, 0.9));
+  animation: fw-emoji-pop 4.5s ease-out forwards;
+}
+.fx-fireworks-spark {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  animation: fw-spark-fly 1.4s cubic-bezier(0.1, 0.8, 0.3, 1) forwards;
+}
+@keyframes fw-burst-pop {
+  0% { opacity: 0; transform: scale(0.2); }
+  12% { opacity: 1; transform: scale(1); }
+  70% { opacity: 1; }
+  100% { opacity: 0; transform: scale(1.15); }
+}
+@keyframes fw-emoji-pop {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.3); }
+  15% { opacity: 1; transform: translate(-50%, -50%) scale(1.25); }
+  30% { transform: translate(-50%, -50%) scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-50%, -60%) scale(0.9); }
+}
+@keyframes fw-spark-fly {
+  0% { opacity: 1; transform: translate(0, 0) scale(1); }
+  100% { opacity: 0; transform: translate(var(--dx), var(--dy)) scale(0.3); }
+}
+
+/* ── 跑车队档（388+）：5 车错峰横穿 ── */
+.fx-carteam-car {
+  position: absolute;
+  left: -14%;
+  animation: carteam-run 2.6s cubic-bezier(0.2, 0.6, 0.4, 1) forwards;
+  filter: drop-shadow(0 0 10px rgba(255, 214, 10, 0.75));
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fx-carteam-no {
+  font-size: 12px;
+  font-weight: 800;
+  color: #ffd60a;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+.fx-carteam-caption {
+  position: absolute;
+  left: 50%;
+  bottom: 18%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-weight: 800;
+  font-size: 15px;
+  color: #ffd60a;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.85);
+  animation: carteam-caption 5.2s ease both;
+}
+@keyframes carteam-run {
+  0% { transform: translateX(0) rotate(-4deg); opacity: 0; }
+  8% { opacity: 1; }
+  100% { transform: translateX(120vw) rotate(2deg); opacity: 1; }
+}
+@keyframes carteam-caption {
+  0%, 10% { opacity: 0; transform: translate(-50%, 12px); }
+  18%, 85% { opacity: 1; transform: translate(-50%, 0); }
+  100% { opacity: 0; transform: translate(-50%, -8px); }
+}
+
 /* 红包 */
 .rp-row {
   display: flex;

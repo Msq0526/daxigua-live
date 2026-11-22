@@ -215,6 +215,8 @@ export default function MeScreen() {
   const [syncing, setSyncing] = useState(false);
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [vip, setVip] = useState<VipStatus | null>(null);
+  const [pvPkgs, setPkgs] = useState<{ days: number; coins: number; permanent?: boolean; label?: string }[]>([]);
+  const [pkgPicked, setPkgPicked] = useState(0);
   const [vipBusy, setVipBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [vipMsg, setVipMsg] = useState("");
@@ -276,16 +278,21 @@ export default function MeScreen() {
   }, [sessionLoadingMore, sessionLoading, sessions.length, sessionTotal, sessionPage]);
 
   const load = useCallback(async () => {
-    const [w, o, s, v] = await Promise.all([
+    const [w, o, s, v, pkgs] = await Promise.all([
       walletApi.balance().catch(() => null),
       api.get<Order[]>("/payment/orders").catch(() => [] as Order[]),
       systemApi.config().catch(() => null),
       vipApi.status().catch(() => null), // 后端 VIP 接口未就绪时容错不崩
+      vipApi.packages().then((r) => r.packages ?? []).catch(() => [] as { days: number; coins: number }[]),
     ]);
     if (w) setCoins(w.coins);
     setOrders(o);
     setSys(s);
     if (v) setVip(v);
+    if (pkgs.length > 0) {
+      setPkgs(pkgs);
+      setPkgPicked((prev) => (prev < pkgs.length ? prev : 0));
+    }
     return w;
   }, []);
 
@@ -442,7 +449,7 @@ export default function MeScreen() {
     setVipBusy(true);
     setVipMsg("");
     try {
-      const r = await vipApi.purchase();
+      const r = await vipApi.purchase(pkgPicked);
       setVip((prev) => ({
         ...(prev ?? {}),
         active: true,
@@ -697,9 +704,39 @@ export default function MeScreen() {
         <View style={styles.vipModalMask}>
           <View style={styles.vipModal}>
             <Text style={styles.vipModalTitle}>确认开通会员</Text>
-            <Text style={styles.vipModalText}>
-              将支付 {vipPrice ?? "--"} {sys?.currencySymbol ?? "币"}，开通 / 续费 {vipHours ?? 24} 小时会员。
-            </Text>
+            {pvPkgs.length > 0 ? (
+              <View style={{ gap: 8, marginBottom: 12 }}>
+                {pvPkgs.map((p, i) => {
+                  const sel = pkgPicked === i;
+                  return (
+                    <Pressable
+                      key={i}
+                      onPress={() => setPkgPicked(i)}
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: 10,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: sel ? "#3b82f6" : "rgba(127,127,127,0.35)",
+                        backgroundColor: sel ? "rgba(59,130,246,0.12)" : "transparent",
+                      }}
+                    >
+                      <Text style={{ color: "#fff", fontWeight: "700" }}>
+                        {p.days <= 0 ? "永久会员" : p.days + " 天"}
+                        {p.permanent ? " 👑" : ""}
+                      </Text>
+                      <Text style={{ color: "#3b82f6", fontWeight: "800" }}>{p.coins} 币</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : (
+              <Text style={styles.vipModalText}>
+                将支付 {vipPrice ?? "--"} {sys?.currencySymbol ?? "币"}，开通 / 续费 {vipHours ?? 24} 小时会员。
+              </Text>
+            )}
             <View style={styles.vipModalRow}>
               <Pressable
                 style={styles.vipModalCancel}

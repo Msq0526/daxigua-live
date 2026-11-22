@@ -540,8 +540,59 @@ export interface VipStatus {
 
 export const vipApi = {
   status: () => api.get<VipStatus>("/vip/status"),
-  purchase: () => api.post<{ expiresAt?: number | string }>("/vip/purchase"),
+  /** 会员档位（后台自定义；days=0 表示永久会员） */
+  packages: () =>
+    api.get<{
+      vipEnabled: boolean;
+      packages: { days: number; coins: number; permanent?: boolean; label?: string }[];
+    }>("/vip/packages"),
+  purchase: (packageIndex = 0) =>
+    api.post<{ expiresAt?: number | string; permanent?: boolean }>("/vip/purchase", { packageIndex }),
 };
+
+export const pvApi = {
+  config: () =>
+    api.get<{
+      pvEnabled: boolean;
+      packages: { minutes: number; coins: number }[];
+    }>("/pv/config"),
+  list: (roomId: string) => api.get<PvCallView>(`/pv/list?roomId=${encodeURIComponent(roomId)}`),
+  apply: (roomId: string, packageIndex: number, userName?: string) =>
+    api.post<{ message: { callId: string; whipUrl: string; playbackUrl: string } }>("/pv/apply", {
+      roomId,
+      packageIndex,
+      userName,
+    }),
+  approve: (callId: string) => api.post("/pv/approve", { callId }),
+  reject: (callId: string) => api.post("/pv/reject", { callId }),
+  end: (callId: string) => api.post("/pv/end", { callId }),
+  publish: () =>
+    api.get<{ callId: string; roomId: string; minutes: number; status: string; whipUrl: string; playbackUrl: string }>(
+      "/pv/publish",
+    ),
+  activeStream: (roomId: string) =>
+    api.get<{ callId: string; whepUrl?: string }>(`/pv/active-stream?roomId=${encodeURIComponent(roomId)}`),
+};
+
+export interface PvCallView {
+  pvEnabled: boolean;
+  packages: { minutes: number; coins: number }[];
+  isOwner: boolean;
+  myCall: {
+    callId: string;
+    status: "pending" | "active" | "ended" | "rejected";
+    minutes: number;
+    expiresAt?: number;
+    whipUrl: string;
+    playbackUrl: string;
+  } | null;
+  ownerView: {
+    pending: { id: string; userName: string }[];
+    active: { id: string; userName: string; whepUrl?: string } | null;
+  } | null;
+  active: { callId: string; userId: string; userName: string; minutes: number; expiresAt?: number } | null;
+  pendingCount: number;
+}
 
 /* ---------------- 影视点播（TVBox-lite 直连版；会员专享） ---------------- */
 

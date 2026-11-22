@@ -27,6 +27,36 @@ export interface VipSettings {
   vipDurationHours: number;
   freeTrialSeconds: number;
   paidRoomEnabled: boolean;
+  /** 会员档位列表（后台自定义；days=0 表示永久会员） */
+  packages: { days: number; coins: number; permanent: boolean }[];
+}
+
+/** 永久会员哨兵到期时间：2100-01-01 */
+const PERMANENT_EXPIRES_AT = 4102444800000;
+
+/**
+ * 解析 vip_packages 配置（JSON 数组 [{days,coins}]，days=0 表示永久）。
+ * 非法/缺省回退旧单档（vip_duration_hours/24 天 + vip_price_coins）。
+ */
+function parsePackages(raw: string | undefined, fallbackDays: number, fallbackCoins: number) {
+  const fallback = [
+    { days: Math.max(1, Math.round(fallbackDays / 24)) || 1, coins: fallbackCoins, permanent: false },
+  ];
+  if (!raw) return fallback;
+  try {
+    const arr = JSON.parse(raw) as { days?: unknown; coins?: unknown; label?: unknown }[];
+    if (!Array.isArray(arr) || arr.length === 0) return fallback;
+    const out = arr
+      .map((p) => ({
+        days: Math.max(0, Math.floor(Number(p.days) || 0)),
+        coins: Math.max(1, Math.floor(Number(p.coins) || 0)),
+        permanent: Math.floor(Number(p.days) || 0) <= 0,
+      }))
+      .filter((p) => p.coins > 0);
+    return out.length > 0 ? out : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 /** 计费 402：HTTP {code:402,data:{ok:false,reason}}（全局过滤器对 HttpException 原样透传 body） */
@@ -50,12 +80,15 @@ export class VipService {
     const price = Number(cfg.vip_price_coins);
     const hours = Number(cfg.vip_duration_hours);
     const trial = Number(cfg.free_trial_seconds);
+    const vipPriceCoins = Number.isFinite(price) && price > 0 ? Math.floor(price) : 500;
+    const vipDurationHours = Number.isFinite(hours) && hours > 0 ? Math.floor(hours) : 24;
     return {
       vipEnabled: (cfg.vip_enabled ?? "true") !== "false",
-      vipPriceCoins: Number.isFinite(price) && price > 0 ? Math.floor(price) : 500,
-      vipDurationHours: Number.isFinite(hours) && hours > 0 ? Math.floor(hours) : 24,
+      vipPriceCoins,
+      vipDurationHours,
       freeTrialSeconds: Number.isFinite(trial) && trial >= 0 ? Math.floor(trial) : 180,
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",
+      packages: parsePackages(cfg.vip_packages, vipDurationHours, vipPriceCoins),
     };
   }
 
@@ -85,6 +118,8 @@ export class VipService {
       durationHours: s.vipDurationHours,
       enabled: s.vipEnabled,
       freeTrialSeconds: s.freeTrialSeconds,
+      permanent: active && Number(row.expires_at) >= PERMANENT_EXPIRES_AT,
+      packages: s.packages,
     };
   }
 
@@ -92,35 +127,56 @@ export class VipService {
    * POST /vip/purchase：扣费（transferCoins 事务，type=vip_pay）+ 写 memberships。
    * 已有未过期会员：expires_at = 现有到期时间 + duration；否则从现在起算。
    */
-  async purchase(userId: string): Promise<{ expiresAt: number; priceCoins: number }> {
+  async purchase(
+    userId: string,
+    packageIndex = 0,
+  ): Promise<{ expiresAt: number; priceCoins: number; permanent: boolean; days: number }> {
     const s = await this.settings();
     if (!s.vipEnabled) {
       throw new BizException(ErrorCode.FORBIDDEN, "会员功能未开启", 403);
     }
 
+    // 档位选择（越界回退默认档）
+    const pkg = s.packages[packageIndex] ?? s.packages[0];
+    if (!pkg) throw new BizException(ErrorCode.INTERNAL, "会员档位未配置");
+
     const balance = await getBalance(userId);
-    if (balance.coins < s.vipPriceCoins) {
+    if (balance.coins < pkg.coins) {
       throw new BizException(
         ErrorCode.INSUFFICIENT_BALANCE,
-        `开通会员需要 ${s.vipPriceCoins} 币，当前余额 ${balance.coins} 币`,
+        `开通会员需要 ${pkg.coins} 币，当前余额 ${balance.coins} 币`,
       );
     }
 
-    // 已有未过期会员则从其到期时间顺延（max(now, expires_at) + duration）
-    const cur = await q1<{ expires_at: string | number }>(
-      "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
-      [userId, Date.now()],
-    );
     const now = Date.now();
-    const startsAt = cur ? Math.max(Number(cur.expires_at), now) : now;
-    const expiresAt = startsAt + s.vipDurationHours * 3600 * 1000;
+    let expiresAt: number;
+    // 会员期起点：续费从现有到期时间顺延；首次购买/永久档从购买时间起算
+    let startsAt = now;
+    if (pkg.permanent) {
+      // 永久档：直接置远期哨兵（已永久则保持）
+      const cur = await q1<{ expires_at: string | number }>(
+        "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+        [userId, now],
+      );
+      expiresAt = cur && Number(cur.expires_at) >= PERMANENT_EXPIRES_AT ? Number(cur.expires_at) : PERMANENT_EXPIRES_AT;
+    } else {
+      // 普通档：已有未过期会员则从其到期时间顺延（永久会员续费普通档保持永久不缩水）
+      const cur = await q1<{ expires_at: string | number }>(
+        "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+        [userId, now],
+      );
+      if (cur && Number(cur.expires_at) < PERMANENT_EXPIRES_AT) {
+        startsAt = Math.max(Number(cur.expires_at), now);
+      }
+      expiresAt = startsAt + pkg.days * 86400 * 1000;
+    }
 
     try {
       // 双边流水（vip_pay 扣款 + platform 入账）在 transferCoins 事务内完成
       await transferCoins(
         userId,
         PLATFORM_USER_ID,
-        s.vipPriceCoins,
+        pkg.coins,
         "vip_pay",
         "vip_pay",
         `vip:${genId("m_")}`,
@@ -130,7 +186,7 @@ export class VipService {
       await q(
         `INSERT INTO memberships (id, user_id, source, price_coins, starts_at, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [genId("m_"), userId, "purchase", s.vipPriceCoins, startsAt, expiresAt, Date.now()],
+        [genId("m_"), userId, "purchase", pkg.coins, startsAt, expiresAt, Date.now()],
       );
     } catch (e) {
       if (e instanceof BizException) throw e;
@@ -141,7 +197,7 @@ export class VipService {
       throw new BizException(ErrorCode.INTERNAL, "开通失败，请稍后重试");
     }
 
-    return { expiresAt, priceCoins: s.vipPriceCoins };
+    return { expiresAt, priceCoins: pkg.coins, permanent: expiresAt >= PERMANENT_EXPIRES_AT, days: pkg.days };
   }
 
   /** 心跳身份判定：房主/admin/场控 → owner（不计费不试看） */

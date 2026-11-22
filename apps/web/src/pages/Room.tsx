@@ -5,6 +5,7 @@ import type { EntryDanmaku } from "../components/EntryMessage";
 import ChatPanel from "../components/ChatPanel";
 import DanmakuLayer from "../components/DanmakuLayer";
 import GiftEffectLayer, { giftFxDuration, giftTier, type GiftFx } from "../components/GiftEffectLayer";
+import PrivateCallPanel from "../components/PrivateCallPanel";
 import GiftPanel from "../components/GiftPanel";
 import LiveEvents from "../components/LiveEvents";
 import LotteryPanel, { type LotteryInfo, type LotteryStatus } from "../components/LotteryPanel";
@@ -1139,9 +1140,13 @@ export default function Room() {
             </div>
           )}
 
-          {/* 互动面板：填充播放器下方区域（观看房仅观看：隐藏礼物/连麦；admin 纯管理角色：不消费，隐藏礼物/红包/抽奖） */}
+          {/* 互动面板：填充播放器下方区域（redirect 观看房开放礼物打赏、隐藏连麦；admin 纯管理角色：不消费，隐藏礼物/红包/抽奖） */}
           <div className="room-widgets">
-            {!viewOnly && !user?.isSuperAdmin && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {!user?.isSuperAdmin && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {/* 1v1 私密视频通话（仅发起者与主播渲染 UI；观众无感知） */}
+            {user && !user.isSuperAdmin && room && (
+              <PrivateCallPanel roomId={room.id} userId={user.id} />
+            )}
             {!viewOnly && !user?.isSuperAdmin && (
               <MicPanel
                 mic={mic}

@@ -6,11 +6,18 @@ import { VipService } from "./vip.service";
 export class VipController {
   constructor(private readonly vip: VipService) {}
 
-  /** 开通/续费会员：扣币 + 写 memberships，返回到期时间与价格 */
+  /** 开通/续费会员：按档位扣币 + 写 memberships，返回到期时间/价格/是否永久 */
   @Post("purchase")
   @UseGuards(AuthGuard)
-  purchase(@Req() req: AuthedRequest) {
-    return this.vip.purchase(req.user!.sub);
+  purchase(@Req() req: AuthedRequest, @Body() body: { packageIndex?: number }) {
+    return this.vip.purchase(req.user!.sub, Math.max(0, Math.floor(Number(body?.packageIndex ?? 0)) || 0));
+  }
+
+  /** 会员档位列表（后台自定义：天数/价格，days=0 表示永久） */
+  @Get("packages")
+  async packages() {
+    const s = await this.vip.settings();
+    return { vipEnabled: s.vipEnabled, packages: s.packages };
   }
 
   /** 我的会员状态 */

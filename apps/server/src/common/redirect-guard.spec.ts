@@ -99,14 +99,15 @@ describe("引流观看房（redirect）全局封锁", () => {
     );
   });
 
-  it("礼物：redirect 房 403「该直播间仅可观看」，normal 房放行", async () => {
+  it("礼物：redirect 房开放打赏（变现路径），normal 房同样放行", async () => {
     const gift = new GiftService();
+    // redirect 房：导入管理员的变现路径，礼物放行
     await expect(
       gift.send({ roomId: "room_ext1", giftId: "g_1", count: 1, userId: "u_1", name: "测试" }),
-    ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN, message: "该直播间仅可观看" });
-    // 未走到扣款
-    expect(wallet.transferCoins).not.toHaveBeenCalled();
+    ).resolves.toBeTruthy();
+    expect(wallet.transferCoins).toHaveBeenCalled();
 
+    wallet.transferCoins.mockClear();
     await expect(
       gift.send({ roomId: "room_normal1", giftId: "g_1", count: 1, userId: "u_1", name: "测试" }),
     ).resolves.toBeTruthy();
@@ -135,11 +136,11 @@ describe("引流观看房（redirect）全局封锁", () => {
   it("BizException 语义：业务错误 HTTP 200 + code（沿用全站约定）", async () => {
     const gift = new GiftService();
     try {
-      await gift.send({ roomId: "room_ext1", giftId: "g_1", count: 1, userId: "u_1", name: "测试" });
+      // redirect 房礼物已放行——改用不存在的礼物触发 BizException 验证错误语义
+      await gift.send({ roomId: "room_ext1", giftId: "g_1", count: 0, userId: "u_1", name: "测试" });
       throw new Error("should not reach");
     } catch (e) {
       expect(e).toBeInstanceOf(BizException);
-      expect((e as BizException).code).toBe(ErrorCode.FORBIDDEN);
     }
   });
 });

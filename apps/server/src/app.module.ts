@@ -10,6 +10,7 @@ import { GiftModule } from "./gift/gift.module";
 import { HealthModule } from "./health/health.module";
 import { LevelModule } from "./level/level.module";
 import { LotteryModule } from "./lottery/lottery.module";
+import { PrivateCallModule } from "./private-call/private-call.module";
 import { MicModule } from "./mic/mic.module";
 import { MixModule } from "./mix/mix.module";
 import { ModerationModule } from "./moderation/moderation.module";
@@ -48,6 +49,7 @@ import { WalletModule } from "./wallet/wallet.module";
     ModerationModule,
     MicModule,
     MixModule,
+    PrivateCallModule,
     VipModule,
     RankModule,
     ExternalModule,

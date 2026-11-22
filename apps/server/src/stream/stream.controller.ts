@@ -5,6 +5,7 @@ import { redis } from "../common/redis";
 import { Keys } from "@starlive/shared";
 import { getMicApplication } from "../common/mic-store";
 import { getExternalSource } from "../external/external-store";
+import { getPrivateCall } from "../private-call/pv-store";
 import { StreamService } from "./stream.service";
 
 /** MediaMTX hook 请求鉴权（审计 C2 修复）：共享密钥 HMAC 校验，防外部伪造 publish/unpublish */
@@ -62,6 +63,16 @@ export class StreamController {
       }
       if (/^mix_/.test(path)) {
         // 混流路径由 MixService 服务端自行推流，hook 不做房间级处理
+        return { allowed: true };
+      }
+
+      if (/^pv_/.test(path)) {
+        // 1v1 私密通话路径（pv_<callId>）：PrivateCallService 服务端接流。
+        // publish = 发起者 WHIP 推流（须 active）；read = 主播/后台监看（call 存在即可，
+        // URL 隐私由鉴权接口下发控制）
+        const call = await getPrivateCall(path.slice(3)).catch(() => null);
+        if (!call) return { allowed: false };
+        if (action === 'publish' && call.status !== 'active') return { allowed: false };
         return { allowed: true };
       }
 

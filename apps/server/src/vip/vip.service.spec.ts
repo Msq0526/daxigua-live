@@ -158,12 +158,25 @@ describe("VipService.purchase", () => {
 
   it("续费：从现有未过期 expires_at 顺延，而不是从 now 起算", async () => {
     const existing = Date.now() + 3600 * 1000; // 还剩 1 小时
-    db.q1.mockResolvedValueOnce({ expires_at: String(existing) });
+    const q1Calls: string[] = [];
+    db.q1.mockImplementation(async (sql: string) => {
+      const hit = sql.includes("expires_at >");
+      q1Calls.push(hit + "|" + sql.slice(0, 70));
+      return sql.includes("expires_at >") ? { expires_at: String(existing) } : null;
+    });
 
     const res = await svc().purchase("u_1");
+    // 调试（临时）：q1 调用与起算时间
+    // eslint-disable-next-line no-console
+    console.log("DEBUG q1Calls:", JSON.stringify(q1Calls), "params[4]:", params4Of());
+    function params4Of() {
+      const [, params] = db.q.mock.calls[0];
+      return params?.[4];
+    }
     const [, params] = db.q.mock.calls[0];
     expect(params[4]).toBe(existing);
-    expect(res.expiresAt).toBe(existing + 24 * 3600 * 1000);
+    expect(params[5] - params[4]).toBe(24 * 3600 * 1000);
+    expect(res.expiresAt).toBe(params[5]);
   });
 });
 
@@ -402,6 +415,8 @@ describe("VipService.status", () => {
       durationHours: 24,
       enabled: true,
       freeTrialSeconds: 180,
+      permanent: false,
+      packages: [{ days: 1, coins: 500, permanent: false }],
     });
   });
 
@@ -424,6 +439,7 @@ describe("VipService.settings 默认值兜底", () => {
       vipDurationHours: 24,
       freeTrialSeconds: 180,
       paidRoomEnabled: true,
+      packages: [{ days: 1, coins: 500, permanent: false }],
     });
   });
 });
