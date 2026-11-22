@@ -56,7 +56,9 @@ export class PrivateCallController {
   @UseGuards(AuthGuard)
   async end(@Req() req: AuthedRequest, @Body() body: { callId: string }) {
     if (!body?.callId) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 callId");
-    return this.svc.end(body.callId, req.user!.sub);
+    const { resolveAdmin } = await import("../common/admin");
+    const a = await resolveAdmin(req.user!.sub).catch(() => null);
+    return this.svc.end(body.callId, req.user!.sub, !!(a?.isSuperAdmin || a?.permissions.includes("*")));
   }
 
   /** 发起者推流端点（WHIP + 播放地址） */

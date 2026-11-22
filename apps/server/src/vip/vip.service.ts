@@ -170,6 +170,10 @@ export class VipService {
       }
       expiresAt = startsAt + pkg.days * 86400 * 1000;
     }
+    // 资金安全守卫：已是永久会员再购任意档 = 白花钱（普通档顺延到 2100 无意义）——直接拒绝
+    if (expiresAt >= PERMANENT_EXPIRES_AT) {
+      throw new BizException(ErrorCode.FORBIDDEN, "您已是永久会员，无需重复开通", 403);
+    }
 
     try {
       // 双边流水（vip_pay 扣款 + platform 入账）在 transferCoins 事务内完成
