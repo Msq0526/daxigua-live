@@ -576,6 +576,8 @@ export const pvApi = {
 
 export interface PvCallView {
   pvEnabled: boolean;
+  /** 功能开启且房主有直播权限 */
+  pvAvailable?: boolean;
   packages: { minutes: number; coins: number }[];
   isOwner: boolean;
   myCall: {

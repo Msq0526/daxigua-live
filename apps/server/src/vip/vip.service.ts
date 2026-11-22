@@ -337,10 +337,9 @@ export class VipService {
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
 
-    // 引流观看房：不试看不计费，恒放行（仅观看体验）
-    if (isRedirectRoom(room)) {
-      return { ok: true, mode: "owner" };
-    }
+    // redirect 房（推拉流导入频道）参与全站试看计时：watch_trials 粘性累计，
+    // 退出重进不重置；viewer 超时同样 402 trial_expired（必须充值/开通 VIP）。
+    // 房主/管理豁免在下方 resolveRole 统一处理，此处不再提前放行。
 
     // admin 观看豁免：付费房免票、免费房免试看（巡查不产生计费与试看记录）
     const { resolveAdmin } = await import("../common/admin");

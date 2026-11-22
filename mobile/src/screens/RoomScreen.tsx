@@ -992,7 +992,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         ) : null}
 
         {/* ── 1v1 私密视频通话（normal 房；仅发起者与主播有 UI） ── */}
-        {isNormalRoom && pvView?.pvEnabled ? (
+        {isNormalRoom && (pvView?.pvAvailable || pvView?.myCall) ? (
           <View style={{ backgroundColor: "rgba(127,127,127,0.08)", borderRadius: 12, padding: 12, marginBottom: 12 }}>
             <Text style={{ color: "#fff", fontWeight: "700", marginBottom: 6 }}>📞 私密视频通话（仅你和对方可见）</Text>
             {pvErr ? <Text style={{ color: "#ff6b6b", marginBottom: 6 }}>{pvErr}</Text> : null}
@@ -1056,7 +1056,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
                 {absoluteUrl(g.icon) ? (
                   <Image source={{ uri: absoluteUrl(g.icon)! }} style={styles.giftIcon} />
                 ) : (
-                  <Text style={{ fontSize: 22 }}>🎁</Text>
+                  <Text style={{ fontSize: 22 }}>{giftEmoji(g.id)}</Text>
                 )}
                 <Text style={styles.giftName}>{g.name}</Text>
                 <Text style={styles.giftPrice}>{g.price} 币</Text>

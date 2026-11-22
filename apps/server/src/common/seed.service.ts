@@ -41,10 +41,13 @@ export class SeedService implements OnApplicationBootstrap {
   private async seed(): Promise<void> {
     const r = redis();
 
-    // 播种默认礼物：name/price 覆盖式（代码调整生效）；icon 只在缺省时写（保留后台配置）
+    // 播种默认礼物：name/price 覆盖式（代码调整生效）；
+    // icon 不播种——前端按 giftId 映射专属 emoji（礼物图标与名字对应），
+    // 清理历史误写的 🎁 兜底 icon（会遮蔽映射表导致所有礼物都显示 🎁）
     for (const g of DEFAULT_GIFTS) {
       await r.hset(Keys.giftDef(g.id), { id: g.id, name: g.name, price: String(g.price) });
-      await r.hsetnx(Keys.giftDef(g.id), "icon", "🎁");
+      const icon = await r.hget(Keys.giftDef(g.id), "icon");
+      if (icon === "🎁") await r.hdel(Keys.giftDef(g.id), "icon");
       await r.zadd(Keys.giftsActive, g.price, g.id);
     }
     // 旧 id 下架（定义保留在 Redis 不删，避免历史打赏记录渲染缺名）

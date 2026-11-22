@@ -132,6 +132,11 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     const active = calls.find((c) => c.status === "active") ?? null;
     const pending = calls.filter((c) => c.status === "pending");
 
+    // 私密通话仅开放给「开通直播权限的主播」的房间：房主须有 broadcast 权限
+    const { hasPerm } = await import("../common/user-perms");
+    const ownerHasBroadcast = await hasPerm(room.ownerId, "broadcast").catch(() => false);
+    const pvAvailable = cfg.pvEnabled && ownerHasBroadcast;
+
     const myCall = mine ? withUrls(mine) : null;
     const ownerView = isOwner
       ? { pending, active: active ? withUrls(active) : null }
@@ -139,6 +144,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
 
     return {
       pvEnabled: cfg.pvEnabled,
+      pvAvailable,
       packages: cfg.packages,
       isOwner,
       myCall,
@@ -180,6 +186,11 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     }
     if (room.status !== "active") {
       throw new BizException(ErrorCode.FORBIDDEN, "主播未开播");
+    }
+    // 权限收口：私密通话仅开放给「开通直播权限的主播」的房间（与弹幕/连麦一致）
+    const { hasPerm } = await import("../common/user-perms");
+    if (!(await hasPerm(room.ownerId, "broadcast"))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "该主播未开通直播权限，无法发起私密通话", 403);
     }
 
     const pkg = cfg.packages[Math.max(0, packageIndex)] ?? cfg.packages[0];

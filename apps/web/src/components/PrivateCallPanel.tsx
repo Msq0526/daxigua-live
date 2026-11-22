@@ -10,6 +10,8 @@ export interface PvPackage {
 
 interface PvView {
   pvEnabled: boolean;
+  /** 功能开启且房主有直播权限（二者同时满足才显示入口） */
+  pvAvailable?: boolean;
   packages: PvPackage[];
   isOwner: boolean;
   myCall: {
@@ -71,7 +73,8 @@ export default function PrivateCallPanel({ roomId, userId }: { roomId: string; u
     }
   };
 
-  if (!view || !view.pvEnabled) return null;
+  // 权限收口：仅「开通直播权限的主播」的房间有私密通话；进行中的通话保持渲染
+  if (!view || (!view.pvAvailable && !view.myCall)) return null;
   const countdown = countdownOf(view.myCall?.expiresAt);
 
   // ── 主播视角 ──
