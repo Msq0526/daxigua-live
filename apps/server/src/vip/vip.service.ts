@@ -3,6 +3,7 @@ import { ErrorCode, Keys, type VipStatus, type WatchHeartbeat } from "@starlive/
 import { genId } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
+import { acquireLock } from "../common/lock";
 import { q, q1, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
@@ -140,6 +141,11 @@ export class VipService {
     const pkg = s.packages[packageIndex] ?? s.packages[0];
     if (!pkg) throw new BizException(ErrorCode.INTERNAL, "会员档位未配置");
 
+    // 并发防护：双击/双端同时购买会双重扣费——全程持有用户余额锁，
+    // 锁内重读余额与已有会员状态（永久守卫在并发下也可靠）。
+    // 异常路径不手动释放：锁 15s TTL 自动过期（gift.service 同模式）
+    const release = await acquireLock(`balance:${userId}`, 15000);
+    if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
     const balance = await getBalance(userId);
     if (balance.coins < pkg.coins) {
       throw new BizException(
@@ -201,6 +207,7 @@ export class VipService {
       throw new BizException(ErrorCode.INTERNAL, "开通失败，请稍后重试");
     }
 
+    release();
     return { expiresAt, priceCoins: pkg.coins, permanent: expiresAt >= PERMANENT_EXPIRES_AT, days: pkg.days };
   }
 

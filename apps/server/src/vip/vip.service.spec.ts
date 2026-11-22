@@ -41,6 +41,10 @@ const db = vi.hoisted(() => {
 
 vi.mock("../common/mysql", () => db);
 
+vi.mock("../common/lock", () => ({
+  acquireLock: vi.fn(async () => () => undefined),
+}));
+
 const redisMock = vi.hoisted(() => ({
   sismember: vi.fn(async () => 0),
   incrby: vi.fn(async (_key: string, _n: number) => 10),
