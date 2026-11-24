@@ -41,9 +41,11 @@ const db = vi.hoisted(() => {
 
 vi.mock("../common/mysql", () => db);
 
-vi.mock("../common/lock", () => ({
-  acquireLock: vi.fn(async () => () => undefined),
+const lock = vi.hoisted(() => ({
+  acquireLock: vi.fn(async () => vi.fn(async () => undefined)),
 }));
+
+vi.mock("../common/lock", () => lock);
 
 const redisMock = vi.hoisted(() => ({
   sismember: vi.fn(async () => 0),
@@ -181,6 +183,55 @@ describe("VipService.purchase", () => {
     expect(params[4]).toBe(existing);
     expect(params[5] - params[4]).toBe(24 * 3600 * 1000);
     expect(res.expiresAt).toBe(params[5]);
+  });
+
+  it("首次购买永久档：成功，到期时间 = 永久哨兵（不能被「已是永久」守卫误拦）", async () => {
+    system.getConfig.mockResolvedValueOnce({
+      vip_enabled: "true",
+      vip_packages: '[{"days":1,"coins":50},{"days":0,"coins":3000}]',
+    });
+    wallet.getBalance.mockResolvedValue({
+      coins: 10_000,
+      totalRecharged: 0,
+      totalWithdrawn: 0,
+      frozenCoins: 0,
+    });
+    const res = await svc().purchase("u_1", 1);
+    expect(res.permanent).toBe(true);
+    expect(res.expiresAt).toBe(4102444800000);
+    expect(res.priceCoins).toBe(3000);
+    const [from, to, amount] = wallet.transferCoins.mock.calls[0];
+    expect([from, to, amount]).toEqual(["u_1", expect.any(String), 3000]);
+    const [, params] = db.q.mock.calls[0];
+    expect(params[3]).toBe(3000);
+    expect(params[5]).toBe(4102444800000);
+  });
+
+  it("已是永久会员再购任意档 → 403，且不转账不写 memberships", async () => {
+    db.q1.mockResolvedValueOnce({ expires_at: String(4102444800000) });
+    await expect(svc().purchase("u_1")).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    expect(wallet.transferCoins).not.toHaveBeenCalled();
+    expect(db.q).not.toHaveBeenCalled();
+  });
+
+  it("购买失败（余额不足）时余额锁被释放——不会让用户钱包被占 15 秒", async () => {
+    wallet.getBalance.mockResolvedValueOnce({
+      coins: 0,
+      totalRecharged: 0,
+      totalWithdrawn: 0,
+      frozenCoins: 0,
+    });
+    await expect(svc().purchase("u_1")).rejects.toMatchObject({
+      code: ErrorCode.INSUFFICIENT_BALANCE,
+    });
+    const release = await lock.acquireLock.mock.results[0]!.value;
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("购买成功时余额锁同样被释放", async () => {
+    await svc().purchase("u_1");
+    const release = await lock.acquireLock.mock.results[0]!.value;
+    expect(release).toHaveBeenCalledTimes(1);
   });
 });
 

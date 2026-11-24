@@ -33,8 +33,9 @@ ask() { # ask 变量名 提示语 默认值
     eval "$var=\"$def\""
   fi
 }
-ask MYSQL_PASS   "设置 MySQL root 密码: "            "ChangeMe_$(date +%s)"
-ask SYNC_BOT_PASS "设置同步机器人密码: "              "SyncBot_$(date +%s | tail -c 6)"
+ask MYSQL_PASS   "设置 MySQL root 密码: "            "ChangeMe_$(openssl rand -hex 8 2>/dev/null || date +%s)"
+# 机器人是超管账号：非交互默认值用随机串（时间戳可预测，不能当超管密码）
+ask SYNC_BOT_PASS "设置同步机器人密码（超管账号，务必用强密码）: " "$(openssl rand -hex 12 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 JWT_SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 echo "── 1/7 系统依赖 ─────────────────────────────"

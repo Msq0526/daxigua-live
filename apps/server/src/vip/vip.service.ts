@@ -143,9 +143,22 @@ export class VipService {
 
     // 并发防护：双击/双端同时购买会双重扣费——全程持有用户余额锁，
     // 锁内重读余额与已有会员状态（永久守卫在并发下也可靠）。
-    // 异常路径不手动释放：锁 15s TTL 自动过期（gift.service 同模式）
+    // try/finally 保证任何路径（余额不足/守卫拦截/系统错误）都释放锁，
+    // 否则一次失败会让该用户的钱包被占住 15 秒（送礼/连麦/私密通话都会「系统繁忙」）。
     const release = await acquireLock(`balance:${userId}`, 15000);
     if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    try {
+      return await this.purchaseLocked(userId, pkg);
+    } finally {
+      await release();
+    }
+  }
+
+  /** purchase 的锁内主体：余额校验 → 到期计算 → 扣费 → 写 memberships */
+  private async purchaseLocked(
+    userId: string,
+    pkg: { days: number; coins: number; permanent: boolean },
+  ): Promise<{ expiresAt: number; priceCoins: number; permanent: boolean; days: number }> {
     const balance = await getBalance(userId);
     if (balance.coins < pkg.coins) {
       throw new BizException(
@@ -155,31 +168,23 @@ export class VipService {
     }
 
     const now = Date.now();
-    let expiresAt: number;
-    // 会员期起点：续费从现有到期时间顺延；首次购买/永久档从购买时间起算
-    let startsAt = now;
-    if (pkg.permanent) {
-      // 永久档：直接置远期哨兵（已永久则保持）
-      const cur = await q1<{ expires_at: string | number }>(
-        "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
-        [userId, now],
-      );
-      expiresAt = cur && Number(cur.expires_at) >= PERMANENT_EXPIRES_AT ? Number(cur.expires_at) : PERMANENT_EXPIRES_AT;
-    } else {
-      // 普通档：已有未过期会员则从其到期时间顺延（永久会员续费普通档保持永久不缩水）
-      const cur = await q1<{ expires_at: string | number }>(
-        "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
-        [userId, now],
-      );
-      if (cur && Number(cur.expires_at) < PERMANENT_EXPIRES_AT) {
-        startsAt = Math.max(Number(cur.expires_at), now);
-      }
-      expiresAt = startsAt + pkg.days * 86400 * 1000;
-    }
-    // 资金安全守卫：已是永久会员再购任意档 = 白花钱（普通档顺延到 2100 无意义）——直接拒绝
-    if (expiresAt >= PERMANENT_EXPIRES_AT) {
+    // 现有未过期会员的到期时间（无则 0）
+    const cur = await q1<{ expires_at: string | number }>(
+      "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+      [userId, now],
+    );
+    const curExpiresAt = cur ? Number(cur.expires_at) : 0;
+
+    // 资金安全守卫：已是永久会员再购任意档 = 白花钱——直接拒绝。
+    // 注意判定的是「当前已是永久」（curExpiresAt），不能拿本次算出的 expiresAt 比，
+    // 否则首次购买永久档（expiresAt 恰为哨兵值）会被误拦成「已是永久会员」。
+    if (curExpiresAt >= PERMANENT_EXPIRES_AT) {
       throw new BizException(ErrorCode.FORBIDDEN, "您已是永久会员，无需重复开通", 403);
     }
+
+    // 会员期起点：续费从现有到期时间顺延；首次购买/永久档从购买时间起算
+    const startsAt = curExpiresAt > now ? curExpiresAt : now;
+    const expiresAt = pkg.permanent ? PERMANENT_EXPIRES_AT : startsAt + pkg.days * 86400 * 1000;
 
     try {
       // 双边流水（vip_pay 扣款 + platform 入账）在 transferCoins 事务内完成
@@ -191,7 +196,7 @@ export class VipService {
         "vip_pay",
         `vip:${genId("m_")}`,
       );
-      // memberships 行写入；若失败由上层 catch 转业务错误（扣费已入事务流水，靠对账补偿；
+      // memberships 行写入；若失败由下层 catch 转业务错误（扣费已入事务流水，靠对账补偿；
       // 实际顺序是先转账后写行，失败概率极低且流水可审计）
       await q(
         `INSERT INTO memberships (id, user_id, source, price_coins, starts_at, expires_at, created_at)
@@ -207,8 +212,12 @@ export class VipService {
       throw new BizException(ErrorCode.INTERNAL, "开通失败，请稍后重试");
     }
 
-    release();
-    return { expiresAt, priceCoins: pkg.coins, permanent: expiresAt >= PERMANENT_EXPIRES_AT, days: pkg.days };
+    return {
+      expiresAt,
+      priceCoins: pkg.coins,
+      permanent: expiresAt >= PERMANENT_EXPIRES_AT,
+      days: pkg.days,
+    };
   }
 
   /** 心跳身份判定：房主/admin/场控 → owner（不计费不试看） */

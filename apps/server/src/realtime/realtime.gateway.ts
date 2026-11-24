@@ -15,7 +15,12 @@ import { verifyJwt } from "../common/jwt";
 import { buildEntryEffect } from "../common/level-store";
 import { getRoom } from "../common/room-store";
 import { getUserById } from "../common/user-store";
-import { WS_EVENTS, type JoinRoomPayload, type RoomEntryMessage } from "@starlive/shared";
+import {
+  WS_EVENTS,
+  type JoinRoomPayload,
+  type PrivateCallMessage,
+  type RoomEntryMessage,
+} from "@starlive/shared";
 
 function roomKey(roomId: string): string {
   return `room:${roomId}`;
@@ -65,13 +70,20 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   onModuleInit(): void {
     // 订阅业务事件总线 → 广播到对应房间（事件名与 EVT 一致）
     for (const eventName of Object.values(EVT)) {
-      if (eventName === EVT.SYSTEM_RELOAD) continue;
+      // PV_UPDATED 绝不走房间广播（见下方定向投递）；SYSTEM_RELOAD 是全站广播
+      if (eventName === EVT.SYSTEM_RELOAD || eventName === EVT.PV_UPDATED) continue;
       eventBus.on(eventName, (payload: { roomId?: string }) => {
         if (payload?.roomId) {
           this.emitToRoom(payload.roomId, eventName, payload);
         }
       });
     }
+    // 1v1 私密通话事件：只投递给通话双方（发起者 + 房主）的 socket。
+    // 载荷含 callId，而 callId 可直接拼出通话流地址（/hls/pv_<callId>/… 且流地址不鉴权）——
+    // 广播给全房间等于把「私密」通话变成全房可见，违背功能的核心约定。
+    eventBus.on(EVT.PV_UPDATED, (payload: PrivateCallMessage) => {
+      void this.emitToCallParticipants(payload);
+    });
     // 全站广播：强制所有在线页面刷新（维护模式切换 / 管理员手动触发）
     eventBus.on(EVT.SYSTEM_RELOAD, (payload) => {
       this.server.emit(EVT.SYSTEM_RELOAD, payload);
@@ -131,6 +143,8 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
     client.join(roomKey(payload.roomId));
     client.data.roomId = payload.roomId;
+    // 记录 socket 归属用户：私密通话等「仅当事人可见」的事件按此定向投递
+    client.data.userId = userId;
 
     // 进场提示广播：登录用户携带等级/进场特效档位（admin 恒 VIP10 最高档）
     if (userId) {
@@ -164,5 +178,24 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   emitToRoom(roomId: string, event: string, data: unknown): void {
     this.server.to(roomKey(roomId)).emit(event, data);
+  }
+
+  /**
+   * 定向投递：房间内只发给「发起者 + 房主」名下的 socket，其他观众收不到。
+   * 双端对通话状态另有 5s 轮询兜底，这里失败不影响最终一致。
+   */
+  private async emitToCallParticipants(payload: PrivateCallMessage): Promise<void> {
+    if (!payload?.roomId) return;
+    const room = await getRoom(payload.roomId).catch(() => null);
+    const audience = new Set<string>([payload.userId, room?.ownerId].filter((x): x is string => !!x));
+    try {
+      const sockets = await this.server.to(roomKey(payload.roomId)).fetchSockets();
+      for (const s of sockets) {
+        const uid = (s.data as { userId?: string } | undefined)?.userId;
+        if (uid && audience.has(uid)) s.emit(EVT.PV_UPDATED, payload);
+      }
+    } catch {
+      /* 取不到 socket 列表时静默：客户端轮询会补上 */
+    }
   }
 }

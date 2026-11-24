@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   resolveAdmin: vi.fn(),
   verifyJwt: vi.fn(),
   publishEvent: vi.fn(),
+  eventBusOn: vi.fn(),
 }));
 
 vi.mock("../common/room-store", () => ({ getRoom: mocks.getRoom }));
@@ -22,8 +23,8 @@ vi.mock("../common/level-store", () => ({ buildEntryEffect: mocks.buildEntryEffe
 vi.mock("../common/admin", () => ({ resolveAdmin: mocks.resolveAdmin }));
 vi.mock("../common/jwt", () => ({ verifyJwt: mocks.verifyJwt }));
 vi.mock("../common/event-bus", () => ({
-  EVT: { ROOM_ENTRY: "room.entry", SYSTEM_RELOAD: "system.reload" },
-  eventBus: { on: vi.fn() },
+  EVT: { ROOM_ENTRY: "room.entry", SYSTEM_RELOAD: "system.reload", PV_UPDATED: "pv.updated" },
+  eventBus: { on: mocks.eventBusOn },
   publishEvent: mocks.publishEvent,
 }));
 
@@ -113,5 +114,48 @@ describe("RealtimeGateway handleJoinRoom（room.entry 进场特效广播）", ()
     await gw.handleJoinRoom(guest, { roomId: "r1" });
     expect(guest.join).toHaveBeenCalledWith("room:r1");
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("RealtimeGateway 私密通话事件（pv.updated）定向投递", () => {
+  /** 造一个带 4 个在线 socket 的网关：房主 / 发起者 / 同房陌生观众 / 游客 */
+  function gatewayWithRoomSockets() {
+    const gw = new RealtimeGateway();
+    const sockets = {
+      owner: { data: { userId: "u_owner" }, emit: vi.fn() },
+      caller: { data: { userId: "u_caller" }, emit: vi.fn() },
+      stranger: { data: { userId: "u_stranger" }, emit: vi.fn() },
+      guest: { data: {}, emit: vi.fn() },
+    };
+    (gw as unknown as { server: unknown }).server = {
+      to: () => ({ fetchSockets: async () => Object.values(sockets) }),
+    };
+    gw.onModuleInit();
+    const handler = mocks.eventBusOn.mock.calls.find((c) => c[0] === "pv.updated")?.[1] as
+      | ((p: { roomId: string; userId: string }) => Promise<void>)
+      | undefined;
+    return { gw, sockets, handler };
+  }
+
+  it("只发给发起者与房主；同房其他观众和游客收不到（callId 可拼出不鉴权的流地址）", async () => {
+    const { sockets, handler } = gatewayWithRoomSockets();
+    expect(handler).toBeTypeOf("function");
+    const payload = { callId: "pv_secret", roomId: "r1", userId: "u_caller", status: "pending", ts: 1 };
+    await handler!(payload);
+    // 定向投递内部有多次 await（查房间 → 取 socket 列表），等一个宏任务让微任务全部跑完
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sockets.owner.emit).toHaveBeenCalledWith("pv.updated", payload);
+    expect(sockets.caller.emit).toHaveBeenCalledWith("pv.updated", payload);
+    expect(sockets.stranger.emit).not.toHaveBeenCalled();
+    expect(sockets.guest.emit).not.toHaveBeenCalled();
+  });
+
+  it("pv.updated 绝不注册成房间广播（通用转发器只注册其他事件）", () => {
+    gatewayWithRoomSockets();
+    const registered = mocks.eventBusOn.mock.calls.map((c) => c[0]);
+    // pv.updated 只出现 1 次（定向投递的专用订阅），不会走 emitToRoom 的通用订阅
+    expect(registered.filter((e) => e === "pv.updated")).toHaveLength(1);
+    // 通用房间广播里仍包含普通事件（证明通用转发器工作正常，只是排除了 pv.updated）
+    expect(registered).toContain("room.entry");
   });
 });

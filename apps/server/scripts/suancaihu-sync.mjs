@@ -52,7 +52,13 @@ const SITE_PASSWORD = process.env.SUANCAIHU_PASSWORD || "ghs";
 const INTERVAL_MIN = Number(process.env.SYNC_INTERVAL_MINUTES || 30);
 const PLATFORM_URL = (process.env.PLATFORM_URL || "http://localhost:3000").replace(/\/+$/, "");
 const BOT_USER = process.env.SYNC_BOT_USER || "sync-bot";
-const BOT_PASS = process.env.SYNC_BOT_PASS || "sync-bot-2026-secure";
+// 机器人是超管账号：密码必须由部署方显式提供（.env 的 SYNC_BOT_PASS），这里不设默认值——
+// 写死的默认密码一旦随仓库公开，等于给所有部署留了一个谁都知道的超管入口。
+const BOT_PASS = process.env.SYNC_BOT_PASS || "";
+if (!BOT_PASS) {
+  console.error("[suancaihu-sync] 启动失败：未配置 SYNC_BOT_PASS（同步机器人为超管账号，密码必须显式设置）");
+  process.exit(1);
+}
 const HEADLESS = process.env.HEADLESS === "true";
 const SUB_NAME = "聚合站同步";
 

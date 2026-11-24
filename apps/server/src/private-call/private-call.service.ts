@@ -4,6 +4,7 @@ import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
+import { q1 } from "../common/mysql";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { getBalance, transferCoins } from "../common/wallet-store";
@@ -38,10 +39,12 @@ export interface PvStreamUrls {
 const PENDING_TTL_MS = 15 * 60_000;
 //（该常量在下方使用）
 
-function withUrls(c: PrivateCall): PrivateCall & PvStreamUrls {
+function withUrls(c: PrivateCall): PrivateCall & PvStreamUrls & { callId: string } {
   const sk = pvStreamKey(c.id);
   return {
     ...c,
+    // callId 别名：双端发起者侧按 callId 取值（挂断/取消），与 id 等价
+    callId: c.id,
     streamKey: sk,
     whipUrl: buildPvWhipUrl(sk),
     whepUrl: buildPvWhepUrl(sk),
@@ -62,11 +65,39 @@ function pvMessage(call: PrivateCall): PrivateCallMessage {
   };
 }
 
-/** 全额退款（拒绝/取消）：主播 → 发起者 */
+/**
+ * 全额退款（拒绝/取消/超时）：主播 → 发起者。
+ * 收款方解析：优先房间现房主；房间已被删除时回查入账流水（pv_income 的收款人）——
+ * 任何情况下都不能「静默不退」，解析不到收款人则抛错让状态保持可重试。
+ */
 async function refundToUser(call: PrivateCall): Promise<void> {
+  if (call.priceCoins <= 0) return;
   const room = await getRoom(call.roomId).catch(() => null);
-  if (!room || call.priceCoins <= 0) return;
-  await transferCoins(room.ownerId, call.userId, call.priceCoins, "pv_refund", "pv_refund", call.id);
+  let streamerId = room?.ownerId;
+  if (!streamerId) {
+    const ledger = await q1<{ user_id: string }>(
+      "SELECT user_id FROM wallet_transactions WHERE ref_id = ? AND type = 'pv_income' LIMIT 1",
+      [call.id],
+    ).catch(() => null);
+    streamerId = ledger?.user_id;
+  }
+  if (!streamerId) {
+    throw new Error(`[pv:${call.id}] 退款失败：无法解析收款方（房间已删且无入账流水）`);
+  }
+  await transferCoins(streamerId, call.userId, call.priceCoins, "pv_refund", "pv_refund", call.id);
+}
+
+/** 退款并转成明确的业务错误（HTTP 端点用）：失败时通话状态未变，可重试 */
+async function refundOrThrow(call: PrivateCall): Promise<void> {
+  try {
+    await refundToUser(call);
+  } catch {
+    throw new BizException(
+      ErrorCode.INTERNAL,
+      "退款失败：主播账户余额不足或系统异常，申请已保留，请稍后重试或联系客服",
+      500,
+    );
+  }
 }
 
 @Injectable()
@@ -142,6 +173,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       ? { pending, active: active ? withUrls(active) : null }
       : null;
 
+    // 隐私边界：非当事人（既非发起者也非房主）拿不到任何通话信息——
+    // callId 可拼出流地址（/hls/pv_<callId>/…），userName 也不该让同房观众知道谁在私密通话
+    const isParticipant = isOwner || !!mine;
+
     return {
       pvEnabled: cfg.pvEnabled,
       pvAvailable,
@@ -149,16 +184,17 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       isOwner,
       myCall,
       ownerView,
-      active: active
-        ? {
-            callId: active.id,
-            userId: active.userId,
-            userName: active.userName,
-            minutes: active.minutes,
-            expiresAt: active.expiresAt,
-          }
-        : null,
-      pendingCount: pending.length,
+      active:
+        active && isParticipant
+          ? {
+              callId: active.id,
+              userId: active.userId,
+              userName: active.userName,
+              minutes: active.minutes,
+              expiresAt: active.expiresAt,
+            }
+          : null,
+      pendingCount: isParticipant ? pending.length : 0,
     };
   }
 
@@ -237,6 +273,11 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       if (!room || room.status !== "active") {
         throw new BizException(ErrorCode.FORBIDDEN, "主播未开播，无法接通");
       }
+      // 同一房间同一时刻只允许一路私密通话（否则多路同时计费、多路推流互相抢占）
+      const other = await findActiveCallOfRoom(call.roomId);
+      if (other && other.id !== callId) {
+        throw new BizException(ErrorCode.CONFLICT, "你已有一路进行中的私密通话，请先结束");
+      }
       const expiresAt = Date.now() + call.minutes * 60_000;
       await setPrivateCallStatus(callId, "active", { expiresAt });
       publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "active", expiresAt }));
@@ -253,8 +294,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       const call = await requireCall(callId);
       await assertRoomOwner(call, userId);
       if (call.status !== "pending") throw new BizException(ErrorCode.INVALID_AMOUNT, "该申请不在待审批状态");
+      // 先退款、后落状态：退款失败（如主播已把这笔钱花掉/提现）时状态仍是 pending，
+      // 可由主播重试或 15 分钟超时 sweep 兜底；反过来先落 rejected 则退款失败后无人补偿
+      await refundOrThrow(call);
       await setPrivateCallStatus(callId, "rejected", { endedBy: userId });
-      await refundToUser(call);
       publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "rejected" }));
     } finally {
       await release();
@@ -274,8 +317,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       const isParticipant = call.userId === userId || room?.ownerId === userId;
       if (!isParticipant && !isAdmin) throw new BizException(ErrorCode.FORBIDDEN, "无权操作该通话", 403);
       if (call.status === "pending") {
+        await refundOrThrow(call); // 先退款后落状态（同 reject）
         await setPrivateCallStatus(callId, "rejected", { endedBy: userId });
-        await refundToUser(call);
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "rejected" }));
         return;
       }
@@ -292,6 +335,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
    * sweep（30s 周期，callId 锁逐条防并发）：
    * 1) active 过 expires_at → 自动挂断（不退款）
    * 2) pending 超 15 分钟未审批 → 自动取消 + 全额退款（防资金长期挂起）
+   * 单条失败不影响同轮其余通话；退款失败的保持 pending，下轮继续重试。
    */
   async sweepExpired(): Promise<void> {
     const all = await listActivePrivateCalls();
@@ -301,20 +345,21 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       if (!release) continue;
       try {
         const fresh = await getPrivateCall(c.id);
-        if (!fresh) {
-          release?.();
-          continue;
-        }
+        if (!fresh) continue;
         if (fresh.status === "active" && fresh.expiresAt && now > fresh.expiresAt) {
           await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:expired" });
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
           this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档）`);
         } else if (fresh.status === "pending" && now - fresh.createdAt > PENDING_TTL_MS) {
-          await setPrivateCallStatus(fresh.id, "rejected", { endedBy: "system:pending_timeout" });
+          // 先退款后落状态：退款失败则保持 pending，下一轮继续重试（不会出现「已取消但没退钱」）
           await refundToUser(fresh);
+          await setPrivateCallStatus(fresh.id, "rejected", { endedBy: "system:pending_timeout" });
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "rejected" }));
           this.logger.log(`[pv:${fresh.id}] pending 超 15 分钟未审批，自动取消并退款`);
         }
+      } catch (e) {
+        // 单条失败（如主播余额不足导致退款失败）只记录，不中断同轮其余通话
+        this.logger.warn(`[pv:${c.id}] sweep 处理失败: ${e instanceof Error ? e.message : String(e)}`);
       } finally {
         release?.();
       }

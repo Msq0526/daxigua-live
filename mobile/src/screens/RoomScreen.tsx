@@ -249,11 +249,10 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     setPvErr("");
     try {
       await pvApi.apply(roomId, packageIndex, user?.username ?? user?.id);
-      pvStop();
-      // WHIP 地址是 8889 端口（WebRTC），模拟器/局域网用 normalizeWhep 同款映射
-      const pub = await pvApi.publish();
-      pvPubRef.current = await startWhipPublish(normalizeWhep(pub.whipUrl) ?? pub.whipUrl);
-      await load();
+      // 申请成功：刷新通话视图（myCall 出现为 pending）。此处【不】推流——
+      // 服务端鉴权钩子只放行 active 通话的推流，pending 阶段推流必被拒；
+      // 主播接通后 status 变 active，由下方 effect 自动启动摄像头推流。
+      await pvApi.list(roomId).then(setPvView);
     } catch (e) {
       setPvErr((e as Error).message);
     } finally {
@@ -261,6 +260,33 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       setPvPickerOpen(false);
     }
   };
+
+  // 发起者摄像头推流：仅在本人通话 active 期间启动；挂断/到期/被拒/离开页面即停止并释放
+  const pvMyId = pvView?.myCall?.callId;
+  const pvMyStatus = pvView?.myCall?.status;
+  useEffect(() => {
+    if (pvMyStatus !== "active") {
+      pvStop();
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const pub = await pvApi.publish();
+        if (cancelled) return;
+        // WHIP 地址是 8889 端口（WebRTC），模拟器/局域网用 normalizeWhep 同款映射
+        pvPubRef.current = await startWhipPublish(normalizeWhep(pub.whipUrl) ?? pub.whipUrl);
+      } catch (e) {
+        if (!cancelled) setPvErr((e as Error).message);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      pvStop();
+    };
+    // pvStop 只读写 ref，引用稳定，无需进依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pvMyId, pvMyStatus]);
 
   // ── 按需转推（redirect 房的 flv/直链源）：App 播放器只支持 HLS，
   // 打开房间时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
