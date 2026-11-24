@@ -7,6 +7,8 @@ export interface JwtPayload {
   username?: string;
   isSuperAdmin?: boolean;
   permissions?: string[];
+  /** 签发时的登录令牌版本（users.token_version）：版本变化即该 token 失效（封禁/禁用/改密） */
+  tv?: number;
   [key: string]: unknown;
 }
 

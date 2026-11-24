@@ -28,9 +28,12 @@ vi.mock("../vip/vip.service", () => ({
   },
 }));
 
-vi.mock("../common/guards", () => ({
+// 守卫类换成空壳（这里只测控制器逻辑，不测鉴权）；@AdminPerm 装饰器保留真实实现
+vi.mock("../common/guards", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../common/guards")>()),
   AuthGuard: class {},
   RequireAdminGuard: class {},
+  AdminPermGuard: class {},
 }));
 
 // play 的管理员豁免依赖 resolveAdmin：默认普通用户（非超管/无权限），管理员豁免在专项用例里改 mock

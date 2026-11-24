@@ -6,8 +6,9 @@ import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
 import { redis, redisPipeline } from "../common/redis";
+import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom, listRooms } from "../common/room-store";
-import { getBalance, transferCoins } from "../common/wallet-store";
+import { PLATFORM_USER_ID, getBalance, transferCoins } from "../common/wallet-store";
 
 @Injectable()
 export class GiftService {
@@ -49,9 +50,14 @@ export class GiftService {
     const total = price * count;
 
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
-    // redirect 房（推拉流导入频道）允许送礼：收益归导入管理员（平台变现路径）；
+    // 不能给自己送礼：自己的钱转一圈净额为零，却能凭空刷「收礼榜 / 消费榜」和累计收礼
+    if (input.userId === room.ownerId) {
+      throw new BizException(ErrorCode.FORBIDDEN, "不能给自己送礼", 403);
+    }
+    // 导入频道（推拉流房）的房主只是「导入它的管理员账号」，并不是主播：
+    // 打赏归平台账户，不进任何个人钱包（否则频道是谁导入的，打赏就进了谁的余额）。
     // 该类房仍封锁弹幕/连麦（见 danmaku.service / mic.service 的 redirect 封锁）
-    const toUserId = room.ownerId;
+    const toUserId = isRedirectRoom(room) ? PLATFORM_USER_ID : room.ownerId;
 
     // admin（超管）为纯管理角色：不消费——禁止赠送礼物（资金流只属于普通用户）
     {

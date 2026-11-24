@@ -6,14 +6,18 @@ import { RecordingService } from "./recording.service";
 export class RecordingController {
   constructor(private readonly recording: RecordingService) {}
 
+  /** 房间录播列表：仅房主 / 有录播权限的管理员（此前无鉴权，凭 roomId 可列出并拿到下载地址） */
   @Get("list")
-  list(@Query("roomId") roomId: string) {
-    return this.recording.list(roomId);
+  @UseGuards(AuthGuard)
+  list(@Req() req: AuthedRequest, @Query("roomId") roomId: string) {
+    return this.recording.list(roomId, req.user!.sub);
   }
 
+  /** 录播下载地址：同上；其他人只能通过分享链接（share-info?token=）获取 */
   @Get("download")
-  download(@Query("recordingId") recordingId: string) {
-    return this.recording.download(recordingId);
+  @UseGuards(AuthGuard)
+  download(@Req() req: AuthedRequest, @Query("recordingId") recordingId: string) {
+    return this.recording.download(recordingId, req.user!.sub);
   }
 
   @Post("share-create")

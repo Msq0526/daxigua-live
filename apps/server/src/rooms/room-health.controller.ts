@@ -1,5 +1,5 @@
 import { Controller, Get, Post, Req, UseGuards } from "@nestjs/common";
-import { RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { RoomHealthService } from "./room-health.service";
 
 /**
@@ -12,7 +12,8 @@ export class RoomHealthController {
   constructor(private readonly health: RoomHealthService) {}
 
   @Get("stats")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("rooms.health")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   stats() {
     return {
       enabled: true,
@@ -21,7 +22,8 @@ export class RoomHealthController {
   }
 
   @Post("run")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("rooms.health")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   async run(@Req() req: AuthedRequest) {
     const stats = await this.health.triggerNow();
     return { ok: true, by: req.user!.sub, stats };

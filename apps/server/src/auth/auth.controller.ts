@@ -121,11 +121,16 @@ export class AuthController {
 
   @Post("password-change")
   @UseGuards(AuthGuard)
-  passwordChange(
+  async passwordChange(
     @Req() req: AuthedRequest,
     @Body() body: { oldPassword?: string; newPassword: string },
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.auth.changePassword(req.user!.sub, body.oldPassword ?? "", body.newPassword);
+    const r = await this.auth.changePassword(req.user!.sub, body.oldPassword ?? "", body.newPassword);
+    // 改密会让旧登录态全部失效：浏览器（Cookie 会话）在这里直接换发新 cookie，当前设备不掉线；
+    // App 端用响应体里的新 token 覆盖本地保存的旧 token。
+    setSessionCookie(res, r.token);
+    return { ok: true, token: r.token };
   }
 
   @Post("guest")

@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { AuthGuard, type AuthedRequest } from "../common/guards";
+import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guards";
 import { LotteryService } from "./lottery.service";
 
 @Controller("lottery")
@@ -45,8 +45,10 @@ export class LotteryController {
     return this.lottery.get(roomId);
   }
 
+  /** 历史抽奖：房间内任何人可看中奖昵称；中奖者的用户 ID 只给房主（避免公开用户 ID 列表） */
   @Get("history")
-  history(@Query("roomId") roomId: string) {
-    return this.lottery.history(roomId);
+  @UseGuards(OptionalAuthGuard)
+  history(@Req() req: AuthedRequest, @Query("roomId") roomId: string) {
+    return this.lottery.history(roomId, req.user?.sub);
   }
 }

@@ -1,18 +1,18 @@
 import { Injectable } from "@nestjs/common";
 import * as bcrypt from "bcryptjs";
 import { ErrorCode, Keys } from "@starlive/shared";
-import { invalidateAdminContext } from "../common/admin";
-import { writeAdminAuditLog } from "../common/audit";
+import { invalidateAdminContext, resolveAdmin } from "../common/admin";
+import { genId, writeAdminAuditLog } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
-import { exec, q, q1 } from "../common/mysql";
+import { exec, q, q1, tx } from "../common/mysql";
+import { getPaymentOrder, getWithdrawal } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
 import { getUserById, setUserField } from "../common/user-store";
 import { getUserAdminPerms, setUserAdminPerms, clearUserAdminPerms } from "../common/user-admin-perms";
 import { recordingWorkerAlive } from "../common/recording-config";
-import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { ModerationService } from "../moderation/moderation.service";
 import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
@@ -269,7 +269,7 @@ export class AdminService {
   }
 
   async listUsers() {
-    // 用户列表改查 MySQL（原实现从 Redis users:set 读 ID，但全库无任何写入该集合，列表恒为空）
+    // 用户列表查 MySQL；余额同样取 MySQL 钱包表（旧实现读 Redis 余额哈希——那份数据早已不写，余额恒显示 0）
     const rows = await q<{
       id: string;
       name: string | null;
@@ -282,15 +282,15 @@ export class AdminService {
       role_id: string | null;
       is_super_admin: number;
       created_at: string | number;
+      coins: string | number | null;
     }>(
-      `SELECT id, name, username, email, avatar_url, banned, muted, disabled, role_id, is_super_admin, created_at
-       FROM users ORDER BY created_at DESC`,
+      `SELECT u.id, u.name, u.username, u.email, u.avatar_url, u.banned, u.muted, u.disabled,
+              u.role_id, u.is_super_admin, u.created_at, w.coins AS coins
+       FROM users u
+       LEFT JOIN wallets w ON w.user_id = u.id
+       ORDER BY u.created_at DESC`,
     );
-    // 余额仍从 Redis 哈希读，读不到给 0
-    const coins = await redisPipeline<string | null>((p) => {
-      for (const r of rows) p.hget(Keys.userBalance(r.id), "coins");
-    });
-    return rows.map((r, i) => ({
+    return rows.map((r) => ({
       id: r.id,
       name: r.name ?? r.username,
       username: r.username,
@@ -300,9 +300,32 @@ export class AdminService {
       muted: !!r.muted,
       disabled: !!r.disabled,
       isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
-      coins: Number(coins[i] ?? 0),
+      coins: Number(r.coins ?? 0),
       createdAt: Number(r.created_at ?? 0),
     }));
+  }
+
+  /**
+   * 受限管理员改动了「不该由他管的账号」时拒绝：
+   *   - 超管账号：只有超管能改（否则持 users.password 的管理员可以重置超管密码接管全站）；
+   *   - 自己的账号：涉及资金的敏感操作不允许自己对自己做（allowSelf=false 时）。
+   * 超管不受这两条限制。
+   */
+  private async assertMayManageUser(
+    targetUserId: string,
+    adminId: string,
+    what: string,
+    opts: { allowSelf: boolean },
+  ): Promise<void> {
+    const actor = await resolveAdmin(adminId);
+    if (actor.isSuperAdmin) return;
+    if (!opts.allowSelf && targetUserId === adminId) {
+      throw new BizException(ErrorCode.FORBIDDEN, `不能对自己的账号执行「${what}」`, 403);
+    }
+    const target = await getUserById(targetUserId);
+    if (target?.isSuperAdmin) {
+      throw new BizException(ErrorCode.FORBIDDEN, `仅超级管理员可以对管理员账号执行「${what}」`, 403);
+    }
   }
 
   async setUserFlag(userId: string, field: "banned" | "muted", value: boolean, adminId: string) {
@@ -390,6 +413,7 @@ export class AdminService {
   ) {
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    await this.assertMayManageUser(userId, adminId, "编辑资料", { allowSelf: true });
     const r = redis();
     if (input.name !== undefined && input.name.trim()) {
       await setUserField(userId, "name", input.name.trim());
@@ -422,7 +446,9 @@ export class AdminService {
     }
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    await this.assertMayManageUser(userId, adminId, "重置密码", { allowSelf: false });
     const hash = await bcrypt.hash(password, 10);
+    // setUserField 写 passwordHash 时会顺带吊销该用户的全部登录态（令牌版本 +1）
     await setUserField(userId, "passwordHash", hash);
     await writeAdminAuditLog("admin_user_password_reset", adminId, { userId });
     return { ok: true };
@@ -435,21 +461,61 @@ export class AdminService {
     return this.wallet.transactions(userId, limit);
   }
 
-  /** 管理员调整用户星币余额（正数增加 / 负数扣减） */
+  /**
+   * 管理员调整用户余额（正数增加 / 负数扣减）。
+   * 防护：
+   *   - 单次幅度有上限（admin_balance_adjust_max，默认 100000 币），大额必须填原因；
+   *   - 受限管理员不能给自己加币、不能动超管的钱包；
+   *   - 余额变更与流水在同一事务里、对钱包行加锁，和送礼/充值等并发写入互斥
+   *     （旧实现「先读余额 → 再非原子 UPDATE → 再写流水」，并发时流水里的 balance_after 是错的）。
+   */
   async adminBalanceAdjust(userId: string, delta: number, reason: string, adminId: string) {
     if (!Number.isFinite(delta) || !Number.isInteger(delta) || delta === 0) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "调整数额需为非零整数");
     }
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
-    const before = await getBalance(userId);
-    const after = before.coins + delta;
-    if (after < 0) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, `余额不足（当前 ${before.coins} SC）`);
+    await this.assertMayManageUser(userId, adminId, "调整余额", { allowSelf: false });
+
+    const cfg = await this.system.getConfig();
+    const max = Math.max(1, Number(cfg.admin_balance_adjust_max ?? 100000));
+    const note = reason.trim();
+    if (Math.abs(delta) > max) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, `单次调整不能超过 ${max} 币`);
     }
-    await applyBalanceDelta(userId, { coins: delta });
-    await addTransaction(userId, "admin_adjust", delta, after, reason || "管理员调整");
-    await writeAdminAuditLog("admin_balance_adjust", adminId, { userId, delta, reason });
+    if (!note && Math.abs(delta) >= 1000) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "调整 1000 币及以上必须填写原因");
+    }
+
+    const after = await tx(async (conn) => {
+      await conn.execute(
+        `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+         VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+        [userId, Date.now()],
+      );
+      const [rows] = await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE", [
+        userId,
+      ]);
+      const before = Number((rows as Array<{ coins: string | number }>)[0]?.coins ?? 0);
+      const next = before + delta;
+      if (next < 0) {
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, `余额不足（当前 ${before}）`);
+      }
+      const now = Date.now();
+      await conn.execute("UPDATE wallets SET coins = ?, updated_at = ? WHERE user_id = ?", [
+        next,
+        now,
+        userId,
+      ]);
+      const meta = note || "管理员调整";
+      await conn.execute(
+        `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, ref_id, meta, created_at)
+         VALUES (?, ?, 'admin_adjust', ?, ?, ?, ?, ?)`,
+        [genId("tx_"), userId, delta, next, meta, meta, now],
+      );
+      return next;
+    });
+    await writeAdminAuditLog("admin_balance_adjust", adminId, { userId, delta, reason: note });
     return { coins: after };
   }
 
@@ -643,6 +709,14 @@ export class AdminService {
   }
 
   async processWithdrawal(id: string, action: "approve" | "reject", adminId: string) {
+    // 受限管理员不能审核自己的提现（否则等于自己给自己放款）
+    const wd = await getWithdrawal(id);
+    if (wd && wd.user_id === adminId) {
+      const actor = await resolveAdmin(adminId);
+      if (!actor.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "不能审核自己的提现申请", 403);
+      }
+    }
     const result = await this.wallet.adminProcessWithdrawal(id, action, adminId);
     await writeAdminAuditLog(`withdrawal_${action}`, adminId, { id });
     return result;
@@ -650,6 +724,14 @@ export class AdminService {
 
   /** 手动补单（支付回调丢失时人工入账） */
   async completeOrder(orderId: string, adminId: string) {
+    // 受限管理员不能给自己的订单补单（等于不付钱给自己加币）
+    const order = await getPaymentOrder(orderId);
+    if (order && order.userId === adminId) {
+      const actor = await resolveAdmin(adminId);
+      if (!actor.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "不能核账自己的订单", 403);
+      }
+    }
     const result = await this.wallet.adminCompleteOrder(orderId, adminId);
     await writeAdminAuditLog("admin_order_complete", adminId, { orderId, coins: result.coins });
     return result;

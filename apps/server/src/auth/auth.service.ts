@@ -229,6 +229,7 @@ export class AuthService {
       username: user.username,
       isSuperAdmin: admin.isSuperAdmin,
       permissions: admin.permissions,
+      tv: user.tokenVersion,
     });
     return { user: toProfile(user), token };
   }
@@ -288,7 +289,10 @@ export class AuthService {
     return this.me(userId);
   }
 
-  /** 用户修改自己的密码（OAuth 无密码账号可直接设置） */
+  /**
+   * 用户修改自己的密码（OAuth 无密码账号可直接设置）。
+   * 改密会让该账号的全部登录态失效（其他设备立即下线），并给当前设备换发新 token。
+   */
   async changePassword(userId: string, oldPassword: string, newPassword: string) {
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.UNAUTHORIZED, "未登录", 401);
@@ -300,8 +304,18 @@ export class AuthService {
       if (!ok) throw new BizException(ErrorCode.UNAUTHORIZED, "当前密码错误", 401);
     }
     const hash = await bcrypt.hash(newPassword, 10);
+    // setUserField 写 passwordHash 时会顺带吊销旧登录态（令牌版本 +1）
     await setUserField(userId, "passwordHash", hash);
-    return { ok: true };
+    const admin = await resolveAdmin(userId);
+    const token = await signJwt({
+      sub: userId,
+      name: user.name ?? user.username,
+      username: user.username,
+      isSuperAdmin: admin.isSuperAdmin,
+      permissions: admin.permissions,
+      tv: user.tokenVersion + 1,
+    });
+    return { ok: true, token };
   }
 
   async roleId(userId: string): Promise<string | null> {
@@ -449,6 +463,7 @@ export class AuthService {
       username: user.username,
       isSuperAdmin: admin.isSuperAdmin,
       permissions: admin.permissions,
+      tv: user.tokenVersion,
     });
     return { user: toProfile(user), token };
   }

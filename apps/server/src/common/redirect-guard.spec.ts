@@ -13,6 +13,7 @@ const roomStore = vi.hoisted(() => ({
 vi.mock("../common/room-store", () => roomStore);
 
 const wallet = vi.hoisted(() => ({
+  PLATFORM_USER_ID: "platform",
   getBalance: vi.fn(async () => ({ coins: 100000, totalRecharged: 0, totalWithdrawn: 0, frozenCoins: 0 })),
   transferCoins: vi.fn(async () => undefined),
 }));
@@ -99,18 +100,19 @@ describe("引流观看房（redirect）全局封锁", () => {
     );
   });
 
-  it("礼物：redirect 房开放打赏（变现路径），normal 房同样放行", async () => {
+  it("礼物：redirect 房开放打赏（归平台账户），normal 房同样放行（归房主）", async () => {
     const gift = new GiftService();
-    // redirect 房：导入管理员的变现路径，礼物放行
+    // redirect 房：打赏放行，但钱归平台账户——房主只是导入它的管理员，不是主播
     await expect(
       gift.send({ roomId: "room_ext1", giftId: "g_1", count: 1, userId: "u_1", name: "测试" }),
     ).resolves.toBeTruthy();
-    expect(wallet.transferCoins).toHaveBeenCalled();
+    expect(wallet.transferCoins.mock.calls[0][1]).toBe("platform");
 
     wallet.transferCoins.mockClear();
     await expect(
       gift.send({ roomId: "room_normal1", giftId: "g_1", count: 1, userId: "u_1", name: "测试" }),
     ).resolves.toBeTruthy();
+    expect(wallet.transferCoins.mock.calls[0][1]).toBe("admin1");
   });
 
   it("弹幕：redirect 房 403「该直播间仅可观看」，normal 房放行", async () => {

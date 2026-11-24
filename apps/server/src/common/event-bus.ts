@@ -52,6 +52,15 @@ export interface EventPayloads {
  */
 export const eventBus = new EventEmitter();
 
+/**
+ * 仅服务端内部使用的事件（不下发给客户端，RealtimeGateway 不会转发）。
+ * SESSIONS_REVOKED：某用户的登录态被整体吊销（封禁/禁用/重置密码/改密），
+ * 网关收到后断开该用户的全部 WebSocket 连接。
+ */
+export const INTERNAL_EVENTS = {
+  SESSIONS_REVOKED: "internal:sessions.revoked",
+} as const;
+
 export function publishEvent<K extends keyof EventPayloads>(
   event: K,
   payload: EventPayloads[K],

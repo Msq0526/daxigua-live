@@ -15,15 +15,21 @@ const mocks = vi.hoisted(() => ({
   verifyJwt: vi.fn(),
   publishEvent: vi.fn(),
   eventBusOn: vi.fn(),
+  /** 会话快照：默认「有效且未被吊销」，需要时在用例里改成已吊销 / 已封禁 */
+  getSessionGuard: vi.fn(),
 }));
 
 vi.mock("../common/room-store", () => ({ getRoom: mocks.getRoom }));
-vi.mock("../common/user-store", () => ({ getUserById: mocks.getUserById }));
+vi.mock("../common/user-store", () => ({
+  getUserById: mocks.getUserById,
+  getSessionGuard: mocks.getSessionGuard,
+}));
 vi.mock("../common/level-store", () => ({ buildEntryEffect: mocks.buildEntryEffect }));
 vi.mock("../common/admin", () => ({ resolveAdmin: mocks.resolveAdmin }));
 vi.mock("../common/jwt", () => ({ verifyJwt: mocks.verifyJwt }));
 vi.mock("../common/event-bus", () => ({
   EVT: { ROOM_ENTRY: "room.entry", SYSTEM_RELOAD: "system.reload", PV_UPDATED: "pv.updated" },
+  INTERNAL_EVENTS: { SESSIONS_REVOKED: "internal:sessions.revoked" },
   eventBus: { on: mocks.eventBusOn },
   publishEvent: mocks.publishEvent,
 }));
@@ -51,6 +57,23 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.getRoom.mockResolvedValue(ROOM);
   mocks.resolveAdmin.mockResolvedValue({ isSuperAdmin: false, permissions: [] });
+  mocks.getSessionGuard.mockResolvedValue({ tokenVersion: 0, banned: false, disabled: false });
+});
+
+describe("RealtimeGateway 握手身份：登录态被吊销的 token 不再被当成已登录用户", () => {
+  it("token 版本对不上（封禁 / 改密后）→ 按游客处理，不广播进场特效", async () => {
+    const gw = new RealtimeGateway();
+    mocks.verifyJwt.mockResolvedValue({ sub: "u_revoked", tv: 0 });
+    mocks.getSessionGuard.mockResolvedValue({ tokenVersion: 1, banned: false, disabled: false });
+    mocks.getUserById.mockResolvedValue({ id: "u_revoked", name: "x", username: "x" });
+
+    const client = makeSocket({ handshake: { auth: { token: "t" }, headers: {} } });
+    await gw.handleJoinRoom(client, { roomId: "r1" });
+
+    expect(client.join).toHaveBeenCalledWith("room:r1");
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+    expect(client.data.userId).toBeUndefined();
+  });
 });
 
 describe("RealtimeGateway handleJoinRoom（room.entry 进场特效广播）", () => {

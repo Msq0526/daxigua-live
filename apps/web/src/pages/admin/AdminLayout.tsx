@@ -1,23 +1,36 @@
 import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
+import { hasAdminPerm } from "./permission-labels";
 
-const LINKS = [
-  { to: "/admin", label: "📊 概览", end: true },
-  { to: "/admin/users", label: "👤 用户管理" },
-  { to: "/admin/rooms", label: "📺 房间管理" },
-  { to: "/admin/withdrawals", label: "💸 提现管理" },
-  { to: "/admin/orders", label: "🧾 订单管理" },
-  { to: "/admin/recordings", label: "🎞️ 录播管理" },
-  { to: "/admin/content", label: "📦 内容源管理" },
-  { to: "/admin/rbac", label: "🔐 权限管理" },
-  { to: "/admin/broadcast-apps", label: "📋 开播申请" },
-  { to: "/admin/moderation", label: "🛡️ 内容治理" },
-  { to: "/admin/audit", label: "📋 操作日志" },
-  { to: "/admin/settings", label: "⚙️ 系统设置" },
+/**
+ * 侧边栏菜单与所需权限键（任一命中即可见）。与服务端逐路由校验的权限键对应：
+ * 受限管理员只看得到自己有权限的页面；"*" 表示仅超级管理员可见（对应接口是 SuperAdminGuard）。
+ */
+const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }> = [
+  { to: "/admin", label: "📊 概览", end: true, perms: ["stats.read"] },
+  { to: "/admin/users", label: "👤 用户管理", perms: ["users.read"] },
+  { to: "/admin/rooms", label: "📺 房间管理", perms: ["rooms.read"] },
+  { to: "/admin/withdrawals", label: "💸 提现管理", perms: ["withdrawals.read"] },
+  { to: "/admin/orders", label: "🧾 订单管理", perms: ["orders.read"] },
+  { to: "/admin/recordings", label: "🎞️ 录播管理", perms: ["recordings.read"] },
+  {
+    to: "/admin/content",
+    label: "📦 内容源管理",
+    perms: ["content.read", "content.import", "rooms.health"],
+  },
+  { to: "/admin/rbac", label: "🔐 权限管理", perms: ["*"] },
+  { to: "/admin/broadcast-apps", label: "📋 开播申请", perms: ["users.perms"] },
+  {
+    to: "/admin/moderation",
+    label: "🛡️ 内容治理",
+    perms: ["moderation.report", "moderation.sensitive", "moderation.danmaku"],
+  },
+  { to: "/admin/audit", label: "📋 操作日志", perms: ["*"] },
+  { to: "/admin/settings", label: "⚙️ 系统设置", perms: ["system.config", "system.features", "system.announce"] },
 ];
 
 export default function AdminLayout() {
-  const { user, loading, isAdmin } = useAuth();
+  const { user, loading, isAdmin, isSuperAdmin } = useAuth();
   const location = useLocation();
 
   // 会话加载中先不渲染，避免误闪 403
@@ -41,17 +54,53 @@ export default function AdminLayout() {
     );
   }
 
+  const visible = (perms: string[]) =>
+    isSuperAdmin || perms.some((p) => hasAdminPerm(user?.permissions, p));
+  const links = LINKS.filter((l) => visible(l.perms));
+  // 直达一个自己没权限的页面：不渲染页面内容（接口会 403），给出明确提示
+  const pageAllowed =
+    isSuperAdmin ||
+    LINKS.some(
+      (l) =>
+        visible(l.perms) &&
+        (l.end ? location.pathname === l.to : location.pathname.startsWith(l.to)),
+    );
+  // 一条菜单都没有的受限管理员：至少能回到前台
+  if (links.length === 0) {
+    return (
+      <div className="status-page">
+        <span className="status-icon">🔒</span>
+        <h2>后台没有分配给你的权限</h2>
+        <p className="muted">请联系超级管理员在「权限管理」里为你的账号分配权限</p>
+        <Link className="btn btn-primary" to="/">
+          返回首页
+        </Link>
+      </div>
+    );
+  }
+
   return (
     <div className="admin-layout">
       <aside className="admin-sidebar">
-        {LINKS.map((l) => (
+        {links.map((l) => (
           <NavLink key={l.to} to={l.to} end={l.end}>
             {l.label}
           </NavLink>
         ))}
       </aside>
       <main className="admin-content">
-        <Outlet />
+        {pageAllowed ? (
+          <Outlet />
+        ) : (
+          <div className="status-page">
+            <span className="status-icon">🚫</span>
+            <h2>没有访问该页面的权限</h2>
+            <p className="muted">如需使用请联系超级管理员分配对应权限</p>
+            <Link className="btn btn-primary" to={links[0].to}>
+              返回{links[0].label.replace(/^\S+\s/, "")}
+            </Link>
+          </div>
+        )}
       </main>
     </div>
   );

@@ -59,6 +59,7 @@ export type TransactionType =
   | "gift_receive"
   | "redpacket_send"
   | "redpacket_receive"
+  | "redpacket_refund"
   | "withdrawal"
   | "admin_adjust"
   | "mic_pay"

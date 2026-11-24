@@ -56,6 +56,7 @@ const redisMock = vi.hoisted(() => ({
 vi.mock("../common/redis", () => ({ redis: () => redisMock }));
 
 const wallet = vi.hoisted(() => ({
+  PLATFORM_USER_ID: "platform",
   getBalance: vi.fn(async () => ({ coins: 1000, totalRecharged: 0, totalWithdrawn: 0, frozenCoins: 0 })),
   transferCoins: vi.fn(async () => ({ fromAfter: 500, toAfter: 500 })),
 }));

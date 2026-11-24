@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { ErrorCode, Keys, type WithdrawalStatus } from "@starlive/shared";
+import { ErrorCode, Keys } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { acquireLock } from "../common/lock";
 import { BizException } from "../common/errors";
@@ -14,7 +14,9 @@ import {
   listWithdrawals,
   setPaymentOrderStatus,
   setWithdrawalStatus,
+  withdrawalCoins,
   type OrderStatus,
+  type WithdrawalStatus,
 } from "../common/payment-store";
 import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { PaymentService } from "../payment/payment.service";
@@ -214,10 +216,18 @@ export class WalletService {
     return { ok: true };
   }
 
+  /**
+   * 提现申请。amount 是「币」；法币金额按当前充值比例（1 元 = rate 币）换算后随申请留存，
+   * 之后改比例不影响已有申请的审核与打款。
+   * 可选风控（后台配置，默认关闭）：
+   *   - withdraw_recharge_cooldown_hours：最近 N 小时充值的币不可提现（防「盗刷充值 → 立即提现」）
+   *   - withdraw_daily_limit：24 小时内累计提现上限（币）
+   */
   async requestWithdrawal(userId: string, amount: number) {
     const cfg = await this.system.getConfig();
     const min = Number(cfg.min_withdrawal ?? 10);
     const feeRate = Number(cfg.withdrawal_fee ?? 20);
+    const rate = Math.floor(Number(cfg.gift_coin_ratio ?? 100));
     if (!Number.isFinite(amount) || amount < min) {
       throw new BizException(
         ErrorCode.WITHDRAW_BELOW_MIN,
@@ -228,6 +238,21 @@ export class WalletService {
       // 币为整数账本（BIGINT）：小数金额在冻结/退款换算时会丢分，入口直接拒绝
       throw new BizException(ErrorCode.INVALID_AMOUNT, "提现金额需为整数");
     }
+    if (!Number.isFinite(rate) || rate <= 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "充值比例配置异常，暂不能提现");
+    }
+    // 整数运算后向下取整：既不会因浮点误差多付，也保证「币 → 分」不出现半个分
+    const amountFen = Math.floor((amount * 100) / rate);
+    if (amountFen <= 0) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `提现金额过小：按 1 元 = ${rate} 币折算后不足 0.01 元`,
+      );
+    }
+    const feeFen = Math.round((amountFen * feeRate) / 100);
+    const netFen = amountFen - feeFen;
+    const cooldownHours = Math.max(0, Number(cfg.withdraw_recharge_cooldown_hours ?? 0) || 0);
+    const dailyLimit = Math.max(0, Number(cfg.withdraw_daily_limit ?? 0) || 0);
 
     // 钱包行预建在事务外（幂等 UPSERT）
     await q(
@@ -239,6 +264,7 @@ export class WalletService {
     // L2：同一事务内 SELECT ... FOR UPDATE 锁钱包行再校验+扣款+冻结+写申请，
     // 并发双提现不再依赖 CHECK 约束抛 500，而是干净地拒绝第二笔（余额不足）。
     const id = await tx(async (conn) => {
+      const now = Date.now();
       const rows = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE", [
         userId,
       ])) as unknown as [{ coins: string | number }[]];
@@ -246,56 +272,120 @@ export class WalletService {
       if (balance < amount) {
         throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "余额不足");
       }
-      const now = Date.now();
+      if (cooldownHours > 0) {
+        const [recent] = (await conn.query(
+          `SELECT COALESCE(SUM(amount), 0) AS s FROM wallet_transactions
+            WHERE user_id = ? AND type = 'recharge' AND amount > 0 AND created_at >= ?`,
+          [userId, now - cooldownHours * 3_600_000],
+        )) as unknown as [{ s: string | number }[]];
+        const recentCoins = Number(recent[0]?.s ?? 0);
+        if (amount > balance - recentCoins) {
+          throw new BizException(
+            ErrorCode.INVALID_AMOUNT,
+            `最近 ${cooldownHours} 小时内充值的币暂不可提现（当前可提 ${Math.max(0, balance - recentCoins)}）`,
+          );
+        }
+      }
+      if (dailyLimit > 0) {
+        const [used] = (await conn.query(
+          `SELECT COALESCE(SUM(coins), 0) AS s FROM withdrawals
+            WHERE user_id = ? AND status IN ('pending','processing','completed') AND created_at >= ?`,
+          [userId, now - 86_400_000],
+        )) as unknown as [{ s: string | number }[]];
+        const usedCoins = Number(used[0]?.s ?? 0);
+        if (usedCoins + amount > dailyLimit) {
+          throw new BizException(
+            ErrorCode.INVALID_AMOUNT,
+            `已超过 24 小时提现上限 ${dailyLimit}（已申请 ${usedCoins}）`,
+          );
+        }
+      }
       await conn.execute(
         `UPDATE wallets SET coins = coins - ?, frozen_coins = frozen_coins + ?, updated_at = ? WHERE user_id = ?`,
         [amount, amount, now, userId],
       );
-      const fee = Math.round(amount * feeRate) / 100;
       const wdId = genId("wd_");
       await conn.execute(
-        `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, status, account_info, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-        [
-          wdId,
-          userId,
-          Math.round(amount * 100),
-          Math.round(fee * 100),
-          Math.round((amount - fee) * 100),
-          null,
-          now,
-          now,
-        ],
+        `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, coins, coin_rate, status, account_info, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+        [wdId, userId, amountFen, feeFen, netFen, amount, rate, now, now],
       );
       return wdId;
     });
     return { id };
   }
 
+  /**
+   * 审核提现。通过 → 解冻并计入累计提现、记一笔流水、（接入支付通道后）打款；
+   * 拒绝 → 把冻结的币退回可用余额。
+   * 钱包变动、流水、申请状态在同一个事务里完成，中途失败整体回滚（旧实现分三步非原子）。
+   * 解冻 / 退回按申请时冻结的「币数」算，而不是法币金额——旧实现用元去解冻币，
+   * 充值比例 ≠ 1 时被拒绝的用户会被吞币。
+   */
   async adminProcessWithdrawal(id: string, action: "approve" | "reject", adminId: string) {
     const release = await acquireLock(`withdrawal:${id}`, 15000);
     if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    let paidUserId: string | null = null;
+    let paidYuan = 0;
     try {
-      const wd = await getWithdrawal(id);
-      if (!wd) throw new BizException(ErrorCode.NOT_FOUND, "提现申请不存在");
-      if (wd.status !== "pending") throw new BizException(ErrorCode.INVALID_AMOUNT, "该申请已处理");
+      await tx(async (conn) => {
+        const [rows] = (await conn.query("SELECT * FROM withdrawals WHERE id = ? LIMIT 1 FOR UPDATE", [
+          id,
+        ])) as unknown as [
+          {
+            id: string;
+            user_id: string;
+            amount_fen: string | number;
+            net_fen: string | number;
+            coins: string | number | null;
+            status: string;
+          }[],
+        ];
+        const wd = rows[0];
+        if (!wd) throw new BizException(ErrorCode.NOT_FOUND, "提现申请不存在");
+        if (wd.status !== "pending") throw new BizException(ErrorCode.INVALID_AMOUNT, "该申请已处理");
+        const coins = withdrawalCoins(wd);
+        const now = Date.now();
+        const status: WithdrawalStatus = action === "approve" ? "completed" : "rejected";
 
-      const amount = Number(wd.amount_fen) / 100;
-      const net = Number(wd.net_fen) / 100;
-      let status: WithdrawalStatus;
+        await conn.execute(
+          `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+           VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+          [wd.user_id, now],
+        );
+        const [bal] = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE", [
+          wd.user_id,
+        ])) as unknown as [{ coins: string | number }[]];
+        const coinsNow = Number(bal[0]?.coins ?? 0);
 
-      if (action === "approve") {
-        await this.callDistributeApi(wd.user_id, net);
-        await applyBalanceDelta(wd.user_id, { frozenCoins: -amount, totalWithdrawn: net });
-        await addTransaction(wd.user_id, "withdrawal", net, (await getBalance(wd.user_id)).coins, id);
-        status = "completed";
-      } else {
-        await applyBalanceDelta(wd.user_id, { frozenCoins: -amount, coins: amount });
-        status = "rejected";
-      }
-
-      await setWithdrawalStatus(id, status, adminId);
-      return { ok: true, status };
+        if (action === "approve") {
+          await conn.execute(
+            `UPDATE wallets SET frozen_coins = frozen_coins - ?, total_withdrawn = total_withdrawn + ?, updated_at = ?
+              WHERE user_id = ?`,
+            [coins, coins, now, wd.user_id],
+          );
+          await conn.execute(
+            `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, ref_id, meta, created_at)
+             VALUES (?, ?, 'withdrawal', ?, ?, ?, ?, ?)`,
+            [genId("tx_"), wd.user_id, coins, coinsNow, id, `提现 ${id}`, now],
+          );
+          paidUserId = wd.user_id;
+          paidYuan = Number(wd.net_fen) / 100;
+        } else {
+          await conn.execute(
+            `UPDATE wallets SET frozen_coins = frozen_coins - ?, coins = coins + ?, updated_at = ?
+              WHERE user_id = ?`,
+            [coins, coins, now, wd.user_id],
+          );
+        }
+        await conn.execute(
+          `UPDATE withdrawals SET status = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?`,
+          [status, adminId, now, now, id],
+        );
+      });
+      // 状态落定后再打款：打款通道失败时申请已是「已完成」，由财务通道侧对账，不会重复放款
+      if (paidUserId) await this.callDistributeApi(paidUserId, paidYuan);
+      return { ok: true, status: action === "approve" ? "completed" : "rejected" };
     } finally {
       await release();
     }

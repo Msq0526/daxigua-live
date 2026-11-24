@@ -7,7 +7,7 @@ import { acquireLock } from "../common/lock";
 import { q1 } from "../common/mysql";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
-import { getBalance, transferCoins } from "../common/wallet-store";
+import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
 import {
   createPrivateCall,
@@ -39,10 +39,14 @@ export interface PvStreamUrls {
 const PENDING_TTL_MS = 15 * 60_000;
 //（该常量在下方使用）
 
-function withUrls(c: PrivateCall): PrivateCall & PvStreamUrls & { callId: string } {
+/** 下发给客户端的通话对象：不含资金托管的内部字段（escrowed / ownerId） */
+type PrivateCallView = Omit<PrivateCall, "escrowed" | "ownerId">;
+
+function withUrls(c: PrivateCall): PrivateCallView & PvStreamUrls & { callId: string } {
   const sk = pvStreamKey(c.id);
+  const { escrowed: _escrowed, ownerId: _ownerId, ...rest } = c;
   return {
-    ...c,
+    ...rest,
     // callId 别名：双端发起者侧按 callId 取值（挂断/取消），与 id 等价
     callId: c.id,
     streamKey: sk,
@@ -65,13 +69,31 @@ function pvMessage(call: PrivateCall): PrivateCallMessage {
   };
 }
 
+/** 资金操作失败统一转成业务错误：通话 / 申请状态未变，可重试；底层原因记日志便于排查 */
+const moneyLogger = new Logger("PrivateCall");
+function moneyError(what: string, callId: string, e: unknown): BizException {
+  moneyLogger.error(
+    `[pv:${callId}] ${what}失败: ${e instanceof Error ? `${e.message} ${(e as { code?: string }).code ?? ""}` : String(e)}`,
+  );
+  return new BizException(
+    ErrorCode.INTERNAL,
+    `${what}失败：系统繁忙或资金状态异常，申请已保留，请稍后重试或联系客服`,
+    500,
+  );
+}
+
 /**
- * 全额退款（拒绝/取消/超时）：主播 → 发起者。
- * 收款方解析：优先房间现房主；房间已被删除时回查入账流水（pv_income 的收款人）——
- * 任何情况下都不能「静默不退」，解析不到收款人则抛错让状态保持可重试。
+ * 全额退款（拒绝 / 取消 / 超时）：把钱退回发起者。
+ * - 走托管的新申请：钱一直冻结在发起者自己的钱包里，直接解冻（不依赖主播余额，不可能因主播花掉而失败）；
+ * - 升级前创建的存量申请：钱当初已直接转给主播，沿用「主播 → 发起者」反向转账，
+ *   收款方优先取房间现房主，房间已删时回查入账流水；解析不到则抛错让状态保持可重试。
  */
 async function refundToUser(call: PrivateCall): Promise<void> {
   if (call.priceCoins <= 0) return;
+  if (call.escrowed) {
+    await releaseEscrow(call.userId, call.priceCoins, "pv_refund", call.id);
+    return;
+  }
   const room = await getRoom(call.roomId).catch(() => null);
   let streamerId = room?.ownerId;
   if (!streamerId) {
@@ -91,12 +113,28 @@ async function refundToUser(call: PrivateCall): Promise<void> {
 async function refundOrThrow(call: PrivateCall): Promise<void> {
   try {
     await refundToUser(call);
-  } catch {
-    throw new BizException(
-      ErrorCode.INTERNAL,
-      "退款失败：主播账户余额不足或系统异常，申请已保留，请稍后重试或联系客服",
-      500,
-    );
+  } catch (e) {
+    throw moneyError("退款", call.id, e);
+  }
+}
+
+/**
+ * 履约完成（通话接通过并结束 / 到期挂断）：把托管的费用结算给主播。
+ * 结算对象优先取申请时记下的房主，房间之后被删或换了主人都不影响。
+ * 存量（未托管）申请的钱当初已在主播账上，无需结算。
+ */
+async function settleToOwner(call: PrivateCall): Promise<void> {
+  if (call.priceCoins <= 0 || !call.escrowed) return;
+  const ownerId = call.ownerId ?? (await getRoom(call.roomId).catch(() => null))?.ownerId;
+  if (!ownerId) throw new Error(`[pv:${call.id}] 结算失败：无法解析收款方`);
+  await settleEscrow(call.userId, ownerId, call.priceCoins, "pv_income", call.id);
+}
+
+async function settleOrThrow(call: PrivateCall): Promise<void> {
+  try {
+    await settleToOwner(call);
+  } catch (e) {
+    throw moneyError("结算", call.id, e);
   }
 }
 
@@ -199,9 +237,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * 发起 1v1 通话申请：选档一次性扣费；主播拒绝全额退款；
+   * 发起 1v1 通话申请：选档一次性付费（资金托管：冻结在发起者自己钱包里）；
+   * 主播拒绝 / 超时全额解冻退回；接通并结束（或到期挂断）才结算给主播。
    * pending 超 15 分钟未审批自动取消退款（sweep）。
-   * 查重与扣费全部在 balance 锁内完成——并发双开只会成功一笔。
+   * 查重与冻结全部在 balance 锁内完成——并发双开只会成功一笔。
    */
   async apply(
     roomId: string,
@@ -232,26 +271,44 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     const pkg = cfg.packages[Math.max(0, packageIndex)] ?? cfg.packages[0];
     if (!pkg) throw new BizException(ErrorCode.INTERNAL, "通话档位未配置");
 
-    // 全程持有用户余额锁：查重（防并发双扣）+ 余额校验 + 扣费 + 建单原子化
+    // 全程持有用户余额锁：查重（防并发双扣）+ 冻结 + 建单原子化
     const release = await acquireLock(`balance:${userId}`, 15000);
     if (!release) throw new BizException(ErrorCode.INTERNAL, "系统繁忙");
+    const callId = genId("pv_");
+    // escrowed = 「钱已冻结、但还没有申请记录对它负责」；建单成功后由记录的生命周期负责资金
+    let escrowed = false;
     try {
       const open = await findOpenCallOfUser(userId); // 锁内复查（并发窗口的另一请求已建单则拒绝）
       if (open) throw new BizException(ErrorCode.CONFLICT, "你已有进行中的私密通话申请");
 
-      const balance = await getBalance(userId);
-      if (balance.coins < pkg.coins) {
-        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+      let call: PrivateCall;
+      try {
+        // 先冻结、后建单：余额校验与冻结在同一条事务里，不存在「查完余额又被花掉」的窗口
+        await escrowCoins(userId, pkg.coins, "pv_pay", callId);
+        escrowed = true;
+        call = await createPrivateCall({
+          id: callId,
+          roomId,
+          userId,
+          userName,
+          minutes: pkg.minutes,
+          priceCoins: pkg.coins,
+          escrowed: true,
+          ownerId: room.ownerId,
+        });
+        escrowed = false;
+      } catch (e) {
+        if ((e as Error & { code?: string }).code === "INSUFFICIENT_BALANCE") {
+          throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+        }
+        // 冻结成功但建单失败：立刻把刚冻结的钱解冻回去，不能让用户的钱悬空
+        if (escrowed) {
+          await releaseEscrow(userId, pkg.coins, "pv_refund", callId).catch((err) =>
+            this.logger.error(`[pv:${callId}] 建单失败后解冻失败，需人工核对: ${String(err)}`),
+          );
+        }
+        throw e;
       }
-      const call = await createPrivateCall({
-        id: genId("pv_"),
-        roomId,
-        userId,
-        userName,
-        minutes: pkg.minutes,
-        priceCoins: pkg.coins,
-      });
-      await transferCoins(userId, room.ownerId, pkg.coins, "pv_pay", "pv_income", call.id);
 
       const urls = withUrls(call);
       publishEvent(EVT.PV_UPDATED, pvMessage(call));
@@ -305,8 +362,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * 结束/取消：pending 取消走全额退款；active 直接结束（不退款）。
-   * 双方或 admin 可调用；callId 锁防并发双退款。
+   * 结束/取消：pending 取消 → 全额退回；接通过（active）后结束 → 通话已履约，把托管的费用结算给主播。
+   * 双方或 admin 可调用；callId 锁防并发双退 / 双结。
    */
   async end(callId: string, userId: string, isAdmin = false): Promise<void> {
     const release = await acquireLock(`pv:${callId}`, 15000);
@@ -323,6 +380,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         return;
       }
       if (call.status === "active") {
+        // 先结算、后落状态：结算失败时通话仍是 active，可重试，钱不会卡在托管里
+        await settleOrThrow(call);
         await setPrivateCallStatus(callId, "ended", { endedBy: userId });
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "ended" }));
       }
@@ -333,9 +392,9 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * sweep（30s 周期，callId 锁逐条防并发）：
-   * 1) active 过 expires_at → 自动挂断（不退款）
-   * 2) pending 超 15 分钟未审批 → 自动取消 + 全额退款（防资金长期挂起）
-   * 单条失败不影响同轮其余通话；退款失败的保持 pending，下轮继续重试。
+   * 1) active 过 expires_at → 自动挂断并把托管费用结算给主播
+   * 2) pending 超 15 分钟未审批 → 自动取消 + 全额退回（防资金长期挂起）
+   * 单条失败不影响同轮其余通话；资金操作失败的保持原状态，下轮继续重试。
    */
   async sweepExpired(): Promise<void> {
     const all = await listActivePrivateCalls();
@@ -347,9 +406,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         const fresh = await getPrivateCall(c.id);
         if (!fresh) continue;
         if (fresh.status === "active" && fresh.expiresAt && now > fresh.expiresAt) {
+          await settleToOwner(fresh);
           await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:expired" });
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
-          this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档）`);
+          this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档），费用已结算给主播`);
         } else if (fresh.status === "pending" && now - fresh.createdAt > PENDING_TTL_MS) {
           // 先退款后落状态：退款失败则保持 pending，下一轮继续重试（不会出现「已取消但没退钱」）
           await refundToUser(fresh);
@@ -358,7 +418,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
           this.logger.log(`[pv:${fresh.id}] pending 超 15 分钟未审批，自动取消并退款`);
         }
       } catch (e) {
-        // 单条失败（如主播余额不足导致退款失败）只记录，不中断同轮其余通话
+        // 单条失败只记录，不中断同轮其余通话；该通话保持原状态，下一轮重试
         this.logger.warn(`[pv:${c.id}] sweep 处理失败: ${e instanceof Error ? e.message : String(e)}`);
       } finally {
         release?.();

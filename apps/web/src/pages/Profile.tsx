@@ -33,8 +33,19 @@ const TX_LABELS: Record<string, string> = {
   gift_receive: "收礼",
   redpacket_send: "发红包",
   redpacket_receive: "抢红包",
+  redpacket_refund: "红包退回",
   withdrawal: "提现",
   admin_adjust: "系统调整",
+  mic_pay: "连麦付费（冻结）",
+  mic_income: "连麦收入",
+  mic_refund: "连麦退回",
+  vip_pay: "开通会员",
+  pv_pay: "私密通话付费（冻结）",
+  pv_income: "私密通话收入",
+  pv_refund: "私密通话退回",
+  room_fee: "付费房观看",
+  lottery_fee: "发起抽奖",
+  lottery_income: "抽奖手续费收入",
 };
 
 export default function Profile() {

@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { createHash } from "crypto";
 import { ErrorCode, type Redpacket, type RedpacketMode } from "@starlive/shared";
 import { genId } from "../common/audit";
@@ -41,6 +41,15 @@ interface RedpacketRow {
   remaining_count: string | number;
   created_at: string | number;
   expires_at: string | number;
+  /** 过期后退回发送方的金额（0 = 尚未退回） */
+  refunded_amount: string | number | null;
+}
+
+/** mysql2 遇 JSON 列 + dateStrings 时可能返回已解析对象：两种形态都兼容 */
+function parseAmounts(raw: unknown): number[] {
+  if (typeof raw === "string") return JSON.parse(raw) as number[];
+  if (Array.isArray(raw)) return raw as number[];
+  return JSON.parse(String(raw)) as number[];
 }
 
 /**
@@ -50,10 +59,13 @@ interface RedpacketRow {
  * - claim：同一事务内 FOR UPDATE 锁红包行，取下一个份数序号，原子扣红包剩余份数
  *   + 加领取方余额 + 写 (redpacket_id, user_id) 领取记录（主键唯一兜底防重复领取）
  *   + 写领取方流水。DB 唯一约束 (redpacket_id, seq) 兜底「同一份金额并发领两次」（双花）。
+ * - refundExpired：24 小时到期后没人抢的那几份退回发送方（旧逻辑这笔钱永久悬空）。
  * - Redis 仅保留房间红包索引（zset，供 list 接口拉取 ID），不再是资金事实源。
  */
 @Injectable()
-export class RedpacketService {
+export class RedpacketService implements OnModuleDestroy, OnModuleInit {
+  private readonly logger = new Logger(RedpacketService.name);
+  private sweepTimer: NodeJS.Timeout | null = null;
   async create(input: {
     roomId: string;
     senderId: string;
@@ -175,16 +187,7 @@ export class RedpacketService {
         const remaining = Number(rp.remaining_count);
         if (remaining <= 0) throw new BizException(ErrorCode.REDPACKET_EMPTY, "红包已抢完");
 
-        // mysql2 遇 JSON 列 + dateStrings:true 时返回的可能是已解析对象而非字符串：
-        // 两种形态都兼容（string → JSON.parse；object → 直接用），避免 "Unexpected non-whitespace
-        // character after JSON"（对已解析数组再 parse 会得到 "[5,5]" 处的歧义错误）
-        const amountsRaw = rp.amounts as unknown;
-        const amounts: number[] =
-          typeof amountsRaw === "string"
-            ? (JSON.parse(amountsRaw) as number[])
-            : Array.isArray(amountsRaw)
-              ? (amountsRaw as number[])
-              : (JSON.parse(String(amountsRaw)) as number[]);
+        const amounts = parseAmounts(rp.amounts);
         const seq = amounts.length - remaining; // 按序领取：下一位 = 总份数 - 剩余份数
         const amount = amounts[seq];
         if (!Number.isFinite(amount) || amount <= 0) {
@@ -244,6 +247,85 @@ export class RedpacketService {
     }
   }
 
+  /**
+   * 红包过期后退回未领部分：24 小时到期后还剩几份没人抢，这些钱原本会永久停在
+   * 「已从发送方扣掉、却没人领到」的悬空状态。退回金额 = 剩余份数对应的金额之和。
+   * 幂等：refunded_amount 非 0 即已退过；退完把剩余份数清零（过期后本来也不能再抢）。
+   * 返回本次退回金额（无需退回时返回 0）。
+   */
+  async refundExpired(redpacketId: string): Promise<number> {
+    return tx(async (conn) => {
+      const rows = (await conn.query("SELECT * FROM redpackets WHERE id = ? LIMIT 1 FOR UPDATE", [
+        redpacketId,
+      ])) as unknown as [RedpacketRow[]];
+      const rp = rows[0][0];
+      if (!rp) return 0;
+      const remaining = Number(rp.remaining_count);
+      if (remaining <= 0 || Number(rp.expires_at) >= Date.now() || Number(rp.refunded_amount ?? 0) > 0) {
+        return 0;
+      }
+      const amounts = parseAmounts(rp.amounts);
+      const refund = amounts.slice(amounts.length - remaining).reduce((s, n) => s + (Number(n) || 0), 0);
+      const now = Date.now();
+      if (refund > 0) {
+        await conn.execute(
+          `INSERT INTO wallets (user_id, coins, frozen_coins, total_recharged, total_withdrawn, total_received, updated_at)
+           VALUES (?, 0, 0, 0, 0, 0, ?) ON DUPLICATE KEY UPDATE user_id = user_id`,
+          [rp.sender_id, now],
+        );
+        await conn.execute("UPDATE wallets SET coins = coins + ?, updated_at = ? WHERE user_id = ?", [
+          refund,
+          now,
+          rp.sender_id,
+        ]);
+        const balRow = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1", [
+          rp.sender_id,
+        ])) as unknown as [{ coins: string | number }[]];
+        const after = Number(balRow[0][0]?.coins ?? 0);
+        await conn.execute(
+          `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, ref_id, meta, created_at)
+           VALUES (?, ?, 'redpacket_refund', ?, ?, ?, ?, ?)`,
+          [genId("tx_"), rp.sender_id, refund, after, rp.id, `redpacket:${rp.id}`, now],
+        );
+      }
+      await conn.execute("UPDATE redpackets SET refunded_amount = ?, remaining_count = 0 WHERE id = ?", [
+        refund,
+        rp.id,
+      ]);
+      return refund;
+    });
+  }
+
+  /** 定时清理：把已过期且还有剩余的红包逐个退回（单条失败不影响其余，下一轮重试） */
+  async sweepExpired(now = Date.now()): Promise<{ checked: number; refunded: number }> {
+    const rows = await q<{ id: string }>(
+      "SELECT id FROM redpackets WHERE expires_at < ? AND remaining_count > 0 AND refunded_amount = 0 LIMIT 200",
+      [now],
+    );
+    let coins = 0;
+    for (const r of rows) {
+      try {
+        coins += await this.refundExpired(r.id);
+      } catch (e) {
+        this.logger.warn(`[redpacket:${r.id}] 过期退回失败: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { checked: rows.length, refunded: coins };
+  }
+
+  onModuleInit(): void {
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpired().catch((e) =>
+        this.logger.warn(`红包过期清理失败: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    }, 5 * 60_000);
+    this.sweepTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+  }
+
   async list(roomId: string) {
     const now = Date.now();
     // 只取最新 50 个 ID（Redis zset 仅作索引），详情一律以 MySQL 为准
@@ -253,21 +335,35 @@ export class RedpacketService {
     const placeholders = ids.map(() => "?").join(",");
     const rows = await q<RedpacketRow & { claimed_count: string | number }>(
       `SELECT r.id, r.room_id, r.sender_id, r.total, r.count, r.mode, r.remaining_count, r.created_at, r.expires_at,
+              r.refunded_amount,
               (SELECT COUNT(*) FROM redpacket_claims c WHERE c.redpacket_id = r.id) AS claimed_count
          FROM redpackets r
         WHERE r.id IN (${placeholders})
         ORDER BY r.created_at DESC`,
       ids,
     );
+    // 有人打开红包面板时顺手把过期未领完的退回（不等 5 分钟一轮的定时清理）
+    for (const r of rows) {
+      if (Number(r.expires_at) < now && Number(r.remaining_count) > 0 && Number(r.refunded_amount ?? 0) === 0) {
+        const refundedCoins = await this.refundExpired(r.id).catch((e) => {
+          this.logger.warn(`[redpacket:${r.id}] 过期退回失败: ${e instanceof Error ? e.message : String(e)}`);
+          return 0;
+        });
+        if (refundedCoins > 0) {
+          r.refunded_amount = refundedCoins;
+          r.remaining_count = 0;
+        }
+      }
+    }
     const out: Array<Record<string, unknown>> = [];
     for (const r of rows) {
       if (!r?.id) continue;
       const total = Number(r.total);
       const count = Number(r.count);
       const claimed = Number(r.claimed_count);
-      const remainingCount = Number(r.remaining_count);
-      // 已领金额 = total - 剩余份数对应金额；展示层只需要 claimed 数量
-      void total;
+      // 退回后剩余份数已清零：是否「抢光」要看实际领取数，而不是剩余份数
+      const refunded = Number(r.refunded_amount ?? 0) > 0;
+      const remainingCount = refunded ? count - claimed : Number(r.remaining_count);
       out.push({
         id: r.id,
         roomId: r.room_id,
@@ -280,6 +376,8 @@ export class RedpacketService {
         claimed,
         expired: Number(r.expires_at) < now,
         empty: remainingCount <= 0,
+        /** 未领完的部分已退回发送方 */
+        refunded,
       });
     }
     return out;

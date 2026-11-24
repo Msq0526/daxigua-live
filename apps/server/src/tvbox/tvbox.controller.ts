@@ -3,7 +3,7 @@ import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
-import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { AuthGuard, RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { BizException } from "../common/errors";
 import { config } from "../config/config";
 import {
@@ -126,7 +126,8 @@ export class TvboxController {
 
   /** 摄入订阅源：服务端拉取解析 → 每条频道预检（不可达跳过）→ 建房+绑标签 */
   @Post("subs")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   async ingestSub(
     @Req() req: AuthedRequest,
     @Body() body: { name: string; subUrl: string; tagIds?: string[] },
@@ -149,7 +150,8 @@ export class TvboxController {
 
   /** 订阅列表 */
   @Get("subs")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.read")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   listSubs() {
     return this.tvbox.listSubs();
   }
@@ -165,7 +167,8 @@ export class TvboxController {
    * 解析存活源后走与 POST /subs 相同的导入管道（预检 5s/并发 8 → 去重 → 建房+绑标签）。
    */
   @Post("import-json")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 4 }, { name: "results", maxCount: 1 }], { limits: JSON_IMPORT_LIMITS }))
   async importJson(
     @Req() req: AuthedRequest,
@@ -209,7 +212,8 @@ export class TvboxController {
    * 管道复用与 POST /subs 相同（skipProbe 跳过重复预检 → 去重 → 建房+绑标签）。
    */
   @Post("import-txt")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   @UseInterceptors(FileFieldsInterceptor([{ name: "file", maxCount: 4 }], { limits: TXT_IMPORT_LIMITS }))
   async importTxt(
     @Req() req: AuthedRequest,
@@ -243,7 +247,8 @@ export class TvboxController {
 
   /** 删除订阅：连同其生成的 redirect 房间一起删 */
   @Delete("subs")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   async deleteSub(@Req() req: AuthedRequest, @Body() body: { id: string }) {
     const id = (body?.id ?? "").trim();
     if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
@@ -257,7 +262,8 @@ export class TvboxController {
 
   /** 批量删除订阅（勾选多条一次删）：body {ids:[]}，级联删各自生成的频道房，审计一条 */
   @Delete("subs/batch")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   async deleteSubsBatch(@Req() req: AuthedRequest, @Body() body: { ids: string[] }) {
     const ids = Array.isArray(body?.ids) ? body.ids : [];
     const r = await this.tvbox.deleteSubsBatch(ids);

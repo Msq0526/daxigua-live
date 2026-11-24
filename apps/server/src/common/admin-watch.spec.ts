@@ -72,14 +72,17 @@ vi.mock("../common/level-store", () => levelMock);
 
 const userStore = vi.hoisted(() => ({
   getUserById: vi.fn(async (userId: string) => ({ id: userId, name: `名-${userId}`, username: userId })),
+  // 网关握手用会话快照校验登录态：这里恒为「有效且未吊销」
+  getSessionGuard: vi.fn(async () => ({ tokenVersion: 0, banned: false, disabled: false })),
 }));
 
 vi.mock("../common/user-store", () => userStore);
 
-const eventBusMock = vi.hoisted(() => ({ emit: vi.fn() }));
+const eventBusMock = vi.hoisted(() => ({ emit: vi.fn(), on: vi.fn() }));
 
 vi.mock("../common/event-bus", () => ({
   EVT: { ROOM_ENTRY: "room.entry", ROOM_STATUS: "room.status" },
+  INTERNAL_EVENTS: { SESSIONS_REVOKED: "internal:sessions.revoked" },
   eventBus: eventBusMock,
   publishEvent: eventBusMock.emit,
 }));

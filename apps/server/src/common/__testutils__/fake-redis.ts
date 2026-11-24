@@ -7,6 +7,7 @@ export class FakeRedis {
   private hashes = new Map<string, Map<string, string>>();
   private sets = new Map<string, Set<string>>();
   private zsets = new Map<string, Map<string, number>>();
+  private lists = new Map<string, string[]>();
   private strings = new Map<string, string>();
   /** 往返计数：直接命令与每次 pipeline exec 各计一次 */
   roundTrips = 0;
@@ -21,6 +22,10 @@ export class FakeRedis {
   seedZset(key: string, entries: Array<[string, number]>): void {
     this.zsets.set(key, new Map(entries));
   }
+  /** 按列表顺序播种（索引 0 是表头，与 Redis LPUSH 后 LRANGE 0 -1 的读法一致） */
+  seedList(key: string, items: string[]): void {
+    this.lists.set(key, [...items]);
+  }
 
   // —— 命令实现（内部执行，供直接调用与 pipeline 复用）——
   private _hgetall(key: string): Record<string, string> {
@@ -32,6 +37,16 @@ export class FakeRedis {
   }
   private _smembers(key: string): string[] {
     return [...(this.sets.get(key) ?? [])];
+  }
+  private _sismember(key: string, member: string): 0 | 1 {
+    return this.sets.get(key)?.has(member) ? 1 : 0;
+  }
+  private _lrange(key: string, start: number, stop: number): string[] {
+    const list = this.lists.get(key) ?? [];
+    const len = list.length;
+    const from = start < 0 ? Math.max(0, len + start) : Math.min(start, len);
+    const to = stop < 0 ? len + stop : Math.min(stop, len - 1);
+    return to >= from ? list.slice(from, to + 1) : [];
   }
   private _zrangebyscore(key: string, min: number, max: number, limit?: number): string[] {
     const z = this.zsets.get(key);
@@ -75,6 +90,14 @@ export class FakeRedis {
   async smembers(key: string): Promise<string[]> {
     this.roundTrips++;
     return this._smembers(key);
+  }
+  async sismember(key: string, member: string): Promise<0 | 1> {
+    this.roundTrips++;
+    return this._sismember(key, member);
+  }
+  async lrange(key: string, start: number, stop: number): Promise<string[]> {
+    this.roundTrips++;
+    return this._lrange(key, start, stop);
   }
   async zrangebyscore(key: string, min: string | number, max: string | number, ..._rest: unknown[]): Promise<string[]> {
     this.roundTrips++;

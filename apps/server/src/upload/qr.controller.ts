@@ -17,7 +17,7 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { config } from "../config/config";
-import { RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { QrService, type QrChannel } from "./qr.service";
 
 function isChannel(v: unknown): v is QrChannel {
@@ -43,7 +43,8 @@ export class QrController {
 
   /** 管理端：上传新收款码（multipart field=file，body.channel=alipay|wechat），自动设为 active */
   @Post("admin/qr/upload")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   @UseInterceptors(FileInterceptor("file", { limits: MULTER_LIMITS }))
   upload(
     @Body("channel") channel: string,
@@ -56,28 +57,32 @@ export class QrController {
 
   /** 管理端：历史图列表（新 -> 旧，含 active 标记与 URL） */
   @Get("admin/qr/list")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   list(@Query("channel") channel?: string): Promise<unknown> {
     return this.qr.list(isChannel(channel) ? channel : undefined);
   }
 
   /** 管理端：切换当前使用的收款码 */
   @Post("admin/qr/activate")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   activate(@Body("id") id: string, @Req() req: AuthedRequest): Promise<void> {
     return this.qr.activate(id, req.user!.sub, "manual");
   }
 
   /** 管理端：删除历史图（active 的拒绝） */
   @Delete("admin/qr/:id")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   remove(@Param("id") id: string, @Req() req: AuthedRequest): Promise<void> {
     return this.qr.remove(id, req.user!.sub);
   }
 
   /** 管理端：手动健康检查（前端「检测当前收款码」按钮） */
   @Post("admin/qr/health-check")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   async healthCheck(@Body("channel") channel: string): Promise<unknown> {
     if (!isChannel(channel)) throw new BadRequestException("channel 必须是 alipay 或 wechat");
     return this.qr.healthCheck(channel, `http://127.0.0.1:${config.port}`);
@@ -91,7 +96,8 @@ export class QrController {
 
   /** 管理端：上传/替换客服二维码（multipart field=file），存 uploads/qr/cs_qr.png */
   @Post("admin/cs-qr/upload")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("system.qr")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   @UseInterceptors(FileInterceptor("file", { limits: MULTER_LIMITS }))
   uploadCsQr(
     @UploadedFile() file: { mimetype: string; size: number; buffer: Buffer } | undefined,

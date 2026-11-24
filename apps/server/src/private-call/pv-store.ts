@@ -17,6 +17,10 @@ export interface PrivateCall {
   expiresAt?: number;
   endedAt?: number;
   endedBy?: string;
+  /** 费用是否走资金托管（升级前创建的存量记录为 false，沿用旧的「反向转账退款」） */
+  escrowed: boolean;
+  /** 申请时的房主（履约后的结算对象）；房间之后被删除也能正确结算 */
+  ownerId?: string;
 }
 
 interface Row {
@@ -32,6 +36,8 @@ interface Row {
   expires_at: number | string | null;
   ended_at: number | string | null;
   ended_by: string | null;
+  escrowed: number | string | null;
+  owner_id: string | null;
 }
 
 function num(v: number | string | null | undefined): number | undefined {
@@ -45,19 +51,23 @@ function toCall(r: Row): PrivateCall {
     roomId: r.room_id,
     userId: r.user_id,
     userName: r.user_name ?? "",
-    minutes: r.minutes,
-    priceCoins: r.price_coins,
+    // BIGINT 列 mysql2 返回字符串；资金函数要求整数金额，这里统一转成数字
+    // （实测踩过：priceCoins 是 "66" 时托管校验不过，退款 / 结算全部失败）
+    minutes: Number(r.minutes),
+    priceCoins: Number(r.price_coins),
     status: r.status,
     createdAt: Number(r.created_at),
     approvedAt: num(r.approved_at),
     expiresAt: num(r.expires_at),
     endedAt: num(r.ended_at),
     endedBy: r.ended_by ?? undefined,
+    escrowed: Number(r.escrowed ?? 0) === 1,
+    ownerId: r.owner_id ?? undefined,
   };
 }
 
 const COLS = `id, room_id, user_id, user_name, minutes, price_coins, status,
-              created_at, approved_at, expires_at, ended_at, ended_by`;
+              created_at, approved_at, expires_at, ended_at, ended_by, escrowed, owner_id`;
 
 export async function createPrivateCall(input: {
   id: string;
@@ -66,11 +76,25 @@ export async function createPrivateCall(input: {
   userName: string;
   minutes: number;
   priceCoins: number;
+  escrowed?: boolean;
+  ownerId?: string;
 }): Promise<PrivateCall> {
   const now = Date.now();
   await exec(
-    `INSERT INTO private_calls (${COLS}) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL)`,
-    [input.id, input.roomId, input.userId, input.userName, input.minutes, input.priceCoins, now],
+    `INSERT INTO private_calls (id, room_id, user_id, user_name, minutes, price_coins, status,
+                                created_at, approved_at, expires_at, ended_at, ended_by, escrowed, owner_id)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, ?, ?)`,
+    [
+      input.id,
+      input.roomId,
+      input.userId,
+      input.userName,
+      input.minutes,
+      input.priceCoins,
+      now,
+      input.escrowed ? 1 : 0,
+      input.ownerId ?? null,
+    ],
   );
   const row = await q1<Row>(`SELECT ${COLS} FROM private_calls WHERE id = ?`, [input.id]);
   return toCall(row!);

@@ -68,13 +68,20 @@ patch("android/settings.gradle", ["pluginManagement {\n  " + "repositories {\n"]
 
 gp = "android/gradle.properties"
 if os.path.exists(gp):
+    import re
     s = open(gp, encoding="utf-8").read()
     add = []
     if "android.ndkVersion" not in s:
         add.append("android.ndkVersion=28.2.13676358")
-    if "reactNativeArchitectures=arm64-v8a" not in s:
-        import re
-        s = re.sub(r"reactNativeArchitectures=.*", "reactNativeArchitectures=arm64-v8a", s)
+    # 真机 arm64 + 模拟器 x86_64（只编 arm64 的话模拟器装不上）
+    if "reactNativeArchitectures=arm64-v8a,x86_64" not in s:
+        s = re.sub(r"reactNativeArchitectures=.*", "reactNativeArchitectures=arm64-v8a,x86_64", s)
+    # 关闭 R8 混淆：react-native-webrtc 引用了 Dav1dDecoder$Natives，R8 找不到该类会直接构建失败
+    # （app.json 的 expo-build-properties 里也关了一份，这里兜底 prebuild --clean 之后的旧模板）
+    if re.search(r"android\.enableMinifyInReleaseBuilds=", s):
+        s = re.sub(r"android\.enableMinifyInReleaseBuilds=.*", "android.enableMinifyInReleaseBuilds=false", s)
+    else:
+        add.append("android.enableMinifyInReleaseBuilds=false")
     if add:
         s = s.rstrip() + "\n" + "\n".join(add) + "\n"
     open(gp, "w", encoding="utf-8").write(s)

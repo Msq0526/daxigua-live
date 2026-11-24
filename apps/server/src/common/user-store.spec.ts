@@ -13,7 +13,9 @@ const db = vi.hoisted(() => ({
 
 vi.mock("./mysql", () => ({ q: db.q, q1: db.q1, exec: db.exec }));
 
-import { getUsersByIds, setUserField } from "./user-store";
+import { getUsersByIds, getSessionGuard, revokeUserSessions, setUserField } from "./user-store";
+import { invalidateCache } from "./cache";
+import { eventBus, INTERNAL_EVENTS } from "./event-bus";
 
 /** 构造 users 表原始行（snake_case，数值型 banned/muted 与 BIGINT 字符串） */
 function userRow(over: Record<string, unknown> = {}) {
@@ -96,19 +98,57 @@ describe("setUserField（字段白名单 + 布尔值转换）", () => {
     db.exec.mockResolvedValue({ affectedRows: 1 });
   });
 
-  it("banned/muted 的 \"true\"/\"false\" 转成 1/0，并写入白名单列名", async () => {
+  it("banned/muted 的 \"true\"/\"false\" 转成 1/0，并写入白名单列名；封禁会顺带吊销登录态", async () => {
     await setUserField("u_1", "banned", "true");
     await setUserField("u_1", "muted", "false");
 
-    expect(db.exec).toHaveBeenCalledTimes(2);
+    expect(db.exec).toHaveBeenCalledTimes(3);
 
     const [banSql, banParams] = db.exec.mock.calls[0];
     expect(String(banSql)).toContain("UPDATE users SET banned = ?");
     expect(banParams).toEqual([1, expect.any(Number), "u_1"]);
 
-    const [muteSql, muteParams] = db.exec.mock.calls[1];
+    // 封禁 → 令牌版本 +1：该用户已签发的全部登录态立即失效
+    const [revokeSql, revokeParams] = db.exec.mock.calls[1];
+    expect(String(revokeSql)).toContain("token_version = token_version + 1");
+    expect(revokeParams).toEqual([expect.any(Number), "u_1"]);
+
+    const [muteSql, muteParams] = db.exec.mock.calls[2];
     expect(String(muteSql)).toContain("UPDATE users SET muted = ?");
     expect(muteParams).toEqual([0, expect.any(Number), "u_1"]);
+  });
+
+  it("解封 / 禁言 / 解禁 不动登录态；禁用账号、改密码会吊销", async () => {
+    await setUserField("u_1", "banned", "false");
+    await setUserField("u_1", "muted", "true");
+    expect(db.exec).toHaveBeenCalledTimes(2);
+    expect(db.exec.mock.calls.some((c) => String(c[0]).includes("token_version"))).toBe(false);
+
+    db.exec.mockClear();
+    await setUserField("u_1", "disabled", "true");
+    expect(db.exec).toHaveBeenCalledTimes(2);
+    expect(String(db.exec.mock.calls[1][0])).toContain("token_version = token_version + 1");
+
+    db.exec.mockClear();
+    await setUserField("u_1", "passwordHash", "new-hash");
+    expect(db.exec).toHaveBeenCalledTimes(2);
+    expect(String(db.exec.mock.calls[1][0])).toContain("token_version = token_version + 1");
+  });
+
+  it("revokeUserSessions：版本 +1 并发出内部事件（网关据此断开该用户的全部长连接）", async () => {
+    const seen: unknown[] = [];
+    eventBus.once(INTERNAL_EVENTS.SESSIONS_REVOKED, (p) => seen.push(p));
+    await revokeUserSessions("u_9");
+    expect(String(db.exec.mock.calls[0][0])).toContain("token_version = token_version + 1");
+    expect(seen).toEqual([{ userId: "u_9" }]);
+  });
+
+  it("getSessionGuard：会话快照（版本 / 封禁 / 禁用），账号不存在返回 null", async () => {
+    db.q1.mockResolvedValueOnce({ token_version: "3", banned: 1, disabled: 0 } as never);
+    await expect(getSessionGuard("u_1")).resolves.toEqual({ tokenVersion: 3, banned: true, disabled: false });
+    invalidateCache();
+    db.q1.mockResolvedValueOnce(null);
+    await expect(getSessionGuard("u_ghost")).resolves.toBeNull();
   });
 
   it("拒绝白名单之外的字段（不拼进 SQL）", async () => {

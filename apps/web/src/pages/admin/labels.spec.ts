@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { auditActionLabel, formatAuditDetail } from "./audit-labels";
-import { PERMISSION_OPTIONS, permissionLabel, roleLabel } from "./permission-labels";
+import {
+  PERMISSION_OPTIONS,
+  SINGLE_KEYS,
+  hasAdminPerm,
+  permissionLabel,
+  roleLabel,
+} from "./permission-labels";
 
 /**
  * 管理后台中文化映射回归（纯函数，无 IO）：
@@ -54,10 +60,30 @@ describe("audit-labels", () => {
 });
 
 describe("permission-labels", () => {
-  it("清单覆盖后端 DEFAULT_ADMIN_PERMISSIONS 全部 9 项", () => {
-    expect(PERMISSION_OPTIONS).toHaveLength(9);
-    expect(PERMISSION_OPTIONS).toContain("system.*");
-    expect(PERMISSION_OPTIONS).toContain("audit.read");
+  it("清单覆盖后端 DEFAULT_ADMIN_PERMISSIONS 全部 9 项，且各细项都归在某个通配键下", () => {
+    for (const key of [
+      "system.*",
+      "users.*",
+      "stats.read",
+      "rooms.*",
+      "moderation.*",
+      "recordings.*",
+      "withdrawals.*",
+      "orders.read",
+      "audit.read",
+    ]) {
+      expect(PERMISSION_OPTIONS).toContain(key);
+    }
+    // 每个细项都有中文说明，且它的通配前缀也在清单里（界面上成组显示）；
+    // stats.read / audit.read 是单项权限，没有对应的通配键
+    for (const key of PERMISSION_OPTIONS) {
+      expect(permissionLabel(key)).not.toBe(key);
+      if (!key.endsWith(".*") && !SINGLE_KEYS.has(key)) {
+        const [prefix] = key.split(".");
+        expect(PERMISSION_OPTIONS).toContain(`${prefix}.*`);
+      }
+    }
+    expect(new Set(PERMISSION_OPTIONS).size).toBe(PERMISSION_OPTIONS.length);
   });
 
   it("权限点与角色中文化；未知回退原文；前缀通配回退", () => {
@@ -68,5 +94,14 @@ describe("permission-labels", () => {
     expect(permissionLabel("unknown.perm")).toBe("unknown.perm");
     expect(roleLabel("super_admin")).toBe("超级管理员");
     expect(roleLabel("custom_role")).toBe("custom_role");
+  });
+
+  it("hasAdminPerm 与后端 matchPermission 同语义：全权 / 精确 / 同前缀通配", () => {
+    expect(hasAdminPerm(["*"], "anything.here")).toBe(true);
+    expect(hasAdminPerm(["users.*"], "users.ban")).toBe(true);
+    expect(hasAdminPerm(["users.read"], "users.ban")).toBe(false);
+    expect(hasAdminPerm(["rooms.*"], "users.read")).toBe(false);
+    expect(hasAdminPerm(undefined, "users.read")).toBe(false);
+    expect(hasAdminPerm([], "users.read")).toBe(false);
   });
 });

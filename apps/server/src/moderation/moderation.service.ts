@@ -85,7 +85,15 @@ export class ModerationService {
     return { ok: true };
   }
 
-  async mutedUsers(roomId: string) {
+  private async assertCanModerate(roomId: string, actorId: string | undefined): Promise<void> {
+    if (!actorId || !(await this.requirePrivilege(roomId, actorId))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "无权限", 403);
+    }
+  }
+
+  /** 房间禁言名单：仅房主 / 房管 / 有内容治理权限的管理员 */
+  async mutedUsers(roomId: string, actorId?: string) {
+    await this.assertCanModerate(roomId, actorId);
     const raw = await redis().hgetall(`${Keys.room(roomId)}:muted:list`);
     const now = Date.now();
     // 先按过期时间过滤出仍生效的条目，再一次流水线批量取注册用户
@@ -105,7 +113,9 @@ export class ModerationService {
     });
   }
 
-  async moderationLog(roomId: string, limit = 50) {
+  /** 房间治理日志（谁禁言了谁等）：仅房主 / 房管 / 有内容治理权限的管理员 */
+  async moderationLog(roomId: string, actorId?: string, limit = 50) {
+    await this.assertCanModerate(roomId, actorId);
     const entries = await redis().lrange(Keys.roomModerationLog(roomId), 0, limit - 1);
     return entries.map((e) => {
       try {

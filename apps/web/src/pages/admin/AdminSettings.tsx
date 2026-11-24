@@ -934,8 +934,39 @@ export default function AdminSettings() {
               onChange={(e) => setConfig({ ...config, min_withdrawal: e.target.value })}
             />
           </div>
+          <div className="field">
+            <label>提现风控：充值冷静期（小时，0 = 关闭）</label>
+            <input
+              className="input"
+              value={config.withdraw_recharge_cooldown_hours ?? "0"}
+              onChange={(e) => setConfig({ ...config, withdraw_recharge_cooldown_hours: e.target.value })}
+            />
+            <p className="muted small" style={{ margin: "4px 0 0" }}>
+              最近 N 小时内充值的币不可提现，用于防范「盗刷充值后立刻提现」。
+            </p>
+          </div>
+          <div className="field">
+            <label>提现风控：24 小时提现上限（西瓜币，0 = 不限制）</label>
+            <input
+              className="input"
+              value={config.withdraw_daily_limit ?? "0"}
+              onChange={(e) => setConfig({ ...config, withdraw_daily_limit: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label>管理员单次余额调整上限（西瓜币）</label>
+            <input
+              className="input"
+              value={config.admin_balance_adjust_max ?? "100000"}
+              onChange={(e) => setConfig({ ...config, admin_balance_adjust_max: e.target.value })}
+            />
+            <p className="muted small" style={{ margin: "4px 0 0" }}>
+              单次后台调整余额的绝对值上限；调整 1000 币及以上必须填写原因。受限管理员不能给自己加币。
+            </p>
+          </div>
           <p className="muted small" style={{ margin: "4px 0 12px" }}>
-            充值比例与货币名称/符号/图标已在下方「收款与货币」卡统一配置，此处不再重复展示。
+            提现金额按「充值比例」折算成人民币（币 ÷ 比例 = 元），手续费按百分比扣除；
+            比例变更不影响已提交的申请。充值比例与货币名称/符号/图标在下方「收款与货币」卡配置。
           </p>
           <button className="btn btn-primary" onClick={saveConfig}>
             保存配置

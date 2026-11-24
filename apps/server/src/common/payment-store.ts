@@ -176,14 +176,29 @@ export async function createWithdrawal(input: {
   amountFen: number;
   feeFen: number;
   netFen: number;
+  /** 冻结并提现的币数（余额、解冻、退回都按它算） */
+  coins: number;
+  /** 申请时的充值比例（1 元 = N 币） */
+  coinRate: number;
   accountInfo?: string;
 }): Promise<string> {
   const id = genId("wd_");
   const now = Date.now();
   await exec(
-    `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, status, account_info, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    [id, input.userId, input.amountFen, input.feeFen, input.netFen, input.accountInfo ?? null, now, now],
+    `INSERT INTO withdrawals (id, user_id, amount_fen, fee_fen, net_fen, coins, coin_rate, status, account_info, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    [
+      id,
+      input.userId,
+      input.amountFen,
+      input.feeFen,
+      input.netFen,
+      input.coins,
+      input.coinRate,
+      input.accountInfo ?? null,
+      now,
+      now,
+    ],
   );
   return id;
 }
@@ -195,9 +210,21 @@ export async function getWithdrawal(id: string) {
     amount_fen: string | number;
     fee_fen: string | number;
     net_fen: string | number;
+    /** 旧行为 0（迁移前按 1 币 = 1 元记账），调用方用 withdrawalCoins() 统一回退 */
+    coins: string | number | null;
+    coin_rate: string | number | null;
     status: WithdrawalStatus;
     created_at: string | number;
   }>("SELECT * FROM withdrawals WHERE id = ? LIMIT 1", [id]);
+}
+
+/**
+ * 这笔申请冻结的币数。迁移前的旧行 coins = 0：当时按 1 币 = 1 元写 amount_fen，
+ * 所以币数 = amount_fen / 100 —— 审核解冻 / 退回必须用币数，用「元」会吞掉用户的币。
+ */
+export function withdrawalCoins(wd: { coins?: string | number | null; amount_fen: string | number }): number {
+  const coins = Number(wd.coins ?? 0);
+  return coins > 0 ? coins : Math.round(Number(wd.amount_fen) / 100);
 }
 
 export async function setWithdrawalStatus(
@@ -219,6 +246,8 @@ export async function listWithdrawals(status?: WithdrawalStatus, limit = 100) {
     amount_fen: string | number;
     fee_fen: string | number;
     net_fen: string | number;
+    coins: string | number | null;
+    coin_rate: string | number | null;
     status: WithdrawalStatus;
     account_info: string | null;
     created_at: string | number;
@@ -230,9 +259,13 @@ export async function listWithdrawals(status?: WithdrawalStatus, limit = 100) {
   return rows.map((r) => ({
     id: r.id,
     userId: r.user_id,
+    /** 法币口径（元）：申请金额 / 手续费 / 实付 */
     amount: Number(r.amount_fen) / 100,
     fee: Number(r.fee_fen) / 100,
     net: Number(r.net_fen) / 100,
+    /** 币数与申请时的充值比例（后台据此核对打款金额） */
+    coins: withdrawalCoins(r),
+    coinRate: Number(r.coin_rate ?? 0),
     status: r.status,
     accountInfo: r.account_info ?? undefined,
     createdAt: Number(r.created_at),

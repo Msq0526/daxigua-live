@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
-import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { AuthGuard, RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { BizException } from "../common/errors";
 import { probePlayable } from "../rooms/room-health.service";
 import { VipService } from "../vip/vip.service";
@@ -21,9 +21,10 @@ import { listContentTagsBatch } from "../tags/tag-store";
 
 /** 管理端影视源 CRUD（管理员鉴权；url 仅管理员可见） */
 @Controller("admin/vod")
-@UseGuards(RequireAdminGuard)
+@UseGuards(RequireAdminGuard, AdminPermGuard)
 export class AdminVodController {
   @Get("list")
+  @AdminPerm("content.read")
   async list() {
     // 管理列表附 tagIds（编辑表单回显所属标签；管理端可见，前台卡片投影仍不带）
     const rows = await listVodSources();
@@ -32,6 +33,7 @@ export class AdminVodController {
   }
 
   @Post("create")
+  @AdminPerm("content.write")
   async create(@Req() req: AuthedRequest, @Body() body: VodSourceInput) {
     const input = validate(body);
     // 添加前预检（用户核心需求）：点播直链不可达 → 拒绝创建（http/https 才有探测意义，
@@ -48,6 +50,7 @@ export class AdminVodController {
   }
 
   @Put("update")
+  @AdminPerm("content.write")
   async update(
     @Req() req: AuthedRequest,
     @Body() body: Partial<VodSourceInput> & { id?: string },
@@ -59,6 +62,7 @@ export class AdminVodController {
   }
 
   @Delete("delete")
+  @AdminPerm("content.write")
   async remove(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
     const ok = await deleteVodSource(requireId(body.id));
     if (!ok) throw new BizException(ErrorCode.NOT_FOUND, "影视源不存在");

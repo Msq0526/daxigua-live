@@ -1,5 +1,7 @@
 import type { UserProfile } from "@starlive/shared";
 import { genId } from "./audit";
+import { invalidateCache, cached } from "./cache";
+import { eventBus, INTERNAL_EVENTS } from "./event-bus";
 import { q, q1, exec } from "./mysql";
 
 /**
@@ -20,6 +22,8 @@ export interface UserRecord {
   roleId?: string | null;
   isSuperAdmin?: boolean;
   createdAt?: string;
+  /** 登录令牌版本：签发 JWT 时写入，版本变化即旧 token 全部失效 */
+  tokenVersion: number;
 }
 
 interface UserRow {
@@ -37,6 +41,7 @@ interface UserRow {
   role_id: string | null;
   is_super_admin: number;
   created_at: string | number;
+  token_version?: number | string | null;
 }
 
 function rowToRecord(r: UserRow): UserRecord {
@@ -53,6 +58,7 @@ function rowToRecord(r: UserRow): UserRecord {
     roleId: r.role_id,
     isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
     createdAt: String(r.created_at),
+    tokenVersion: Number(r.token_version ?? 0),
   };
 }
 
@@ -91,6 +97,7 @@ export async function createUser(input: {
     banned: "false",
     muted: "false",
     createdAt: String(now),
+    tokenVersion: 0,
   };
 }
 
@@ -143,4 +150,58 @@ export async function setUserField(id: string, field: string, value: string): Pr
     v = value === "true" || value === "1" ? 1 : 0;
   }
   await exec(`UPDATE users SET ${column} = ?, updated_at = ? WHERE id = ?`, [v, Date.now(), id]);
+
+  // 会话快照（版本 / 封禁 / 禁用）有 3s 进程内缓存：这几个字段一变就清掉，
+  // 否则「刚解封立刻登录」会被旧的 banned 快照再拒 3 秒。
+  if (
+    field === "banned" ||
+    field === "disabled" ||
+    field === "muted" ||
+    field === "passwordHash" ||
+    field === "isSuperAdmin" ||
+    field === "roleId"
+  ) {
+    invalidateCache(`session:${id}`);
+  }
+  // 登录态吊销统一收口在写入口：封禁 / 禁用 / 任何密码变更都让该用户已有 token 立即失效。
+  // （此前 JWT 7 天内无法吊销，被封禁的账号靠旧 token 仍能送礼、抢红包、买会员）
+  // 用户自己改密的场景由调用方在吊销后给当前设备换发新 token。
+  if ((field === "banned" && v === 1) || (field === "disabled" && v === 1) || field === "passwordHash") {
+    await revokeUserSessions(id);
+  }
+}
+
+/** 会话有效性快照：令牌版本 + 封禁/禁用状态（进程内缓存 3s，吊销时主动失效） */
+export interface SessionGuard {
+  tokenVersion: number;
+  banned: boolean;
+  disabled: boolean;
+}
+
+export async function getSessionGuard(id: string): Promise<SessionGuard | null> {
+  return cached<SessionGuard | null>(`session:${id}`, 3000, async () => {
+    const row = await q1<Pick<UserRow, "token_version" | "banned" | "disabled">>(
+      "SELECT token_version, banned, disabled FROM users WHERE id = ? LIMIT 1",
+      [id],
+    );
+    if (!row) return null;
+    return {
+      tokenVersion: Number(row.token_version ?? 0),
+      banned: Number(row.banned) === 1,
+      disabled: Number(row.disabled) === 1,
+    };
+  });
+}
+
+/**
+ * 让某用户的全部登录态立即失效：令牌版本 +1（旧 JWT 的 tv 对不上即被守卫拒绝），
+ * 并断开其全部 WebSocket 连接。
+ */
+export async function revokeUserSessions(id: string): Promise<void> {
+  await exec("UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?", [
+    Date.now(),
+    id,
+  ]);
+  invalidateCache(`session:${id}`);
+  eventBus.emit(INTERNAL_EVENTS.SESSIONS_REVOKED, { userId: id });
 }

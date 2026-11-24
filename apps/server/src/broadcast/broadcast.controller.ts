@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Post, Req, UseGuards } from "@nestjs/common";
-import { RequireAdminGuard, AuthGuard, type AuthedRequest } from "../common/guards";
+import { RequireAdminGuard, AuthGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { assertRateLimit } from "../common/rate-limit";
 import { BroadcastService } from "./broadcast.service";
 
@@ -27,21 +27,24 @@ export class BroadcastController {
 
   /** 待审列表（admin） */
   @Get("pending")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("users.perms")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   pending() {
     return this.broadcast.listPending();
   }
 
   /** 全部申请（admin，含历史） */
   @Get("applications")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("users.perms")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   applications() {
     return this.broadcast.listAll(100);
   }
 
   /** 审批（admin）：approve → 授予 broadcast 权限；reject → 写拒绝原因 */
   @Post("review")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("users.perms")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   review(
     @Req() req: AuthedRequest,
     @Body() body: { id: string; approve: boolean; reason?: string },
@@ -51,14 +54,16 @@ export class BroadcastController {
 
   /** 后台权限管理小表（admin）：全部用户 + broadcast/external_source 勾选状态 */
   @Get("user-perms")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("users.perms")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   userPerms() {
     return this.broadcast.listUserPerms();
   }
 
   /** 直接授权/收回（admin only）：POST /broadcast/grant {userId, perm, grant} */
   @Post("grant")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("users.perms")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   grant(
     @Req() req: AuthedRequest,
     @Body() body: { userId: string; perm: string; grant: boolean },

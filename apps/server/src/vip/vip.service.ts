@@ -8,11 +8,8 @@ import { q, q1, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
-import { getBalance, transferCoins } from "../common/wallet-store";
+import { PLATFORM_USER_ID, getBalance, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
-
-/** 平台收款账户（VIP 开通费入账方；wallets 行按需自建） */
-const PLATFORM_USER_ID = "platform";
 
 /** 观看心跳周期（秒）：前端每 10 秒调一次，每次 UPSERT 累加 10 */
 const HEARTBEAT_SECONDS = 10;

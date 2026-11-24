@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ErrorCode } from "@starlive/shared";
 import { FakeRedis, makeRedisPipeline } from "../common/__testutils__/fake-redis";
 
 /**
@@ -84,7 +85,27 @@ describe("ModerationService 批量取用户（Redis 名单 + MySQL IN 查询）"
   });
 
   describe("mutedUsers", () => {
+    /** 禁言名单 / 治理日志只给「房主 / 房管 / 有内容治理权限的管理员」看 */
+    function mockRoom(ownerId = "u_owner") {
+      db.q1.mockImplementation(async (sql: string) =>
+        String(sql).includes("FROM rooms")
+          ? {
+              id: "r1",
+              title: "t",
+              owner_id: ownerId,
+              is_public: 1,
+              status: "active",
+              room_type: "normal",
+              banned: 0,
+              record_enabled: 0,
+              created_at: 1,
+            }
+          : null,
+      );
+    }
+
     it("过滤过期项，游客展示脱敏名，注册用户一次 IN 查询取名", async () => {
+      mockRoom();
       const now = Date.now();
       holder.r.seedHash("room:r1:muted:list", {
         u_1: "0", // 永久禁言
@@ -94,7 +115,7 @@ describe("ModerationService 批量取用户（Redis 名单 + MySQL IN 查询）"
       });
       db.q.mockResolvedValueOnce([userRow("u_1", "alice", "Alice"), userRow("u_2", "bob")]);
 
-      const out = await svc.mutedUsers("r1");
+      const out = await svc.mutedUsers("r1", "u_owner");
 
       expect(out.map((o) => o.identity).sort()).toEqual(["guest_abcd", "u_1", "u_2"]);
       expect(out.find((o) => o.identity === "u_1")).toMatchObject({ name: "Alice", expiresAt: 0 });
@@ -107,9 +128,29 @@ describe("ModerationService 批量取用户（Redis 名单 + MySQL IN 查询）"
     });
 
     it("无禁用项时返回空，不查用户", async () => {
-      const out = await svc.mutedUsers("r1");
+      mockRoom();
+      const out = await svc.mutedUsers("r1", "u_owner");
       expect(out).toEqual([]);
       expect(db.q).not.toHaveBeenCalled();
+    });
+
+    it("与房间无关的普通用户、未登录 → 403，不去查用户资料；房管可以看", async () => {
+      mockRoom();
+      await expect(svc.mutedUsers("r1", "u_stranger")).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      await expect(svc.mutedUsers("r1")).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      expect(db.q).not.toHaveBeenCalled();
+
+      holder.r.seedSet("room:r1:moderators", ["u_mod"]);
+      const out = await svc.mutedUsers("r1", "u_mod");
+      expect(out).toEqual([]);
+    });
+
+    it("治理日志（谁禁言了谁）同样只给房主 / 房管 / 治理管理员", async () => {
+      mockRoom();
+      holder.r.seedList("room:r1:moderation:log", [JSON.stringify({ action: "mute", target: "u_x" })]);
+      await expect(svc.moderationLog("r1", "u_stranger")).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      const log = await svc.moderationLog("r1", "u_owner");
+      expect(log).toEqual([{ action: "mute", target: "u_x" }]);
     });
   });
 });

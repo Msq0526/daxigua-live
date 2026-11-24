@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, Post, Put, Req, UseGuards } from "@nestj
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
-import { AuthGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { AuthGuard, RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import {
   createTag,
   deleteTag,
@@ -23,7 +23,8 @@ function validTagName(raw: unknown): string {
 
 /** 标签后台管理（admin 内容源页「🏷 标签管理」区块）：CRUD 全部管理员鉴权 */
 @Controller("admin/tags")
-@UseGuards(RequireAdminGuard)
+@UseGuards(RequireAdminGuard, AdminPermGuard)
+@AdminPerm("rooms.tags")
 export class AdminTagsController {
   /** 标签列表（附内置标记，前端据此禁用内置标签的删除/改名按钮） */
   @Get("list")

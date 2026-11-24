@@ -5,12 +5,18 @@ import { batchResultText, useSelection, type BatchResult } from "../../lib/use-s
 interface Withdrawal {
   id: string;
   userId: string;
+  /** 法币口径（元）：申请金额 / 手续费 / 实付 */
   amount: number;
   fee: number;
   net: number;
+  /** 冻结并提现的币数，以及申请时的充值比例（1 元 = N 币） */
+  coins: number;
+  coinRate: number;
   status: string;
   createdAt: number;
 }
+
+const yuan = (v: number) => `${v.toFixed(2)} 元`;
 
 const STATUS_TABS = [
   { label: "⏳ 待处理", value: "pending" },
@@ -99,7 +105,8 @@ export default function AdminWithdrawals() {
             )}
             <th>单号</th>
             <th>用户</th>
-            <th>金额</th>
+            <th>提现币数</th>
+            <th>申请金额</th>
             <th>手续费</th>
             <th>实付</th>
             <th>时间</th>
@@ -127,9 +134,17 @@ export default function AdminWithdrawals() {
               )}
               <td>{w.id}</td>
               <td>{w.userId}</td>
-              <td>{w.amount}</td>
-              <td>{w.fee}</td>
-              <td>{w.net}</td>
+              <td>{w.coins}</td>
+              <td>{yuan(w.amount)}</td>
+              <td>{yuan(w.fee)}</td>
+              <td>
+                <strong>{yuan(w.net)}</strong>
+                {w.coinRate > 0 ? (
+                  <div className="muted small" style={{ fontWeight: 400 }}>
+                    1 元 = {w.coinRate} 币
+                  </div>
+                ) : null}
+              </td>
               <td>{new Date(w.createdAt).toLocaleString()}</td>
               <td>
                 {w.status === "pending" && (

@@ -1,7 +1,7 @@
 import { Body, Controller, Post, Req, UploadedFiles, UseGuards, UseInterceptors } from "@nestjs/common";
 import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { writeAdminAuditLog } from "../common/audit";
-import { RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import {
   CONTENT_IMPORT_LIMITS,
   ContentImportService,
@@ -29,7 +29,8 @@ export class ContentImportController {
   constructor(private readonly contentImport: ContentImportService) {}
 
   @Post("import")
-  @UseGuards(RequireAdminGuard)
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
   @UseInterceptors(
     FileFieldsInterceptor([{ name: "file", maxCount: 4 }], { limits: CONTENT_IMPORT_LIMITS }),
   )

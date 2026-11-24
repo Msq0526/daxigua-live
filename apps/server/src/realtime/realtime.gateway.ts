@@ -10,8 +10,8 @@ import {
 import { createHash } from "crypto";
 import { Server, Socket } from "socket.io";
 import { config } from "../config/config";
-import { EVT, eventBus, publishEvent } from "../common/event-bus";
-import { verifyJwt } from "../common/jwt";
+import { EVT, eventBus, INTERNAL_EVENTS, publishEvent } from "../common/event-bus";
+import { verifySessionToken } from "../common/guards";
 import { buildEntryEffect } from "../common/level-store";
 import { getRoom } from "../common/room-store";
 import { getUserById } from "../common/user-store";
@@ -35,7 +35,7 @@ function hashPassword(pwd: string): string {
 async function resolveUserId(client: Socket): Promise<string | undefined> {
   const authToken = (client.handshake.auth as { token?: string } | undefined)?.token;
   if (authToken) {
-    const payload = await verifyJwt(authToken);
+    const payload = await verifySessionToken(authToken);
     return payload?.sub;
   }
 
@@ -43,7 +43,7 @@ async function resolveUserId(client: Socket): Promise<string | undefined> {
   if (authHeader) {
     const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     if (m) {
-      const payload = await verifyJwt(m[1].trim());
+      const payload = await verifySessionToken(m[1].trim());
       return payload?.sub;
     }
   }
@@ -56,7 +56,7 @@ async function resolveUserId(client: Socket): Promise<string | undefined> {
     const name = part.slice(0, idx).trim();
     if (name !== config.sessionCookie) continue;
     const token = decodeURIComponent(part.slice(idx + 1).trim());
-    const payload = await verifyJwt(token);
+    const payload = await verifySessionToken(token);
     return payload?.sub;
   }
   return undefined;
@@ -88,14 +88,36 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     eventBus.on(EVT.SYSTEM_RELOAD, (payload) => {
       this.server.emit(EVT.SYSTEM_RELOAD, payload);
     });
+    // 登录态吊销（封禁 / 禁用 / 重置密码 / 改密）：立即断开该用户的全部长连接，
+    // 否则被封禁的账号在断线重连前仍能靠已有连接收弹幕、继续挂在房间里。
+    eventBus.on(INTERNAL_EVENTS.SESSIONS_REVOKED, (payload: { userId?: string }) => {
+      if (payload?.userId) void this.disconnectUser(payload.userId);
+    });
   }
 
   handleConnection(client: Socket): void {
-    void client;
+    // 握手时就记录归属用户：未进房间的连接在登录态被吊销时也要能被找到并断开
+    void resolveUserId(client)
+      .then((userId) => {
+        client.data.userId = userId;
+      })
+      .catch(() => undefined);
   }
 
   handleDisconnect(client: Socket): void {
     void client;
+  }
+
+  /** 断开某用户的全部 WebSocket 连接（仅在登录态吊销这类低频事件上触发） */
+  private async disconnectUser(userId: string): Promise<void> {
+    try {
+      const sockets = await this.server.fetchSockets();
+      for (const s of sockets) {
+        if ((s.data as { userId?: string } | undefined)?.userId === userId) s.disconnect(true);
+      }
+    } catch {
+      /* 取不到 socket 列表时静默：HTTP 侧已拒绝，长连接会在下次重连握手时被拒 */
+    }
   }
 
   @SubscribeMessage(WS_EVENTS.JOIN_ROOM)

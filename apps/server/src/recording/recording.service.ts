@@ -13,7 +13,25 @@ const DEFAULT_SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
 export class RecordingService {
   constructor(private readonly stream: StreamService) {}
 
-  async list(roomId: string): Promise<RecordingAsset[]> {
+  /**
+   * 谁能看某个房间的录播：房主，或持有 recordings.* 权限的管理员（超管恒可）。
+   * 对外分享只能走「分享链接」那条路（share-create 生成随机 token），不能凭 roomId 直接列目录 / 取下载地址。
+   */
+  private async assertCanView(roomId: string, userId: string | undefined): Promise<void> {
+    if (!userId) throw new BizException(ErrorCode.UNAUTHORIZED, "请先登录", 401);
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    if (room.ownerId === userId) return;
+    const { resolveAdmin } = await import("../common/admin");
+    const { matchPermission } = await import("../common/permissions");
+    const a = await resolveAdmin(userId).catch(() => null);
+    if (a?.isSuperAdmin || (a && matchPermission("recordings.read", a.permissions))) return;
+    throw new BizException(ErrorCode.FORBIDDEN, "无权限查看该房间的录播", 403);
+  }
+
+  /** 房间的录播列表（仅房主 / 有录播权限的管理员；此前完全公开，凭 roomId 即可列出并拿到下载地址） */
+  async list(roomId: string, userId?: string): Promise<RecordingAsset[]> {
+    await this.assertCanView(roomId, userId);
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
 
@@ -47,9 +65,20 @@ export class RecordingService {
     ].sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  async download(recordingId: string): Promise<{ url: string }> {
+  /**
+   * 录播下载地址（仅房主 / 有录播权限的管理员；其他人只能通过分享链接取）。
+   * 没权限时同样返回「录播不存在」——不对外泄露某个录播 id 是否真实存在。
+   */
+  async download(recordingId: string, userId?: string): Promise<{ url: string }> {
+    if (!userId) throw new BizException(ErrorCode.UNAUTHORIZED, "请先登录", 401);
     const raw = await redis().hgetall(Keys.recording(recordingId));
-    if (!raw || !raw.id) throw new BizException(ErrorCode.NOT_FOUND, "录播不存在");
+    const missing = new BizException(ErrorCode.NOT_FOUND, "录播不存在");
+    if (!raw || !raw.id) throw missing;
+    try {
+      await this.assertCanView(raw.roomId, userId);
+    } catch {
+      throw missing;
+    }
     return { url: raw.downloadUrl ?? "" };
   }
 
@@ -60,8 +89,9 @@ export class RecordingService {
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
     if (room.ownerId !== userId) {
       const { resolveAdmin } = await import("../common/admin");
+      const { matchPermission } = await import("../common/permissions");
       const a = await resolveAdmin(userId);
-      if (!a.isSuperAdmin && !a.permissions.includes("recordings.*")) {
+      if (!a.isSuperAdmin && !matchPermission("recordings.write", a.permissions)) {
         throw new BizException(ErrorCode.FORBIDDEN, "无权限", 403);
       }
     }

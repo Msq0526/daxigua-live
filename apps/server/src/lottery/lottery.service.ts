@@ -107,9 +107,9 @@ export class LotteryService {
 
     // 付费发起：扣房主费用（第 4 次起），无收入（平台运营抽奖成本）
     if (charged > 0) {
-      const { transferCoins } = await import("../common/wallet-store");
-      // 扣费到平台（owner 自掏腰包，不走房主收入）——用 transferCoins 到系统账户
-      await transferCoins(input.ownerId, "u_platform", charged, "lottery_fee", "lottery_income", id);
+      const { PLATFORM_USER_ID, transferCoins } = await import("../common/wallet-store");
+      // 扣费到平台账户（owner 自掏腰包，不走房主收入）
+      await transferCoins(input.ownerId, PLATFORM_USER_ID, charged, "lottery_fee", "lottery_income", id);
     }
 
     publishEvent(EVT.LOTTERY_STARTED, { id, roomId: input.roomId, title: lottery.title, winnerCount, prize, free, ts: now });
@@ -210,8 +210,11 @@ export class LotteryService {
     };
   }
 
-  async history(roomId: string, limit = 20) {
-    const ids = await redis().lrange(Keys.roomLotteries(roomId), 0, limit - 1);
+  /** 历史抽奖列表；viewerId 是房主时才附带中奖者的用户 ID，其他人只看到昵称 */
+  async history(roomId: string, viewerId?: string) {
+    const room = await getRoom(roomId).catch(() => null);
+    const isOwner = !!viewerId && room?.ownerId === viewerId;
+    const ids = await redis().lrange(Keys.roomLotteries(roomId), 0, 19);
     if (ids.length === 0) return [];
     const rows = await redisPipeline<Record<string, string>>((p) => {
       for (const id of ids) p.hgetall(Keys.lottery(id));
@@ -222,7 +225,8 @@ export class LotteryService {
         id: r.id,
         title: r.title,
         winnerCount: Number(r.winnerCount),
-        winners: r.winners ? JSON.parse(r.winners) : [],
+        winnerNames: r.winnerNames ? (JSON.parse(r.winnerNames) as string[]) : [],
+        ...(isOwner ? { winners: r.winners ? (JSON.parse(r.winners) as string[]) : [] } : {}),
         endsAt: Number(r.endsAt),
       }));
   }

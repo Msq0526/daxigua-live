@@ -43,14 +43,17 @@ export class ModerationController {
     return this.moderation.unmute(body.roomId, req.user!.sub, body.identity);
   }
 
+  /** 房间禁言名单 / 治理日志：仅房主、房管、有内容治理权限的管理员可见（此前无鉴权，谁都能拉） */
   @Get("room-muted-users")
-  mutedUsers(@Query("roomId") roomId: string) {
-    return this.moderation.mutedUsers(roomId);
+  @UseGuards(AuthGuard)
+  mutedUsers(@Req() req: AuthedRequest, @Query("roomId") roomId: string) {
+    return this.moderation.mutedUsers(roomId, req.user!.sub);
   }
 
   @Get("room-moderation-log")
-  moderationLog(@Query("roomId") roomId: string) {
-    return this.moderation.moderationLog(roomId);
+  @UseGuards(AuthGuard)
+  moderationLog(@Req() req: AuthedRequest, @Query("roomId") roomId: string) {
+    return this.moderation.moderationLog(roomId, req.user!.sub);
   }
 
   @Post("report-create")
