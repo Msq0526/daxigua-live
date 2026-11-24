@@ -61,6 +61,22 @@ vi.mock("../common/event-bus", () => {
   };
 });
 
+// 管理员判定按真实形态 mock：resolveAdmin 对非管理员返回 { permissions: [] } 对象（不是 null），
+// isAdminUser 由真实的 hasAdminAccess 推导——旧实现 `if (!admin)` 在这个形态下放行任何登录用户
+vi.mock("../common/admin", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../common/admin")>();
+  const ctxOf = (userId: string) =>
+    userId === "u_admin"
+      ? { isSuperAdmin: false, permissions: ["rooms.*"] }
+      : { isSuperAdmin: false, permissions: [] as string[] };
+  return {
+    ...actual,
+    resolveAdmin: vi.fn(async (userId: string) => ctxOf(userId)),
+    isAdminUser: vi.fn(async (userId: string) => actual.hasAdminAccess(ctxOf(userId))),
+  };
+});
+
+import { ErrorCode } from "@starlive/shared";
 import type { ChildProcessWithoutNullStreams } from "child_process";
 import { EventEmitter } from "events";
 import { config } from "../config/config";
@@ -85,6 +101,26 @@ function fakeProc() {
   (proc as unknown as { kill: unknown }).kill = vi.fn();
   return { proc, stderr };
 }
+
+describe("MixService.requireOwnerOrAdmin（房主或管理员）", () => {
+  it("无关用户 → 403「只有房主可以操作」", async () => {
+    const svc = new MixService();
+    await expect(svc.requireOwnerOrAdmin("room_1", "u_rando")).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+      message: "只有房主可以操作",
+    });
+  });
+
+  it("房主与（非超管的）管理员放行；房间不存在 → 404", async () => {
+    const svc = new MixService();
+    await expect(svc.requireOwnerOrAdmin("room_1", "owner_1")).resolves.toBeUndefined();
+    await expect(svc.requireOwnerOrAdmin("room_1", "u_admin")).resolves.toBeUndefined();
+    roomStore.getRoom.mockResolvedValueOnce(null);
+    await expect(svc.requireOwnerOrAdmin("room_x", "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+    });
+  });
+});
 
 describe("mix 布局算法", () => {
   it("computeMixCells：1 个连麦在右下角（480x270）", () => {

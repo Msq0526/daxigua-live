@@ -241,9 +241,8 @@ export class MixService implements OnModuleInit, OnModuleDestroy {
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
     if (room.ownerId === actorId) return;
-    const { resolveAdmin } = await import("../common/admin");
-    const admin = await resolveAdmin(actorId).catch(() => null);
-    if (!admin) throw new BizException(ErrorCode.FORBIDDEN, "只有房主可以操作");
+    const { isAdminUser } = await import("../common/admin");
+    if (!(await isAdminUser(actorId))) throw new BizException(ErrorCode.FORBIDDEN, "只有房主可以操作");
   }
 
   /* ---------------- 内部 ---------------- */

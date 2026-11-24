@@ -311,9 +311,8 @@ export class MicService {
 
   private async isOwnerOrAdmin(ownerId: string, actorId: string): Promise<boolean> {
     if (ownerId === actorId) return true;
-    const { resolveAdmin } = await import("../common/admin");
-    const admin = await resolveAdmin(actorId).catch(() => null);
-    return Boolean(admin);
+    const { isAdminUser } = await import("../common/admin");
+    return isAdminUser(actorId);
   }
 
   private async assertOwnerOrAdmin(ownerId: string, actorId: string): Promise<void> {

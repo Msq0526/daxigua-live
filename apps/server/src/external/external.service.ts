@@ -943,8 +943,9 @@ export class ExternalService implements OnModuleInit {
 
   private async requireOwnerOrAdmin(createdBy: string | null, actorId: string): Promise<void> {
     if (createdBy === actorId) return;
-    const { resolveAdmin } = await import("../common/admin");
-    const admin = await resolveAdmin(actorId).catch(() => null);
-    if (!admin) throw new BizException(ErrorCode.FORBIDDEN, "只有创建者或管理员可以操作", 403);
+    const { isAdminUser } = await import("../common/admin");
+    if (!(await isAdminUser(actorId))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "只有创建者或管理员可以操作", 403);
+    }
   }
 }

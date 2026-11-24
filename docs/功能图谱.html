@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>大西瓜直播 · 功能图谱与权限分化</title>
+<style>
+  :root { --bg:#0b0d12; --card:#141821; --line:#262c38; --fg:#e8ecf3; --dim:#8b94a7; --acc:#3b82f6; --ok:#22c55e; --no:#ef4444; --warn:#f59e0b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font: 14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 28px 40px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 34px 0 12px; padding-left: 10px; border-left: 4px solid var(--acc); }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 4px; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  /* 身份层级 */
+  .tiers { display:grid; grid-template-columns: repeat(4,1fr); gap: 12px; }
+  .tier { background:#0f131b; border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .tier b { display:block; font-size:15px; margin-bottom:4px; }
+  .tier small { color:var(--dim); display:block; font-size:12px; }
+  .tag { display:inline-block; font-size:11px; padding:1px 8px; border-radius:999px; margin:2px 4px 2px 0; background:#1d2635; color:#a9c4f5; }
+  .arrow { text-align:center; color:var(--dim); font-size:12px; margin:10px 0; }
+  /* 矩阵表 */
+  table { width:100%; border-collapse: collapse; font-size: 13px; }
+  th, td { border:1px solid var(--line); padding: 7px 10px; text-align:center; vertical-align: middle; }
+  th { background:#10151d; font-weight: 600; }
+  td:first-child, th:first-child { text-align:left; }
+  .y { color: var(--ok); font-weight: 700; } .n { color: var(--no); font-weight: 700; } .c { color: var(--warn); }
+  .note { font-size: 12px; color: var(--dim); text-align:left; }
+  tr.sep td { background:#10151d; text-align:left; font-weight:600; color:#c7d2e3; }
+  /* 鉴权分布 */
+  .guards { display:grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .guard { border:1px solid var(--line); border-radius:10px; padding:14px; background:#0f131b; }
+  .guard .num { font-size: 30px; font-weight: 800; }
+  .guard .lbl { font-size: 13px; font-weight: 600; }
+  .guard small { color: var(--dim); font-size: 12px; display:block; margin-top:4px; }
+  .bar { height: 10px; border-radius: 5px; background: #1b2130; overflow:hidden; display:flex; margin: 14px 0 6px; }
+  .bar span { height:100%; }
+  /* 模块树 */
+  .mods { display:grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .mod { background:#0f131b; border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .mod b { display:block; margin-bottom:6px; font-size: 14px; }
+  .mod ul { margin:0; padding-left: 18px; color:#c3cbd8; font-size:12.5px; }
+  .mod li { margin: 3px 0; }
+  .legend { font-size: 12px; color: var(--dim); margin: 8px 0 12px; line-height: 1.9; }
+  code { background:#1b2130; padding:1px 6px; border-radius:5px; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>大西瓜直播 · 功能图谱与权限分化</h1>
+  <div class="sub">基于 2026-11-24 代码审计整理 · 220 条路由 / 30 个控制器 · 每一格均对照服务端代码核实 · 标注「⚠」处为审计发现的权限缺口</div>
+
+  <h2>一、身份层级（由低到高，可叠加）</h2>
+  <div class="tiers">
+    <div class="tier"><b>游客</b><small>未登录，可看公开内容</small><span class="tag">试看 180s ⚠ 仅客户端执行</span><span class="tag">可发弹幕(带游客ID)</span></div>
+    <div class="tier"><b>注册用户</b><small>用户名 + 邮箱验证码注册，密码至少 6 位</small><span class="tag">充值 / 提现</span><span class="tag">送礼 / 红包 / 抽奖</span><span class="tag">试看 180s（粘性，重进不重置）</span></div>
+    <div class="tier"><b>VIP 会员</b><small>五档：1/3/7/30 天 + 永久（后台定价）</small><span class="tag">全站直播免试看</span><span class="tag">点播可看</span><span class="tag">付费房不豁免</span></div>
+    <div class="tier"><b>充值等级 VIP1~10</b><small>按累计充值定级（只升不降）；徽标归属自然月，当月充值达标才亮</small><span class="tag">徽章 / 进场特效</span><span class="tag">每月免费连麦次数</span></div>
+    <div class="tier"><b>直播权限 broadcast</b><small>申请 → 管理员审批 → 授权</small><span class="tag">建房 / 开播</span><span class="tag">成为房主</span></div>
+    <div class="tier"><b>房主</b><small>房间的 owner</small><span class="tag">连麦/私密通话审批</span><span class="tag">发起抽奖 / 付费房开关</span><span class="tag">任命房管</span></div>
+    <div class="tier"><b>房管</b><small>由房主任命（按房间）</small><span class="tag">禁言 / 解禁</span><span class="tag">免试看 / 免票</span></div>
+    <div class="tier"><b>源管理权限 external_source</b><small>管理员授予</small><span class="tag">添加免费直播源</span><span class="tag">管理自己添加的源</span></div>
+    <div class="tier"><b>管理员（受限）</b><small>拥有任意一个后台权限键</small><span class="tag">69 条管理类接口</span><span class="tag" style="background:#4a1d1d;color:#fca5a5">⚠ 后台 55 条路由不看具体权限键</span></div>
+    <div class="tier"><b>超级管理员</b><small>全部后台接口 85 条</small><span class="tag">用户/角色/支付配置</span><span class="tag">私密通话监看 / 挂断</span><span class="tag">送礼 / 发红包被服务端拒绝</span></div>
+  </div>
+
+  <h2>二、房间类型 × 身份：能做什么</h2>
+  <div class="card">
+    <table>
+      <tr><th>行为</th><th>游客</th><th>注册用户</th><th>VIP</th><th>房主</th><th>房管</th><th>管理员</th><th>超管</th></tr>
+      <tr class="sep"><td colspan="8">普通开播房（平台主播，room_type = normal）</td></tr>
+      <tr><td>观看</td><td class="c">试看 180s</td><td class="c">试看 180s</td><td class="y">完整</td><td class="y">完整</td><td class="y">完整</td><td class="y">完整*</td><td class="y">完整</td></tr>
+      <tr><td>发弹幕</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td></tr>
+      <tr><td>刷礼物</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="n">服务端拒绝</td></tr>
+      <tr><td>抢红包 / 参与抽奖</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td></tr>
+      <tr><td>发红包</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="n">服务端拒绝</td></tr>
+      <tr><td>发起抽奖</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="y">仅房主</td><td class="n">否</td><td class="n">否</td><td class="n">否</td></tr>
+      <tr><td>申请连麦（付费）</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="c">可（界面隐藏）</td></tr>
+      <tr><td>审批连麦 / 拒绝 / 踢下麦</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="y">可</td><td class="n">否</td><td class="y">可</td><td class="y">可</td></tr>
+      <tr><td>发起私密通话（付费）</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="y">可</td></tr>
+      <tr><td>审批私密通话（接通 / 拒绝）</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="y">可</td><td class="n">否</td><td class="n">否</td><td class="y">可</td></tr>
+      <tr><td>挂断私密通话</td><td class="n">否</td><td class="c">仅发起者</td><td class="c">仅发起者</td><td class="y">可</td><td class="n">否</td><td class="n">否</td><td class="y">可</td></tr>
+      <tr><td>监看私密通话画面</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="y">可</td><td class="y">可</td></tr>
+      <tr><td>禁言 / 解禁 / 任命房管</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="c">持 moderation.*</td><td class="y">可</td></tr>
+      <tr class="sep"><td colspan="8">推拉流导入频道（聚合站 / IPTV / 订阅源，room_type = redirect）—— 房主是导入它的管理员账号</td></tr>
+      <tr><td>观看</td><td class="c">试看 180s</td><td class="c">试看 180s</td><td class="y">完整</td><td class="y">完整</td><td class="y">完整</td><td class="y">完整</td><td class="y">完整</td></tr>
+      <tr><td>发弹幕</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td></tr>
+      <tr><td>刷礼物</td><td class="n">否</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="y">可</td><td class="n">服务端拒绝</td></tr>
+      <tr><td>连麦 / 私密通话 / 抽奖 / 付费房</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td><td class="n">否</td></tr>
+      <tr class="sep"><td colspan="8">其他限制（叠加在上面之上）</td></tr>
+      <tr><td>付费房（isPaid）</td><td colspan="7" class="note">非会员按分钟扣币，VIP 不豁免；房主 / 房管 / 持 moderation.* 或 rooms.* 的管理员 / 超管免票</td></tr>
+      <tr><td>私密房（有密码）</td><td colspan="7" class="note">进房需密码；房主 / 持 rooms.* 的管理员 / 超管免密</td></tr>
+      <tr><td>点播（影视）</td><td colspan="7" class="note">列表需登录；播放地址仅会员与超管可取</td></tr>
+    </table>
+    <div class="legend">
+      * 管理员免试看需持有 <code>moderation.*</code> 权限键（付费房免票还需 <code>rooms.*</code>），或为超管。<br>
+      弹幕另有全站限制：全站禁言开关、账号禁言、房间禁言、8 条/5 秒限频、敏感词过滤；已登录用户的昵称与头像以库为准。<br>
+      ⚠ 「试看 180s」与「付费房按分钟扣费」都由客户端每 10 秒上报心跳来执行；流地址本身不鉴权（见第三节），复制播放地址用其他播放器打开即可绕过。
+    </div>
+  </div>
+
+  <h2>三、接口鉴权分布（220 条路由）</h2>
+  <div class="guards">
+    <div class="guard"><div class="num" style="color:#8b94a7">27</div><div class="lbl">完全公开</div><small>登录注册、广场、榜单、系统配置</small></div>
+    <div class="guard"><div class="num" style="color:#60a5fa">14</div><div class="lbl">可选登录</div><small>登录与否都能访问，登录后按身份多给数据</small></div>
+    <div class="guard"><div class="num" style="color:#3b82f6">94</div><div class="lbl">需登录</div><small>钱包、送礼、连麦、私密通话、红包抽奖</small></div>
+    <div class="guard"><div class="num" style="color:#f59e0b">69</div><div class="lbl">需管理员（任意权限）</div><small>⚠ 包括调余额、改密码、处理提现、改配置</small></div>
+    <div class="guard"><div class="num" style="color:#ef4444">16</div><div class="lbl">仅超级管理员</div><small>角色权限、支付网关、审计日志</small></div>
+  </div>
+  <div class="bar">
+    <span style="width:12.3%;background:#8b94a7"></span><span style="width:6.4%;background:#60a5fa"></span><span style="width:42.7%;background:#3b82f6"></span><span style="width:31.4%;background:#f59e0b"></span><span style="width:7.3%;background:#ef4444"></span>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <b>不经过任何鉴权、但决定「能不能看 / 能不能播」的入口（审计确认）</b>
+    <table style="margin-top:10px">
+      <tr><th>入口</th><th>现状</th><th>风险</th></tr>
+      <tr><td><code>GET /hls/*</code> 与 WHEP 播放地址</td><td class="note">匿名可取；<code>/room/get</code> 把 playbackUrl 下发给任何访客</td><td class="c">高：试看 180s 与付费房扣费只靠客户端心跳，复制地址即绕过</td></tr>
+      <tr><td><code>GET /recording/list</code> · <code>GET /recording/download</code></td><td class="note">无鉴权，凭 roomId 可列出录像并拿下载地址</td><td class="c">中高：绕过分享链接机制，付费/私密房录像可被任意下载</td></tr>
+      <tr><td><code>POST /stream/hook</code></td><td class="note">流服务器回调；默认未配密钥，任何人可调用</td><td class="c">高：观众可伪造「停止推流」把直播间打下播</td></tr>
+      <tr><td><code>GET /room-moderation-log</code></td><td class="note">无鉴权，返回房间治理日志</td><td class="note">低：操作人与被处理人 ID 外泄</td></tr>
+    </table>
+  </div>
+
+  <h2>四、功能模块</h2>
+  <div class="mods">
+    <div class="mod"><b>直播核心</b><ul>
+      <li>主播开播（浏览器 WHIP / OBS RTMP）</li><li>观看：WebRTC 秒开 → HLS 兜底；App 端 HLS</li>
+      <li>推拉流导入频道：订阅/TXT 导入 → 探活 → 自动上架</li>
+      <li>按需转推：观众打开 FLV 源时服务端自动转成 HLS</li>
+      <li>封面自动截帧、死链巡检下架、断流自动恢复</li></ul></div>
+    <div class="mod"><b>互动</b><ul>
+      <li>弹幕（滚动 / 悬浮）+ 全站禁言 / 房间禁言 / 敏感词</li>
+      <li>礼物 12 种 + 6 档特效（Web 动画 / App 动画）</li>
+      <li>红包、抽奖（奖品：免费连麦次数）</li>
+      <li>付费连麦（最多 3 麦，可服务端混流）</li>
+      <li>1v1 私密通话（按时长档一次性付费）</li></ul></div>
+    <div class="mod"><b>经济</b><ul>
+      <li>充值：收款码人工核账 / 易支付 / 支付宝 / 微信 / Stripe</li>
+      <li>钱包：余额、冻结、全链路流水（事务 + 行锁）</li>
+      <li>提现申请 → 管理员审核</li>
+      <li>VIP 会员五档（含永久）、充值等级 VIP1~10</li>
+      <li>付费直播间（按分钟计费）</li></ul></div>
+    <div class="mod"><b>账号与治理</b><ul>
+      <li>邮箱验证码注册、登录态（Cookie / Bearer，7 天）</li>
+      <li>开播权限审批制</li>
+      <li>房间：分类 / 标签 / 公告 / 密码 / 封禁</li>
+      <li>举报、房管、治理日志</li>
+      <li>录播与分享链接</li></ul></div>
+    <div class="mod"><b>内容</b><ul>
+      <li>直播广场四标签（娱乐 / 热门 / 精彩 / 全部）</li>
+      <li>自动归类标签（福利 / 电视 / 体育 / 电影…）</li>
+      <li>影视点播（会员专享）</li>
+      <li>TVBox 订阅输出（会员 token）</li>
+      <li>三榜排行（房间 / 用户 / VIP）</li></ul></div>
+    <div class="mod"><b>管理后台（12 页）与运维</b><ul>
+      <li>概览、用户、房间、内容源、点播、录播</li>
+      <li>订单、提现、权限、开播申请、审计日志、设置</li>
+      <li>一键部署脚本、聚合站同步机器人、App 自动构建</li></ul></div>
+  </div>
+</div>
+</body>
+</html>

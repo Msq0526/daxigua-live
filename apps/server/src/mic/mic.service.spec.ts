@@ -42,6 +42,24 @@ vi.mock("../system/system.service", () => ({
   },
 }));
 
+// 管理员判定按真实形态 mock：resolveAdmin 对非管理员返回 { permissions: [] } 对象（不是 null），
+// isAdminUser 由真实的 hasAdminAccess 推导——旧实现 `Boolean(admin)` 在这个形态下放行任何登录用户
+vi.mock("../common/admin", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../common/admin")>();
+  const ctxOf = (userId: string) =>
+    userId === "u_admin"
+      ? { isSuperAdmin: false, permissions: ["rooms.*"] }
+      : { isSuperAdmin: false, permissions: [] as string[] };
+  return {
+    ...actual,
+    resolveAdmin: vi.fn(async (userId: string) => ctxOf(userId)),
+    isAdminUser: vi.fn(async (userId: string) => actual.hasAdminAccess(ctxOf(userId))),
+  };
+});
+
+// 连麦费退款走钱包：这里只验证权限，钱包一律桩掉
+vi.mock("../common/wallet-store", () => ({ transferCoins: vi.fn(async () => undefined) }));
+
 import { ErrorCode } from "@starlive/shared";
 import type { MicApplication } from "../common/mic-store";
 import { BizException } from "../common/errors";
@@ -156,5 +174,50 @@ describe("MicService.publishInfo 推流端点", () => {
       app({ status: "pending" }) as unknown as MicApplication,
     );
     await expect(svc.publishInfo("u_1")).rejects.toBeInstanceOf(BizException);
+  });
+});
+
+describe("MicService 审批权限（房主或管理员，无关用户一律 403）", () => {
+  let svc: MicService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    system.getConfig.mockResolvedValue({
+      mic_enabled: "true",
+      mic_price_coins: "100",
+      mic_max_seats: "3",
+    });
+    store.getMicApplication.mockResolvedValue(app({ status: "pending" }) as unknown as MicApplication);
+    store.countActiveMic.mockResolvedValue(0);
+    store.listRoomMic.mockResolvedValue([]);
+    svc = new MicService({ getConfig: system.getConfig } as never);
+  });
+
+  it("无关用户不能审批 / 拒绝 / 结束他人的连麦申请，也看不到房主管理面板", async () => {
+    const attempts = [
+      () => svc.approve("mic_test1", "u_rando"),
+      () => svc.reject("mic_test1", "u_rando"),
+      () => svc.end("mic_test1", "u_rando"),
+      () => svc.ownerList("room_1", "u_rando"),
+    ];
+    for (const attempt of attempts) {
+      await expect(attempt()).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    }
+    expect(store.setMicStatus).not.toHaveBeenCalled();
+  });
+
+  it("房主与（非超管的）管理员都可以审批、拒绝、查看管理面板", async () => {
+    await expect(svc.approve("mic_test1", "owner_1")).resolves.toMatchObject({
+      application: { status: "active" },
+    });
+    await expect(svc.reject("mic_test1", "u_admin")).resolves.toMatchObject({ application: { status: "rejected" } });
+    await expect(svc.ownerList("room_1", "u_admin")).resolves.toMatchObject({ maxSeats: 3 });
+  });
+
+  it("申请者本人仍可取消自己的申请（靠的是申请人身份，不是管理员身份）", async () => {
+    store.getMicApplication.mockResolvedValue(
+      app({ status: "pending", priceCoins: 0 }) as unknown as MicApplication,
+    );
+    await expect(svc.end("mic_test1", "u_1")).resolves.toMatchObject({ refunded: false });
   });
 });

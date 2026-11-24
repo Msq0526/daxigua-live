@@ -16,6 +16,12 @@ build/
 *.log
 npm-debug.log*
 pnpm-debug.log*
+# 本地运行产物：日志、截图、临时脚本、Chrome 配置（体积大且含本机数据，绝不入库）
+logs/
+
+# 本地下载缓存与 App 编译工具链（JDK / Android SDK，数 GB）
+downloads/
+.toolchain/
 
 # Editor / OS
 .DS_Store

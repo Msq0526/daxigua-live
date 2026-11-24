@@ -78,8 +78,9 @@ export class DanmakuService {
       roomId: input.roomId,
       userId: input.userId,
       guestId: input.guestId,
-      name: input.name || "游客",
-      avatar: input.avatar,
+      // 已登录用户的昵称/头像以库为准：取客户端自报值的话，任何人都能冒充主播 /「官方」发言
+      name: user ? user.name || user.username : input.name || "游客",
+      avatar: user ? user.avatarUrl : input.avatar,
       color: pickColor(identity),
       content,
       ts: Date.now(),

@@ -29,7 +29,12 @@ const roomStore = vi.hoisted(() => ({
 }));
 vi.mock("../common/room-store", () => roomStore);
 
-const admin = vi.hoisted(() => ({ resolveAdmin: vi.fn(async () => null) }));
+// 管理员判定按真实形态 mock：resolveAdmin 对任何用户都返回对象（非管理员 permissions 为空），
+// 从不返回 null——若 mock 成 null，就测不出「拿对象真值当管理员」那类越权
+const admin = vi.hoisted(() => ({
+  resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] as string[] })),
+  isAdminUser: vi.fn(async () => false),
+}));
 vi.mock("../common/admin", () => admin);
 
 // 预检桩：默认全部可达（预检分支自身的行为在 precheck 专项 spec 里测）
@@ -75,7 +80,8 @@ beforeEach(() => {
     sourceUrl: patch.sourceUrl ?? BASE_SOURCE.sourceUrl,
   }));
   store.deleteExternalSource.mockResolvedValue(true);
-  admin.resolveAdmin.mockResolvedValue(null);
+  admin.resolveAdmin.mockResolvedValue({ isSuperAdmin: false, permissions: [] });
+  admin.isAdminUser.mockResolvedValue(false);
 });
 
 describe("ExternalService.update（合并页直播编辑）", () => {
@@ -118,9 +124,19 @@ describe("ExternalService.update（合并页直播编辑）", () => {
 
   it("非创建者且非管理员 → 403", async () => {
     store.getExternalSource.mockResolvedValue({ ...BASE_SOURCE, createdBy: "other" });
-    admin.resolveAdmin.mockResolvedValue(null);
+    admin.resolveAdmin.mockResolvedValue({ isSuperAdmin: false, permissions: [] });
+    admin.isAdminUser.mockResolvedValue(false);
     const svc = makeService();
     await expect(svc.update("src_1", "u_other", { name: "X" })).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("管理员（非创建者）可编辑他人的源", async () => {
+    store.getExternalSource.mockResolvedValue({ ...BASE_SOURCE, createdBy: "other" });
+    admin.resolveAdmin.mockResolvedValue({ isSuperAdmin: false, permissions: ["rooms.*"] });
+    admin.isAdminUser.mockResolvedValue(true);
+    const svc = makeService();
+    await expect(svc.update("src_1", "u_admin", { name: "X" })).resolves.toBeDefined();
+    expect(roomStore.setRoomField).toHaveBeenCalledWith("room_1", "title", "X");
   });
 });
 

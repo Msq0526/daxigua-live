@@ -60,6 +60,24 @@ export async function resolveAdmin(userId: string): Promise<AdminContext> {
   });
 }
 
+/**
+ * 是否真有管理权限：超管，或至少持有一个权限键。
+ * resolveAdmin 对普通用户/已注销用户同样返回对象（permissions 为空），不会返回 null——
+ * 「是不是管理员」必须看字段；直接拿对象做真值判断（`!admin` / `Boolean(admin)`）对任何登录用户恒为真。
+ */
+export function hasAdminAccess(a: AdminContext | null | undefined): boolean {
+  return !!a && (a.isSuperAdmin || (a.permissions?.length ?? 0) > 0);
+}
+
+/** 按用户 ID 判定是否管理员；查询异常按非管理员处理（fail-closed） */
+export async function isAdminUser(userId: string): Promise<boolean> {
+  try {
+    return hasAdminAccess(await resolveAdmin(userId));
+  } catch {
+    return false;
+  }
+}
+
 /** 角色/授权变更后调用：不传 userId 清空全部管理员上下文缓存 */
 export function invalidateAdminContext(userId?: string): void {
   invalidateCache(userId ? `admin:ctx:${userId}` : "admin:ctx:");

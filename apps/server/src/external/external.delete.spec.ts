@@ -108,10 +108,23 @@ vi.mock("../rooms/room-health.service", () => ({
   PROBE_UA: "test-ua",
 }));
 
-// admin 判定：actor u_admin 是管理员，u_owner 是创建者本人，其他 403
-vi.mock("../common/admin", () => ({
-  resolveAdmin: vi.fn(async (userId: string) => (userId === "u_admin" ? { isSuperAdmin: true } : null)),
-}));
+// admin 判定：actor u_admin 是管理员，u_owner 是创建者本人，其他 403。
+// mock 按真实形态：resolveAdmin 对非管理员返回 { permissions: [] } 对象而非 null，
+// isAdminUser 由真实的 hasAdminAccess 推导——旧实现 `if (!admin)` 在这个形态下会放行任何登录用户
+vi.mock("../common/admin", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../common/admin")>();
+  const ctxOf = (userId: string) =>
+    userId === "u_admin"
+      ? { isSuperAdmin: true, permissions: ["*"] }
+      : userId === "u_limited"
+        ? { isSuperAdmin: false, permissions: ["rooms.*"] }
+        : { isSuperAdmin: false, permissions: [] as string[] };
+  return {
+    ...actual,
+    resolveAdmin: vi.fn(async (userId: string) => ctxOf(userId)),
+    isAdminUser: vi.fn(async (userId: string) => actual.hasAdminAccess(ctxOf(userId))),
+  };
+});
 
 import { ErrorCode } from "@starlive/shared";
 import { ExternalService } from "./external.service";
@@ -191,6 +204,24 @@ describe("external 删除/批量删除（级联）", () => {
     });
     // 创建者本人可以
     await expect(svc.remove("src_1", "u_owner")).resolves.toMatchObject({ ok: true });
+  });
+
+  it("普通用户（无任何管理权限）不能停止 / 编辑他人的源 → 403，源保持原状", async () => {
+    seedSource("src_1", "room_1", "u_owner");
+    await expect(svc.stop("src_1", "u_rando")).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+    });
+    await expect(svc.update("src_1", "u_rando", { name: "X" })).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+    });
+    expect(db.state.statusUpdates).toEqual([]);
+    expect(db.state.externalSources.find((s) => s.id === "src_1")?.status).toBe("pulling");
+  });
+
+  it("受限管理员（非超管，持权限键）可停止 / 删除他人的源", async () => {
+    seedSource("src_1", "room_1", "u_owner");
+    await expect(svc.stop("src_1", "u_limited")).resolves.toMatchObject({ status: "stopped" });
+    await expect(svc.remove("src_1", "u_limited")).resolves.toMatchObject({ ok: true });
   });
 
   it("批量删除：一次删房批量 SQL + 一条审计；不存在的 id 跳过", async () => {

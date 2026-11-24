@@ -15,7 +15,7 @@ vi.mock("../config/config", () => ({
   config: { adminUserIds: ["u_env_admin"] },
 }));
 
-import { invalidateAdminContext, resolveAdmin } from "./admin";
+import { hasAdminAccess, isAdminUser, invalidateAdminContext, resolveAdmin } from "./admin";
 import { invalidateCache } from "./cache";
 import { DEFAULT_ADMIN_PERMISSIONS } from "./permissions";
 
@@ -87,5 +87,66 @@ describe("resolveAdmin（MySQL 角色解析 + 10s 进程内缓存）", () => {
     const ctx = await resolveAdmin("u_nobody");
     expect(ctx).toEqual({ isSuperAdmin: false, permissions: [] });
     expect(db.q1).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * 管理员判定必须看字段。resolveAdmin 对普通用户/已注销用户同样返回对象（permissions 为空），
+ * 从不返回 null——曾有调用方写 `if (!admin)` / `Boolean(admin)`，结果任何登录用户都被当成管理员。
+ */
+describe("isAdminUser / hasAdminAccess", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    db.q1.mockResolvedValue(null);
+    db.q.mockResolvedValue([]);
+    invalidateCache();
+  });
+
+  it("普通用户：resolveAdmin 的返回是真值对象，isAdminUser 判否", async () => {
+    mockRoleLookup(null, 0);
+    expect(await resolveAdmin("u_nobody")).toBeTruthy();
+    expect(await isAdminUser("u_nobody")).toBe(false);
+  });
+
+  it("已注销用户（查无此人）→ 非管理员", async () => {
+    expect(await isAdminUser("u_ghost")).toBe(false);
+  });
+
+  it("账号级权限键（非超管）→ 管理员", async () => {
+    mockRoleLookup(null, 0);
+    db.q.mockResolvedValue([{ perm: "rooms.*" }]);
+    expect(await isAdminUser("u_limited")).toBe(true);
+  });
+
+  it("角色带权限 → 管理员；角色权限为空 → 非管理员", async () => {
+    mockRoleLookup("ops", 0, JSON.stringify(["rooms.*"]));
+    expect(await isAdminUser("u_role_ops")).toBe(true);
+
+    mockRoleLookup("empty", 0, JSON.stringify([]));
+    expect(await isAdminUser("u_role_empty")).toBe(false);
+  });
+
+  it("超管 → 管理员；被禁用的超管 → 立即失去管理权限", async () => {
+    mockRoleLookup("mod", 1);
+    expect(await isAdminUser("u_super")).toBe(true);
+
+    db.q1.mockImplementation(async (sql: string) =>
+      String(sql).includes("FROM users") ? { role_id: "mod", is_super_admin: 1, disabled: 1 } : null,
+    );
+    expect(await isAdminUser("u_super_disabled")).toBe(false);
+  });
+
+  it("数据库异常 → 按非管理员处理（fail-closed），不向上抛错", async () => {
+    db.q1.mockRejectedValue(new Error("db down"));
+    await expect(isAdminUser("u_rando")).resolves.toBe(false);
+  });
+
+  it("hasAdminAccess：null / 空权限 / 缺 permissions 字段的非超管一律判否", () => {
+    expect(hasAdminAccess(null)).toBe(false);
+    expect(hasAdminAccess(undefined)).toBe(false);
+    expect(hasAdminAccess({ isSuperAdmin: false, permissions: [] })).toBe(false);
+    expect(hasAdminAccess({ isSuperAdmin: false } as never)).toBe(false);
+    expect(hasAdminAccess({ isSuperAdmin: false, permissions: ["rooms.*"] })).toBe(true);
+    expect(hasAdminAccess({ isSuperAdmin: true } as never)).toBe(true);
   });
 });

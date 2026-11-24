@@ -11,11 +11,10 @@ import { ExternalTxtImportService } from "./external-txt-import.service";
 /** external txt 导入上传限制：内存存储 20MB，file 字段最多 4 个文件 */
 const EXTERNAL_TXT_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 4 };
 
-/** 管理员判定（走 resolveAdmin，不硬编码用户名） */
-async function requireSuperAdmin(userId: string): Promise<void> {
-  const { resolveAdmin } = await import("../common/admin");
-  const admin = await resolveAdmin(userId).catch(() => null);
-  if (!admin) {
+/** 管理员判定（任意管理权限；走 isAdminUser，不硬编码用户名） */
+async function requireAdmin(userId: string): Promise<void> {
+  const { isAdminUser } = await import("../common/admin");
+  if (!(await isAdminUser(userId))) {
     throw new BizException(ErrorCode.FORBIDDEN, "仅管理员可执行该操作", 403);
   }
 }
@@ -116,7 +115,7 @@ export class ExternalController {
   @Get("sources")
   @UseGuards(AuthGuard)
   async listAll(@Req() req: AuthedRequest) {
-    await requireSuperAdmin(req.user!.sub);
+    await requireAdmin(req.user!.sub);
     return this.external.listAll();
   }
 
@@ -132,7 +131,7 @@ export class ExternalController {
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
     // 归属校验：房主或 admin 才能看该房间的源列表（否则泄露播放地址/源配置）
     if (room.ownerId !== req.user!.sub) {
-      await requireSuperAdmin(req.user!.sub);
+      await requireAdmin(req.user!.sub);
     }
     return this.external.list(rid);
   }
