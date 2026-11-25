@@ -9,7 +9,7 @@ const FLUSH_KEY = "dxg_version";
 
 async function fetchServerVersion(): Promise<string | null> {
   try {
-    const res = await fetch("/api/version", { cache: "no-store" });
+    const res = await fetch("/api/system/version", { cache: "no-store" });
     if (!res.ok) return null;
     const body = (await res.json()) as { data?: { version?: string } };
     return body.data?.version ?? null;
@@ -48,11 +48,21 @@ export function installVersionWatcher(initialVersion: string): void {
   } catch {
     /* ignore */
   }
-  setInterval(async () => {
+  // 基线以「第一次成功拉到的服务端版本」为准：启动值可能只是时间戳（index.html 没注入版本时），
+  // 直接拿它跟构建哈希比会永远不相等，修好接口后就会每分钟弹一次「已更新」。
+  let baseline: string | null = null;
+  const tick = async () => {
     if (document.getElementById("dxg-new-version-banner")) return;
     const v = await fetchServerVersion();
-    if (v && v !== initialVersion) mountBanner();
-  }, 60_000);
+    if (!v) return;
+    if (!baseline) {
+      baseline = v;
+      return;
+    }
+    if (v !== baseline) mountBanner();
+  };
+  void tick();
+  setInterval(tick, 60_000);
 }
 
 // 启动版本：优先读 index.html 模板注入的全局（下次构建可接 CI 注入），缺省用启动时间戳
