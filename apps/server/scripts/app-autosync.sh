@@ -38,8 +38,9 @@ if [ "${AUTOSYNC_PULL:-0}" = "1" ]; then
 fi
 
 # ── 2. 源码哈希快照（本地变化检测的唯一依据，与 git/GitHub 无关）──
-HASH=$(find mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts \
-           apps/web/public/downloads 2>/dev/null -type f \
+# 只哈希「输入」：把 apps/web/public/downloads（构建产物）算进来的话，每次发布新 APK 都会改变
+# 下一轮的哈希 → 源码没变也每 6 小时重编一次（实测踩过，服务器白烧 20 分钟 CPU）。
+HASH=$(find mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts 2>/dev/null -type f \
        \( -path "*/node_modules" -prune \) -o -print \
        | sort | xargs -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1)
 
