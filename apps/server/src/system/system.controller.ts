@@ -2,7 +2,7 @@ import { Controller, Get } from "@nestjs/common";
 import { createHash } from "crypto";
 import { readFileSync, existsSync, statSync } from "fs";
 import path from "path";
-import { DEFAULT_CATEGORIES } from "../common/config-store";
+import { DEFAULT_CATEGORIES, parseBackupDomains } from "../common/config-store";
 import { SystemService } from "./system.service";
 
 /** 前端构建版本：取 web dist 的 index.html 内容哈希（每次构建必变，无需额外注入） */
@@ -50,6 +50,17 @@ export class SystemController {
   @Get("features")
   getFeatures() {
     return this.system.getFeatures();
+  }
+
+  /**
+   * 备用域名（公开）：App 启动时拉一次并合并到本地地址表——主域名被墙 / 换域名时，
+   * 运营只需在后台改「备用域名」，已安装的 App 会自动切换，不用重新发版。
+   * 只返回 http(s) 源地址，不含任何密钥。
+   */
+  @Get("endpoints")
+  async getEndpoints() {
+    const cfg = await this.system.getConfig();
+    return { domains: parseBackupDomains(cfg.backup_domains) };
   }
 
   @Get("announcement")

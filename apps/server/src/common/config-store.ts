@@ -26,6 +26,8 @@ const DEFAULT_CONFIG: Record<string, string> = {
   free_trial_seconds: "180",
   // 免费试看的计算范围：site = 全站累计（所有直播间共用一段额度，换房间不重新计时）；room = 每个直播间各算各的
   trial_scope: "site",
+  // App 的备用域名（逗号 / 空格分隔的完整地址）：主域名被封时客户端按顺序自动切换
+  backup_domains: "",
   paid_room_enabled: "true",
   // 1v1 私密视频通话：开关 + 时长档位（JSON 数组 [{minutes,coins}]，后台可改）
   pv_enabled: "false",
@@ -39,6 +41,30 @@ export const DEFAULT_CATEGORIES = ["娱乐直播", "热门直播", "精彩直播
 
 export function defaultConfig(): Record<string, string> {
   return { ...DEFAULT_CONFIG };
+}
+
+/**
+ * 解析后台「App 备用域名」配置：逗号（中英文）/ 空格 / 换行分隔，可省略协议（默认 https），
+ * 只保留 http(s) 源地址（协议 + 主机 + 端口），去重。格式不对的条目直接丢掉，不让它进客户端地址表。
+ */
+export function parseBackupDomains(raw: string | undefined | null): string[] {
+  const out: string[] = [];
+  for (const piece of String(raw ?? "").split(/[,，\s]+/)) {
+    const s = piece.trim();
+    if (!s) continue;
+    const withScheme = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+    try {
+      const u = new URL(withScheme);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      // 主机名至少要有一个点（域名 / IPv4）：拒绝 "not a domain" 这类被空格切碎的碎片
+      if (!u.hostname.includes(".")) continue;
+      const origin = `${u.protocol}//${u.host}`;
+      if (!out.includes(origin)) out.push(origin);
+    } catch {
+      /* 非法条目跳过 */
+    }
+  }
+  return out;
 }
 
 export async function getBizConfig(): Promise<Record<string, string>> {

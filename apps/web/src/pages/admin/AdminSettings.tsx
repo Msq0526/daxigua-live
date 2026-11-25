@@ -40,6 +40,11 @@ const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
 /** 站点与 OAuth 登录：保存于 system:config，优先于环境变量，即时生效 */
 const SITE_FIELDS: { key: string; label: string; placeholder?: string }[] = [
   { key: "app_base_url", label: "站点对外地址", placeholder: "https://live.example.com（支付回调 / 播放地址基于此生成）" },
+  {
+    key: "backup_domains",
+    label: "App 备用域名",
+    placeholder: "https://backup1.example.com, https://backup2.example.com（主域名打不开时 App 自动依次切换）",
+  },
 ];
 
 const OAUTH_FIELDS: { key: string; label: string; placeholder?: string }[] = [

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { RTCView, registerGlobals } from "react-native-webrtc";
+import { usePreventScreenCapture } from "expo-screen-capture";
 import WhepPlayer from "../components/WhepPlayer";
 import { mmss, secondsUntil, useTicker } from "../hooks/useRoomInteractions";
 import { normalizeStreamUrl } from "../config";
@@ -77,6 +78,9 @@ export default function CallScreen({
   onMinimize,
 }: Props) {
   const insets = useSafeAreaInsets();
+  // 防录屏 / 防截屏（Android FLAG_SECURE；iOS 11+/13+ 同样生效）：通话页挂载期间禁止截屏录屏，
+  // 退出通话页自动恢复。这是客户端能做到的最强保护——操作系统级的屏幕录制器录不到画面（显示为黑屏）。
+  usePreventScreenCapture("pv-call");
   const now = useTicker(true);
   // 不超过套餐总时长（本地时钟与服务器有几秒偏差时，别显示成「20:03 / 20 分钟」）
   const left = Math.min(secondsUntil(expiresAt, now), minutes * 60);
@@ -140,9 +144,14 @@ export default function CallScreen({
             </Text>
             <Text style={styles.pillSub}>私密通话</Text>
           </View>
-          <View style={[styles.pill, left <= 60 && styles.pillWarn]}>
-            <Text style={[styles.pillText, left <= 60 && styles.pillTextWarn]}>剩余 {mmss(left)}</Text>
-            <Text style={styles.pillSub}>/{minutes} 分钟</Text>
+          <View style={{ alignItems: "flex-end", gap: 4 }}>
+            <View style={[styles.pill, left <= 60 && styles.pillWarn]}>
+              <Text style={[styles.pillText, left <= 60 && styles.pillTextWarn]}>剩余 {mmss(left)}</Text>
+              <Text style={styles.pillSub}>/{minutes} 分钟</Text>
+            </View>
+            <View style={styles.guardPill}>
+              <Text style={styles.guardText}>🛡 已开启防录屏</Text>
+            </View>
           </View>
         </View>
 
@@ -228,6 +237,15 @@ const styles = StyleSheet.create({
     maxWidth: "62%",
   },
   pillWarn: { borderColor: "rgba(255,69,58,0.6)" },
+  guardPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: "rgba(18,22,31,0.72)",
+    borderWidth: 1,
+    borderColor: "rgba(48,209,88,0.35)",
+  },
+  guardText: { color: "#7ee2a8", fontSize: 10, fontWeight: "600" },
   pillLock: { fontSize: 13 },
   pillText: { color: "#f1f5f9", fontSize: 14, fontWeight: "700" },
   pillTextWarn: { color: "#ff6b6b" },

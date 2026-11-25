@@ -22,6 +22,8 @@ interface Props {
   initial: { mic: boolean; camera: boolean };
   /** 我的推流状态提示（通话层外面显示的「连接中」） */
   onMyState?: (s: WhipState) => void;
+  /** 防录屏水印文字（观众昵称 + 账号尾号 + 时间）：浏览器拦不住系统级录屏，用水印溯源 */
+  watermark?: string;
   onHangup: () => void;
   /** 缩小成小窗回到直播间（通话继续） */
   onMinimize: () => void;
@@ -40,6 +42,7 @@ export default function CallOverlay({
   peerPlaybackUrl,
   initial,
   onMyState,
+  watermark,
   onHangup,
   onMinimize,
 }: Props) {
@@ -174,8 +177,16 @@ export default function CallOverlay({
   return createPortal(
     <div className="call-overlay" role="dialog" aria-label={`与 ${peerName} 私密通话`}>
       {/* 对方画面 */}
-      <div className="call-stage">
-        <video ref={remoteRef} autoPlay playsInline className="call-remote" />
+      <div className="call-stage" onContextMenu={(e) => e.preventDefault()}>
+        <video
+          ref={remoteRef}
+          autoPlay
+          playsInline
+          className="call-remote"
+          // 浏览器能做到的：禁止画中画 / 下载 / 右键菜单（系统级录屏拦不住，靠水印溯源）
+          disablePictureInPicture
+          controlsList="nodownload noplaybackrate"
+        />
         {peerState !== "live" && (
           <div className="call-waiting">
             {peerState === "error" ? (
@@ -200,6 +211,15 @@ export default function CallOverlay({
           </div>
         )}
 
+        {/* 防录屏水印：铺满画面、半透明、不可选中；泄漏出去能追到是谁录的 */}
+        {watermark ? (
+          <div className="call-watermark" aria-hidden="true">
+            {Array.from({ length: 12 }, (_, i) => (
+              <span key={i}>{watermark}</span>
+            ))}
+          </div>
+        ) : null}
+
         {/* 顶部信息 */}
         <div className="call-top">
           <div className="call-pill call-pill-name">
@@ -212,6 +232,7 @@ export default function CallOverlay({
             <span className="call-pill-sub">/{minutes} 分钟</span>
           </div>
         </div>
+        <div className="call-guard">🛡 画面带水印 · 请勿录屏转播</div>
 
         {/* 自己的画面（小窗） */}
         <div className="call-self">

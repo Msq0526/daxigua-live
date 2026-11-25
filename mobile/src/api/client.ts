@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
-import { apiBase, serverConfigured } from "../config";
+import { apiBase, rotateServer, serverCandidates, serverConfigured } from "../config";
 
 const TOKEN_KEY = "starlive.token";
 const USER_KEY = "starlive.user";
@@ -194,7 +194,33 @@ async function request<T>(
   // 不知道服务器地址就不发：没有地址时默认的兜底主机在真机上根本不通，请求只会一直挂着
   if (!serverConfigured()) throw new ApiError(NO_SERVER_MESSAGE, -2);
   let res: Response;
-  res = await fetchWithTimeout(`${apiBase()}${path}`, { ...rest, headers });
+  // 多地址故障切换：当前域名连不上（网络层失败）就换下一个候选重试，最多试 3 个。
+  // 只用 HTTP 错误码不能说明服务器不可达——那种情况不换地址（否则会把「密码错了」当成域名挂了）。
+  // 只有「可安全重放」的请求才自动重试：GET 与登录（登录无副作用）。下单 / 支付 / 发红包这类 POST
+  // 一旦超时可能已经在服务端生效，自动重放会重复扣款——这类请求只切换地址供下次重试，本次如实报错。
+  const method = (rest.method ?? "GET").toUpperCase();
+  const retryable = method === "GET" || path === "/auth/login";
+  // 候选地址统一成「站点源 + /api」：apiBase() 带 /api 后缀，切换地址时需要逐个补回，
+  // 否则会请求到 /auth/login 这种缺前缀的路径（真实踩过：登录直接 404 Cannot POST /auth/login）。
+  const origin = (u: string) => u.replace(/\/+$/, "").replace(/\/api$/, "");
+  const primary = apiBase();
+  const bases = [primary, ...serverCandidates().map((u) => `${origin(u)}/api`)]
+    .filter((b, i, arr) => arr.indexOf(b) === i);
+  let lastErr: unknown = null;
+  res = undefined as unknown as Response;
+  for (const base of bases.slice(0, 3)) {
+    try {
+      res = await fetchWithTimeout(`${base}${path}`, { ...rest, headers });
+      break;
+    } catch (e) {
+      // 网络层失败（超时 / DNS / 连接被拒）：换下一个候选地址。密码错误是 HTTP 401，不会走到这里，
+      // 所以不会把「密码错了」误判成「域名挂了」。
+      lastErr = e;
+      const next = await rotateServer(origin(base));
+      if (!next || !retryable) break;
+    }
+  }
+  if (!res) throw lastErr instanceof Error ? lastErr : new ApiError(NO_SERVER_MESSAGE, -2);
   syncClock(res);
 
   // 登录态失效：清掉令牌并通知全局回登录页（只对需要登录的请求；登录 / 注册本身返回 401 是密码错，不触发）
@@ -632,6 +658,8 @@ export const walletApi = {
 };
 
 export const systemApi = {
+  /** 服务端下发的备用域名（公开接口；主域名打不开时 App 自动切换用） */
+  endpoints: () => api.get<{ domains: string[] }>("/system/endpoints", false),
   config: () =>
     api.get<{
       currencyName: string;

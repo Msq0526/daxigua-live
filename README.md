@@ -105,6 +105,16 @@ cd android && ./gradlew assembleRelease
 # 产物：mobile/android/app/build/outputs/apk/release/app-release.apk
 ```
 
+### 服务器一键部署（含 HTTPS / 多域名）
+
+```bash
+git clone https://github.com/Msq0526/daxigua-live.git /opt/daxigua-live && cd /opt/daxigua-live
+sudo bash apps/server/scripts/deploy-linux.sh   --domain live.example.com,backup.example.com --email you@example.com
+```
+
+装依赖、构建、建库、注册 systemd、配 nginx + Let's Encrypt 证书、写备用域名，一条命令完成；
+重复执行是幂等的。详见 [docs/一键部署与HTTPS多域名.md](docs/一键部署与HTTPS多域名.md)。
+
 ### 首次初始化
 
 启动后访问 `http://localhost:3000` 进入初始化向导创建管理员；登录后台 `/admin` 完成收款码、支付网关、分区、SMTP 等配置。
@@ -130,6 +140,7 @@ cd android && ./gradlew assembleRelease
 
 | 文档 | 内容 |
 |---|---|
+| [docs/一键部署与HTTPS多域名.md](docs/一键部署与HTTPS多域名.md) | **一键部署 / 自有域名 / HTTPS 证书 / 多域名自动切换（App）** |
 | [docs/部署指南-从0到1.md](docs/部署指南-从0到1.md) | **新环境从零部署全栈 + 聚合站监控 24h 无人值守（Win/Linux）** |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | 生产部署（nginx MIME、APK 分发、MediaMTX 安装） |
 | [docs/API.md](docs/API.md) | 全量接口（16 controllers / 130+ routes） |

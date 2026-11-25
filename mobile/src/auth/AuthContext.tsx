@@ -7,9 +7,10 @@ import {
   saveToken,
   saveUser,
   setUnauthorizedHandler,
+  systemApi,
   type UserProfile,
 } from "../api/client";
-import { loadServerUrl, serverConfigured } from "../config";
+import { loadServerUrl, mergeServerUrls, serverConfigured } from "../config";
 
 interface AuthState {
   ready: boolean;
@@ -49,6 +50,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // 先读「服务器设置」里保存的地址：后面的请求都要打到那里，而不是打包时的默认地址
       await loadServerUrl();
       setServerReady(serverConfigured());
+      // 拉一次服务端下发的备用域名（后台可改）：合并进本地地址表，主域名打不开时自动切换
+      if (serverConfigured()) {
+        systemApi
+          .endpoints()
+          .then((r) => mergeServerUrls(r?.domains ?? []))
+          .catch(() => undefined);
+      }
       const [token, cached] = await Promise.all([loadToken(), loadUser()]);
       if (token) {
         setUser(cached);

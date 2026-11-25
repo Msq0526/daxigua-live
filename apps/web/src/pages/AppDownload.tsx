@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.4.0";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
 const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
@@ -20,6 +20,8 @@ function fmtSize(bytes: number): string {
 }
 
 const FEATURES = [
+  { icon: "🛡️", title: "私密通话防录屏", desc: "通话页开启系统级防截屏防录屏；Web 端画面带溯源水印" },
+  { icon: "🔁", title: "多域名自动切换", desc: "主域名打不开时 App 自动切到备用域名，不用重新安装" },
   { icon: "📞", title: "私密通话", desc: "一对一视频通话，画面只有你们两人可见，可自选是否开麦 / 开摄像头" },
   { icon: "🎙️", title: "付费连麦", desc: "申请即上麦，主播托管收费；VIP 每月还有免费连麦次数" },
   { icon: "👑", title: "充值等级", desc: "VIP1~10 水果勋章按月点亮，福利逐级递增" },

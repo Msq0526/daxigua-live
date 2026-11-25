@@ -1408,6 +1408,12 @@ export default function Room() {
           initial={callPeer.devices}
           onHangup={callPeer.hangup}
           onMinimize={() => setCallUi("mini")}
+          // 防录屏水印：谁在看这通电话一眼可查（浏览器拦不住系统级录屏，水印用于溯源）
+          watermark={
+            user?.id
+              ? `${user.name ?? "用户"} · ${user.id.slice(-6)}`
+              : `游客 · ${getGuestId().slice(-6)}`
+          }
         />
       )}
 

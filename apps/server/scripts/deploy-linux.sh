@@ -18,6 +18,25 @@
 # ============================================================
 set -uo pipefail
 
+# ── 命令行参数（全部可选；给了 --domain 就不再交互） ──
+#   bash apps/server/scripts/deploy-linux.sh #        --domain live.example.com,backup.example.com --email you@example.com
+DOMAINS="${DOMAINS:-}"
+CERT_EMAIL="${CERT_EMAIL:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --domain|--domains) DOMAINS="${2:-}"; shift 2 ;;
+    --email)            CERT_EMAIL="${2:-}"; shift 2 ;;
+    --no-https)         DOMAINS=""; shift ;;
+    -y|--yes)           ASSUME_YES=1; shift ;;
+    *)                  shift ;;
+  esac
+done
+# 域名列表规范化：去协议 / 去端口外的路径 / 去空白，逗号或空格分隔
+if [ -n "$DOMAINS" ]; then
+  DOMAINS="$(printf '%s' "$DOMAINS" | tr ',' ' ' | tr '，' ' ' | tr '
+' ' ')"
+fi
+
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_DIR"
 
@@ -90,7 +109,7 @@ FFMPEG_PATH=/usr/bin/ffmpeg
 MAX_TOTAL_PULLS=12
 EXTERNAL_RECOVER_MINUTES=5
 EMAIL_VERIFY_DEV_BYPASS=false
-COOKIE_SECURE=true
+COOKIE_SECURE=false
 SUANCAIHU_URL=https://live.suancaihu.eu.org/
 SUANCAIHU_PASSWORD=ghs
 SYNC_INTERVAL_MINUTES=30
@@ -149,28 +168,62 @@ systemctl restart mediamtx daxigua-server
 bash "$PROJECT_DIR/apps/server/scripts/install-sync-linux.sh" 2>/dev/null || \
   echo "   ⚠️ 同步机器人安装未完成（可后补：bash apps/server/scripts/install-sync-linux.sh）"
 
-echo "── 6.5 域名 / HTTPS（可选，回车跳过）────────"
-ask CONFIG_DOMAIN "配置域名和 HTTPS？输入域名（需已 A 记录解析到本机）: " ""
-if [ -n "$CONFIG_DOMAIN" ]; then
+echo "── 6.5 域名 / HTTPS ─────────────────────────"
+# 用法：
+#   bash deploy-linux.sh --domain a.com,b.com --email you@x.com   （一次配好多域名，一张证书）
+#   bash deploy-linux.sh                                          （交互询问，回车跳过）
+if [ -z "$DOMAINS" ]; then
+  ask CONFIG_DOMAIN "配置域名和 HTTPS？输入域名（多域名用逗号分隔，需已 A 记录解析到本机）: " ""
+  DOMAINS="$CONFIG_DOMAIN"
+fi
+if [ -n "$DOMAINS" ]; then
+  # 规范化：去掉协议 / 路径 / 末尾斜杠，只留主机名（可带端口之前的部分）
+  NORM_DOMAINS=""
+  for d in $DOMAINS; do
+    d="${d#http://}"; d="${d#https://}"; d="${d%%/*}"; d="${d,,}"
+    [ -n "$d" ] && NORM_DOMAINS="$NORM_DOMAINS $d"
+  done
+  DOMAINS="$(echo "$NORM_DOMAINS" | xargs)"
+  PRIMARY_DOMAIN="${DOMAINS%% *}"
+  CERTARGS=""
+  SERVERNAMES=""
+  for d in $DOMAINS; do
+    CERTARGS="$CERTARGS -d $d"
+    SERVERNAMES="$SERVERNAMES $d"
+  done
   PUB_IP=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "未知")
-  echo "   本机公网 IP: $PUB_IP —— 请确认 ${CONFIG_DOMAIN} 的 A 记录已指向它"
+  echo "   域名：$DOMAINS（首选 $PRIMARY_DOMAIN）"
+  echo "   本机公网 IP: $PUB_IP —— 请确认以上域名的 A 记录都已指向它"
   apt-get install -y nginx certbot python3-certbot-nginx
-  # nginx 反代（80 先行，certbot 稍后自动升级 HTTPS）
-  NGINX_CONF=$(cat <<NGXEOF
+  # nginx 反代：所有域名同一份配置（HTTP 8080? 不，80），证书由 certbot 统一签发（一张证书含多个 SAN）
+  cat > /etc/nginx/sites-available/daxigua <<NGXEOF
 server {
     listen 80;
-    server_name ${CONFIG_DOMAIN};
+    server_name${SERVERNAMES};
     client_max_body_size 30m;
+
+    # WebSocket（弹幕/礼物/在线人数）需要 Upgrade 头
+    location /socket.io/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 600s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
     }
-}
-    # WebRTC 信令（WHIP 推流 / WHEP 拉流）：HTTPS 页面不允许请求 http://:8889（混合内容会被浏览器拦掉），
-    # 所以走同域 HTTPS 反代到 MediaMTX。后端的 WEBRTC_BASE_URL 指向站点域名时，下发的就是这里的地址。
-    # 音视频媒体（ICE）不经过 nginx，直连服务器的 8189 端口（防火墙要放行）。
+
+    # WebRTC 信令（WHIP 推流 / WHEP 拉流）：HTTPS 页面不能请求 http://:8889，走同域反代
+    # 音视频媒体（ICE）不经 nginx，直连 8189（防火墙要放行）
     location ~ ^/[A-Za-z0-9_.-]+/(whip|whep)(/.*)?$ {
         proxy_pass http://127.0.0.1:8889;
         proxy_http_version 1.1;
@@ -178,36 +231,62 @@ server {
         proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_read_timeout 300s;
     }
-
+}
 NGXEOF
-)
-  echo "$NGINX_CONF" > /etc/nginx/sites-available/daxigua
   ln -sf /etc/nginx/sites-available/daxigua /etc/nginx/sites-enabled/daxigua
   rm -f /etc/nginx/sites-enabled/default
   nginx -t && systemctl reload nginx
-  # HTTPS 证书（Let's Encrypt 自动续期；通知邮箱可选）
-  ask CERT_EMAIL "Let's Encrypt 通知邮箱（回车跳过）: " ""
-  if [ -n "$CERT_EMAIL" ]; then
-    certbot --nginx -d "$CONFIG_DOMAIN" -m "$CERT_EMAIL" --agree-tos --non-interactive
-  else
-    certbot --nginx -d "$CONFIG_DOMAIN" --register-unsafely-without-email --agree-tos --non-interactive
+
+  # HTTPS：一张证书覆盖全部域名；已有证书时 certbot 会续期/扩展 SAN（--expand）
+  if [ -z "$CERT_EMAIL" ] && [ -t 0 ]; then
+    ask CERT_EMAIL "Let's Encrypt 通知邮箱（回车跳过）: " ""
   fi
-  # 站点对外地址写入 .env（支付回调/播放地址基于此生成；后台 Redis 配置优先于此兜底）
-  grep -q "APP_BASE_URL" .env || echo "APP_BASE_URL=https://${CONFIG_DOMAIN}" >> .env
-  # WHIP / WHEP 走上面的 nginx 同域反代（HTTPS）；不设的话后端下发 http://主机:8889，
-  # 浏览器 / App 在 HTTPS 站点下连不上——摄像头开播和低延迟播放都会失败
-  grep -q '^WEBRTC_BASE_URL=' .env || echo "WEBRTC_BASE_URL=https://${CONFIG_DOMAIN}" >> .env
+  if [ -n "$CERT_EMAIL" ]; then
+    certbot --nginx $CERTARGS -m "$CERT_EMAIL" --agree-tos --non-interactive --expand --redirect
+  else
+    certbot --nginx $CERTARGS --register-unsafely-without-email --agree-tos --non-interactive --expand --redirect
+  fi
+  systemctl enable --now certbot.timer 2>/dev/null || true
+  # HTTPS 生效后把会话 Cookie 标成 Secure（之前用 IP:3000 访问时必须是 false，否则浏览器不保存 Cookie）
+  if grep -q '^COOKIE_SECURE=' .env; then
+    sed -i 's/^COOKIE_SECURE=.*/COOKIE_SECURE=true/' .env
+  else
+    echo 'COOKIE_SECURE=true' >> .env
+  fi
+
+  # 站点对外地址（支付回调/播放地址基于此生成；后台 Redis 配置优先于此兜底）
+  grep -q "APP_BASE_URL" .env || echo "APP_BASE_URL=https://${PRIMARY_DOMAIN}" >> .env
+  # WHIP / WHEP 走同域反代（HTTPS）
+  grep -q '^WEBRTC_BASE_URL=' .env || echo "WEBRTC_BASE_URL=https://${PRIMARY_DOMAIN}" >> .env
+
+  # 多域名轮换：把其余域名写进后台「App 备用域名」——已安装的 App 下次启动会自动拿到并切换
+  if [ "$(echo "$DOMAINS" | wc -w)" -gt 1 ]; then
+    BACKUP_LIST=""
+    FIRST=1
+    for d in $DOMAINS; do
+      if [ "$FIRST" = "1" ]; then FIRST=0; continue; fi
+      BACKUP_LIST="$BACKUP_LIST,https://$d"
+    done
+    BACKUP_LIST="${BACKUP_LIST#,}"
+    if node apps/server/scripts/set-backup-domains.mjs "$BACKUP_LIST"; then
+      :
+    else
+      echo "   ⚠️ 备用域名写入失败（可在后台「站点设置 → App 备用域名」手动填：$BACKUP_LIST）"
+    fi
+  fi
+
   systemctl restart daxigua-server
-  # 防火墙（只留必要端口）：8189 是 WebRTC 音视频媒体（ICE），摄像头开播和低延迟播放都靠它
+
+  # 防火墙（只留必要端口）：8189 是 WebRTC 音视频媒体（ICE）
   if command -v ufw >/dev/null; then
     ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 1935/tcp
     ufw allow 8189/udp; ufw allow 8189/tcp
     ufw --force enable
     echo "   防火墙已启用：22/80/443/1935 + WebRTC 媒体 8189（8888/8889/19997 不对公网开放）"
   fi
-  echo "   ✅ https://${CONFIG_DOMAIN} 就绪（证书自动续期）"
+  echo "   ✅ HTTPS 就绪：$(for d in $DOMAINS; do printf 'https://%s ' "$d"; done)（证书自动续期）"
 else
-  echo "   跳过域名/HTTPS（后续可按 docs/部署指南-快速命令版.md 第 6 步手动配置）"
+  echo "   跳过域名/HTTPS（之后可加：bash apps/server/scripts/deploy-linux.sh --domain 你的域名 --email 邮箱）"
 fi
 
 echo "── 6.6 App 自动同步（每 6 小时检测本地源码变化并重建 APK）──"

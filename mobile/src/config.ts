@@ -14,26 +14,106 @@ const MANUAL_HOST = "";
  * App 不需要跟着重新打包。启动时由 loadServerUrl() 从本地存储读出（AuthProvider 负责调用）。
  */
 const SERVER_KEY = "starlive.serverUrl";
+/**
+ * 多地址（主 + 备用）：第一个是当前在用的，后面的依次作为故障切换候选。
+ * 域名被封 / 服务器换了域名时，App 不用重新安装——自动尝试下一个能通的地址。
+ */
+const SERVER_LIST_KEY = "starlive.serverUrls";
 let serverUrl: string | null = null;
+let serverFallbacks: string[] = [];
+
+async function persistList(): Promise<void> {
+  try {
+    if (serverUrl) {
+      await AsyncStorage.setItem(SERVER_LIST_KEY, JSON.stringify([serverUrl, ...serverFallbacks]));
+      await AsyncStorage.setItem(SERVER_KEY, serverUrl);
+    } else {
+      await AsyncStorage.removeItem(SERVER_LIST_KEY);
+      await AsyncStorage.removeItem(SERVER_KEY);
+    }
+  } catch {
+    /* 存储失败：本次运行内仍然生效 */
+  }
+}
 
 export async function loadServerUrl(): Promise<string | null> {
   try {
+    const raw = await AsyncStorage.getItem(SERVER_LIST_KEY);
+    const list = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(list)) {
+      const urls = list.filter((x): x is string => typeof x === "string" && !!x);
+      serverUrl = urls[0] ?? null;
+      serverFallbacks = urls.slice(1);
+      if (serverUrl) return serverUrl;
+    }
+    // 兼容旧版本只存了一个地址
     serverUrl = (await AsyncStorage.getItem(SERVER_KEY)) || null;
+    serverFallbacks = [];
   } catch {
     serverUrl = null;
+    serverFallbacks = [];
   }
   return serverUrl;
 }
 
-/** 保存（null = 恢复为打包时的默认地址）并立即生效 */
+/** 保存（null = 恢复为打包时的默认地址）并立即生效；只保留一个地址 = 清空备用列表 */
 export async function setServerUrl(url: string | null): Promise<void> {
   serverUrl = url;
-  try {
-    if (url) await AsyncStorage.setItem(SERVER_KEY, url);
-    else await AsyncStorage.removeItem(SERVER_KEY);
-  } catch {
-    /* 存储失败：本次运行内仍然生效 */
+  serverFallbacks = [];
+  await persistList();
+}
+
+/** 保存一组地址（第一个为首选，其余为备用） */
+export async function setServerUrls(urls: string[]): Promise<void> {
+  const list = urls.filter((u, i) => !!u && urls.indexOf(u) === i);
+  serverUrl = list[0] ?? null;
+  serverFallbacks = list.slice(1);
+  await persistList();
+}
+
+/** 当前在用的地址 + 备用地址（去重，主地址在前） */
+export function serverCandidates(): string[] {
+  return [serverUrl, ...serverFallbacks].filter((x): x is string => !!x);
+}
+
+/**
+ * 当前地址连不上时切到下一个候选（把失败的挪到队尾），返回新地址；没有可切的返回 null。
+ * 只在「网络层失败」时调用——HTTP 4xx/5xx 说明服务器是通的，不该换地址。
+ */
+export async function rotateServer(failedBase: string): Promise<string | null> {
+  const failed = failedBase.replace(/\/+$/, "");
+  const all = serverCandidates().map((u) => u.replace(/\/+$/, ""));
+  if (all.length < 2) return null;
+  const rest = all.filter((u) => u !== failed);
+  if (!rest.length) return null;
+  // 失败的地址挪到队尾而不是删掉：它可能只是临时不通（服务器重启 / 局部网络），留着下次还能试
+  serverUrl = rest[0];
+  serverFallbacks = [...rest.slice(1), failed];
+  await persistList();
+  return serverUrl;
+}
+
+/**
+ * 合并服务器下发的备用域名（后台「备用域名」配置）：只追加不存在的，不动当前首选。
+ * 换域名时运营只需在后台改配置，已安装的 App 下次启动即可拿到新地址并自动切换。
+ */
+export async function mergeServerUrls(extra: string[]): Promise<void> {
+  const all = serverCandidates();
+  let added = false;
+  for (const raw of extra) {
+    const u = normalizeServerUrl(raw);
+    if (u && !all.includes(u)) {
+      all.push(u);
+      added = true;
+    }
   }
+  if (!added) return;
+  // 当前首选保持在最前，其余按原顺序
+  const primary = serverUrl;
+  const rest = all.filter((u) => u !== primary);
+  serverUrl = primary;
+  serverFallbacks = rest;
+  await persistList();
 }
 
 /** 校验并规范化用户输入的服务器地址；不合法返回 null */
