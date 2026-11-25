@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { serverNow } from "../lib/api";
 import type { LotteryInfo } from "./LotteryPanel";
 import type { RedpacketItem } from "./RedpacketPanel";
 
@@ -35,7 +36,7 @@ function LiveEvents({
   const [lotModal, setLotModal] = useState(false);
   const [joined, setJoined] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(serverNow);
 
   // 首帧只登记不弹窗（避免进房被弹窗伏击），之后的新事件自动弹出
   const seenRp = useRef<Set<string> | null>(null);
@@ -45,7 +46,7 @@ function LiveEvents({
   const lotteryActive = lottery && !lottery.drawn;
 
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
+    const t = setInterval(() => setNow(serverNow()), 1000);
     return () => clearInterval(t);
   }, []);
 

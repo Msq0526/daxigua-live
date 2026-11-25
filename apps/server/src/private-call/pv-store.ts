@@ -1,3 +1,4 @@
+import type { PrivateCallBusyMessage } from "@starlive/shared";
 import { exec, q, q1 } from "../common/mysql";
 
 export type PvStatus = "pending" | "active" | "ended" | "rejected";
@@ -166,4 +167,36 @@ export async function listActivePrivateCalls(): Promise<PrivateCall[]> {
     `SELECT ${COLS} FROM private_calls WHERE status IN ('pending', 'active') ORDER BY created_at DESC LIMIT 100`,
   );
   return rows.map(toCall);
+}
+
+/**
+ * 直播间公开的「主播忙碌」状态：只说明主播是不是在私密通话中、还要多久结束。
+ * 不带通话 ID、发起人——同房观众只需要知道要等多久；通话 ID 可直接拼出流地址，绝不能外传。
+ */
+export function busyView(
+  roomId: string,
+  call: { status: string; minutes: number; expiresAt?: number; approvedAt?: number } | null | undefined,
+): PrivateCallBusyMessage | null {
+  if (!call || call.status !== "active") return null;
+  return {
+    roomId,
+    inCall: true,
+    expiresAt: call.expiresAt,
+    minutes: call.minutes,
+    startedAt: call.approvedAt,
+    ts: Date.now(),
+  };
+}
+
+/** 通话结束 / 主播空闲 */
+export function idleView(roomId: string): PrivateCallBusyMessage {
+  return { roomId, inCall: false, ts: Date.now() };
+}
+
+/** 「还要等多久」的人话（给接口报错与界面提示共用） */
+export function waitHint(expiresAt: number | undefined, now = Date.now()): string {
+  const left = Math.max(0, Math.ceil(((expiresAt ?? 0) - now) / 1000));
+  const m = Math.floor(left / 60);
+  const s = left % 60;
+  return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
 }

@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.3.0";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
 const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
-const UPDATED_AT = "2026-11-17";
+const UPDATED_AT = "2026-11-25";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
 const FALLBACK_SIZE = 39244274;
 
@@ -20,6 +20,7 @@ function fmtSize(bytes: number): string {
 }
 
 const FEATURES = [
+  { icon: "📞", title: "私密通话", desc: "一对一视频通话，画面只有你们两人可见，可自选是否开麦 / 开摄像头" },
   { icon: "🎙️", title: "付费连麦", desc: "申请即上麦，主播托管收费；VIP 每月还有免费连麦次数" },
   { icon: "👑", title: "充值等级", desc: "VIP1~10 水果勋章按月点亮，福利逐级递增" },
   { icon: "💬", title: "实时弹幕", desc: "WebSocket 全房广播，礼物特效与进场提示即时同步" },
@@ -166,7 +167,7 @@ export default function AppDownload() {
         <h3 style={{ margin: "0 0 10px", fontSize: 16 }}>🛡️ 安全提示</h3>
         <ul className="muted small" style={{ margin: 0, paddingLeft: 18, lineHeight: 2 }}>
           <li>请<b>只从本官方页面</b>下载大西瓜直播 App，勿通过第三方网站或聊天群里的链接下载安装包。</li>
-          <li>请核对安装包名称、版本号与本页标注一致（如 <code>dxg_v1.1.0.apk</code>）后再安装。</li>
+          <li>请核对安装包名称、版本号与本页标注一致（如 <code>dxg_v{APP_VERSION}.apk</code>）后再安装。</li>
           <li>安装时如被手机管家/杀毒软件拦截，属未知来源应用的常规提醒，核对来源后选择允许即可。</li>
           <li>App 只在本官网分发，<b>不会上架任何应用商店</b>；遇到「大西瓜直播」冒充应用请勿下载并向管理员举报。</li>
         </ul>

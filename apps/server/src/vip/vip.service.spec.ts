@@ -16,6 +16,13 @@ const db = vi.hoisted(() => {
         const key = `${params[0]}:${params[1]}`;
         return [[{ watched_seconds: trialRows.get(key) ?? 0 }], []];
       }
+      if (s.includes("SUM(watched_seconds)")) {
+        // 全站合计：该身份在所有房间的行加总
+        const total = [...trialRows]
+          .filter(([k]) => k.startsWith(`${params[0]}:`))
+          .reduce((n, [, v]) => n + v, 0);
+        return [[{ total }], []];
+      }
       return [[], []];
     }),
     execute: vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -553,11 +560,14 @@ describe("VipService.heartbeat", () => {
     beforeEach(() => {
       // trialRows 是整个文件共享的：上一条用例把这个游客的试看用完了，这里清掉重来
       db.trialRows.delete(`${G}:room_1`);
-      db.q1.mockImplementation(async (sql: string, params: unknown[] = []) =>
-        String(sql).includes("watched_seconds")
-          ? { watched_seconds: db.trialRows.get(`${params[0]}:${params[1]}`) ?? 0 }
-          : null,
-      );
+      db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
+        const s = String(sql);
+        if (!s.includes("AS used")) return null;
+        const used = s.includes("SUM(watched_seconds)")
+          ? [...db.trialRows].filter(([k]) => k.startsWith(`${params[0]}:`)).reduce((n, [, v]) => n + v, 0)
+          : db.trialRows.get(`${params[0]}:${params[1]}`) ?? 0;
+        return { used };
+      });
     });
 
     it("进房签发凭据（guestEntry）：新游客拿到凭据；试看越少凭据寿命越短；用完了不给", async () => {
@@ -625,6 +635,77 @@ describe("VipService.heartbeat", () => {
       expect(await svc().heartbeat("room_1", G, "sid_mine")).toMatchObject({ mode: "trial", playSid: "sid_mine" });
     });
   });
+
+  describe("试看额度按全站累计（默认）：换房间不会重新计时", () => {
+    const U = "u_site_viewer";
+    const baseConfig = {
+      vip_enabled: "true",
+      vip_price_coins: "500",
+      vip_duration_hours: "24",
+      free_trial_seconds: "180",
+      paid_room_enabled: "true",
+    };
+    const clearRows = (prefix: string) => {
+      for (const k of [...db.trialRows.keys()]) if (k.startsWith(`${prefix}:`)) db.trialRows.delete(k);
+    };
+
+    beforeEach(() => {
+      clearRows(U);
+      system.getConfig.mockResolvedValue({ ...baseConfig });
+      // 游客进房不走事务，直接读「已用秒数」：这里按全站合计回答
+      db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
+        const s = String(sql);
+        if (!s.includes("AS used")) return null;
+        const used = s.includes("SUM(watched_seconds)")
+          ? [...db.trialRows].filter(([k]) => k.startsWith(`${params[0]}:`)).reduce((n, [, v]) => n + v, 0)
+          : db.trialRows.get(`${params[0]}:${params[1]}`) ?? 0;
+        return { used };
+      });
+    });
+
+    it("登录观众：在 A 房间看了 120 秒 → 进 B 房间只剩 50 秒；额度用完后回 A / 去 C 都看不了", async () => {
+      db.trialRows.set(`${U}:room_a`, 120);
+      const first = await svc().heartbeat("room_b", U);
+      expect(first).toMatchObject({ ok: true, mode: "trial", remainingSeconds: 50 }); // 120 + 本 tick 10
+      for (let i = 0; i < 5; i++) await svc().heartbeat("room_b", U).catch(() => undefined); // 全站累计到 180（最后一拍即 402）
+      for (const room of ["room_a", "room_b", "room_c"]) {
+        const e = await svc().heartbeat(room, U).catch((err) => err);
+        expect(httpBody(e), room).toEqual({ code: 402, data: { ok: false, reason: "trial_expired" } });
+      }
+    });
+
+    it("游客同样按全站累计：在 A 房间看过 120 秒 → 进 B 房间凭据只剩 75 秒；用完后别的房间也不发", async () => {
+      const G2 = "g:g_site";
+      clearRows(G2);
+      db.trialRows.set(`${G2}:room_a`, 120);
+      play.issue.mockClear();
+      expect(await svc().guestEntry(G2, "room_b")).toEqual({ playSid: "sid_new" });
+      expect(play.issue.mock.calls[0][0].ttlMs).toBe(60_000 + 15_000);
+      db.trialRows.set(`${G2}:room_a`, 180);
+      play.issue.mockClear();
+      expect(await svc().guestEntry(G2, "room_c")).toEqual({ reason: "trial_expired" });
+      expect(play.issue).not.toHaveBeenCalled();
+      clearRows(G2);
+    });
+
+    it("后台把范围切回「每个直播间单独计算」：各房间互不影响", async () => {
+      system.getConfig.mockResolvedValue({ ...baseConfig, trial_scope: "room" });
+      db.trialRows.set(`${U}:room_a`, 180);
+      expect(await svc().heartbeat("room_b", U)).toMatchObject({ ok: true, mode: "trial", remainingSeconds: 170 });
+      const e = await svc().heartbeat("room_a", U).catch((err) => err);
+      expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "trial_expired" } });
+      db.q1.mockImplementation(async (sql: string, params: unknown[] = []) =>
+        String(sql).includes("AS used") ? { used: db.trialRows.get(`${params[0]}:${params[1]}`) ?? 0 } : null,
+      );
+      play.issue.mockClear();
+      // 同一个游客身份：room_a 已用完，room_c 仍是满额度
+      db.trialRows.set("g:g_room:room_a", 180);
+      expect(await svc().guestEntry("g:g_room", "room_a")).toEqual({ reason: "trial_expired" });
+      expect(await svc().guestEntry("g:g_room", "room_c")).toEqual({ playSid: "sid_new" });
+      expect(play.issue.mock.calls[0][0].ttlMs).toBe(90_000);
+      clearRows("g:g_room");
+    });
+  });
 });
 
 describe("VipService.status", () => {
@@ -665,8 +746,19 @@ describe("VipService.settings 默认值兜底", () => {
       vipPriceCoins: 500,
       vipDurationHours: 24,
       freeTrialSeconds: 180,
+      trialScope: "site",
       paidRoomEnabled: true,
       packages: [{ days: 1, coins: 500, permanent: false }],
     });
+  });
+
+  it("试看范围：只有明确配成 room 才按房间各算各的，其它取值一律按全站累计", async () => {
+    system.getConfig.mockResolvedValueOnce({ trial_scope: "room" });
+    expect((await svc().settings()).trialScope).toBe("room");
+    for (const bad of ["", "global", "SITE", undefined]) {
+      system.getConfig.mockResolvedValueOnce({ trial_scope: bad });
+      expect((await svc().settings()).trialScope, String(bad)).toBe("site");
+    }
+    system.getConfig.mockResolvedValue({});
   });
 });

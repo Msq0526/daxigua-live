@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from "react";
+import { serverNow } from "../lib/api";
 
 export interface LotteryInfo {
   id: string;
@@ -40,10 +41,10 @@ function LotteryPanel({
   const [title, setTitle] = useState("幸运抽奖");
   const [winnerCount, setWinnerCount] = useState(1);
   const [durationSec, setDurationSec] = useState(60);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(serverNow);
 
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
+    const t = setInterval(() => setNow(serverNow()), 1000);
     return () => clearInterval(t);
   }, []);
 

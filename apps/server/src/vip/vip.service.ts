@@ -31,6 +31,13 @@ export interface VipSettings {
   vipPriceCoins: number;
   vipDurationHours: number;
   freeTrialSeconds: number;
+  /**
+   * 试看额度的计算范围：
+   * - site（默认）：全站累计——非会员的全部免费试看时间在所有直播间之间共用，
+   *   换房间不会重新计时（此前按房间各算各的，换个房间又是满额度，等于没有限制）；
+   * - room：每个直播间各自一段试看时间。
+   */
+  trialScope: "site" | "room";
   paidRoomEnabled: boolean;
   /** 会员档位列表（后台自定义；days=0 表示永久会员） */
   packages: { days: number; coins: number; permanent: boolean }[];
@@ -92,6 +99,7 @@ export class VipService {
       vipPriceCoins,
       vipDurationHours,
       freeTrialSeconds: Number.isFinite(trial) && trial >= 0 ? Math.floor(trial) : 180,
+      trialScope: cfg.trial_scope === "room" ? "room" : "site",
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",
       packages: parsePackages(cfg.vip_packages, vipDurationHours, vipPriceCoins),
     };
@@ -242,11 +250,16 @@ export class VipService {
    * 同一事务内「原子 UPSERT（单语句累计，无两步写法）+ SELECT 读回最新累计值」；
    * 事务内的读能看到本事务 UPSERT 后的值，判定用累计值含本 tick 贡献，并发心跳不双计/丢计。
    * UPSERT 或读回失败 → 事务回滚 → 异常上抛 500，绝不假装 ok 放行。
+   *
+   * 记账仍按「身份 + 房间」一行一行地累加（保留每个房间的观看数据），
+   * 同时读回该身份在全部房间的合计：试看额度按合计判定（全站累计），换房间不会重新计时。
+   * 同一身份在两个房间同时开着（两个标签页）时，两个事务各自的合计可能少算对方正在写的这 10 秒，
+   * 下一次心跳（10 秒后）读到的合计就补齐了——最多多看一个心跳周期。
    */
   private async bumpTrial(
     userId: string,
     roomId: string,
-  ): Promise<{ watchedSeconds: number }> {
+  ): Promise<{ watchedSeconds: number; totalSeconds: number }> {
     const now = Date.now();
     return tx(async (conn) => {
       await conn.execute(
@@ -261,8 +274,21 @@ export class VipService {
         [userId, roomId],
       );
       const list = rows as Array<{ watched_seconds: string | number }>;
-      return { watchedSeconds: Number(list[0]?.watched_seconds ?? HEARTBEAT_SECONDS) };
+      const [totals] = await conn.query(
+        "SELECT COALESCE(SUM(watched_seconds), 0) AS total FROM watch_trials WHERE user_id = ?",
+        [userId],
+      );
+      const totalRows = totals as Array<{ total: string | number }>;
+      return {
+        watchedSeconds: Number(list[0]?.watched_seconds ?? HEARTBEAT_SECONDS),
+        totalSeconds: Number(totalRows[0]?.total ?? HEARTBEAT_SECONDS),
+      };
     });
+  }
+
+  /** 按试看范围取「已经用掉多少秒」 */
+  private usedTrial(t: { watchedSeconds: number; totalSeconds: number }, scope: VipSettings["trialScope"]): number {
+    return scope === "room" ? t.watchedSeconds : t.totalSeconds;
   }
 
   /**
@@ -409,19 +435,21 @@ export class VipService {
       return { ok: true, mode: "vip", playSid: await this.playSessionFor(subject, roomId, sid, PLAY_SESSION_TTL_MS) };
     }
 
-    // 免费房试看：watch_trials 粘性累计，跨重进/重登/Redis 重启（游客按签名身份，同一张表）
+    // 免费房试看：watch_trials 粘性累计，跨重进/重登/Redis 重启（游客按签名身份，同一张表）。
+    // 默认按全站合计判定：所有直播间共用一段试看额度。
     const t = await this.bumpTrial(trialKey, roomId);
-    if (t.watchedSeconds >= s.freeTrialSeconds) {
+    const used = this.usedTrial(t, s.trialScope);
+    if (used >= s.freeTrialSeconds) {
       // 试看到期：吊销凭据 → 即使客户端无视 402 继续拉流，也会在 2 秒内被拒
       if (sid) await revokePlaySession(sid);
       paymentRequired("trial_expired");
     }
     // 凭据寿命跟随试看剩余时间：到期后最多再活 15 秒（防止客户端停止上报心跳来拖时间）
-    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - t.watchedSeconds) * 1000 + 15_000);
+    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - used) * 1000 + 15_000);
     return {
       ok: true,
       mode: "trial",
-      remainingSeconds: Math.max(s.freeTrialSeconds - t.watchedSeconds, 0),
+      remainingSeconds: Math.max(s.freeTrialSeconds - used, 0),
       playSid: await this.playSessionFor(subject, roomId, sid, ttl),
     };
   }
@@ -432,13 +460,14 @@ export class VipService {
     return issueRoomPlaySession({ subject, roomId, ttlMs });
   }
 
-  /** 该身份在这个房间已经看掉多少秒试看（watch_trials） */
-  private async watchedSecondsOf(subject: string, roomId: string): Promise<number> {
-    const row = await q1("SELECT watched_seconds FROM watch_trials WHERE user_id = ? AND room_id = ? LIMIT 1", [
-      subject,
-      roomId,
-    ]).catch(() => null);
-    return Number((row as { watched_seconds?: string | number } | null)?.watched_seconds ?? 0);
+  /** 该身份已经用掉多少秒试看（watch_trials）；范围是全站时取其在全部房间的合计 */
+  private async usedTrialOf(subject: string, roomId: string, scope: VipSettings["trialScope"]): Promise<number> {
+    const sql =
+      scope === "room"
+        ? "SELECT watched_seconds AS used FROM watch_trials WHERE user_id = ? AND room_id = ? LIMIT 1"
+        : "SELECT COALESCE(SUM(watched_seconds), 0) AS used FROM watch_trials WHERE user_id = ?";
+    const row = await q1(sql, scope === "room" ? [subject, roomId] : [subject]).catch(() => null);
+    return Number((row as { used?: string | number } | null)?.used ?? 0);
   }
 
   /**
@@ -457,11 +486,11 @@ export class VipService {
     if (room.isPaid && (room.pricePerMinCoins ?? 0) > 0) return { reason: "insufficient_balance" };
 
     const s = await this.settings();
-    const watched = await this.watchedSecondsOf(guestSubject, roomId);
-    if (watched >= s.freeTrialSeconds) return { reason: "trial_expired" };
+    const used = await this.usedTrialOf(guestSubject, roomId, s.trialScope);
+    if (used >= s.freeTrialSeconds) return { reason: "trial_expired" };
 
     // 与心跳同一个公式：凭据寿命跟随试看剩余时间，到期后最多再活 15 秒
-    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - watched) * 1000 + 15_000);
+    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - used) * 1000 + 15_000);
     return { playSid: await issueRoomPlaySession({ subject: guestSubject, roomId, ttlMs: ttl }) };
   }
 }

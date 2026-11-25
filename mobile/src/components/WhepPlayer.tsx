@@ -24,6 +24,10 @@ interface Props {
   style?: StyleProp<ViewStyle>;
   /** 原生控制条（播放 / 全屏）：主播放器开着；小窗关掉 */
   controls?: boolean;
+  /** 撑满父容器（全屏通话页用），不用 16:9 的固定比例 */
+  fill?: boolean;
+  /** 画面填充方式：直播默认 contain（不裁切），一对一通话用 cover（铺满屏幕） */
+  objectFit?: "contain" | "cover";
 }
 
 const ICE_TIMEOUT_MS = 1500;
@@ -51,8 +55,11 @@ export default function WhepPlayer({
   onTransport,
   style,
   controls = true,
+  fill = false,
+  objectFit = "contain",
 }: Props) {
   const [stream, setStream] = useState<string | null>(null);
+  const base = fill ? styles.fill : styles.wrap;
   const [mode, setMode] = useState<"webrtc" | "hls" | "connecting">(
     whepUrl ? "connecting" : "hls",
   );
@@ -185,7 +192,7 @@ export default function WhepPlayer({
   // WHEP 未建立时回落 HLS（无 whepUrl 或建立失败）；被拦停时暂停
   if (mode !== "webrtc") {
     return (
-      <View style={[styles.wrap, style]}>
+      <View style={[base, style]}>
         <VideoPlayer src={hlsUrl} live={live} paused={blocked} controls={controls} />
         {mode === "connecting" && !blocked ? (
           <View style={styles.overlay}>
@@ -198,15 +205,15 @@ export default function WhepPlayer({
 
   // WHEP 已建立：渲染 WebRTC 远端画面
   return (
-    <View style={[styles.wrap, style]}>
+    <View style={[base, style]}>
       {stream ? (
         <RTCView
           style={StyleSheet.absoluteFill}
           streamURL={stream}
-          objectFit="contain"
+          objectFit={objectFit}
         />
       ) : (
-        <View style={[styles.wrap, styles.center]}>
+        <View style={[base, styles.center]}>
           <Text style={styles.tip}>正在接收 WebRTC 流…</Text>
         </View>
       )}
@@ -217,6 +224,7 @@ export default function WhepPlayer({
 
 const styles = StyleSheet.create({
   wrap: { width: "100%", aspectRatio: 16 / 9, backgroundColor: "#000" },
+  fill: { flex: 1, width: "100%", backgroundColor: "#000" },
   center: { alignItems: "center", justifyContent: "center" },
   tip: { color: "#e5e7eb", fontSize: 14 },
   overlay: {

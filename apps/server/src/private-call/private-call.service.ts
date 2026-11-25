@@ -12,13 +12,16 @@ import { getRoom } from "../common/room-store";
 import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
 import {
+  busyView,
   createPrivateCall,
   findActiveCallOfRoom,
   findOpenCallOfUser,
   getPrivateCall,
+  idleView,
   listActivePrivateCalls,
   listRoomPrivateCalls,
   setPrivateCallStatus,
+  waitHint,
   type PrivateCall,
 } from "./pv-store";
 import { buildPvPlaybackUrl, buildPvWhepUrl, buildPvWhipUrl, pvOwnerStreamKey, pvStreamKey } from "./pv-stream";
@@ -242,6 +245,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
    * - 主播：pending 队列；接通后拿到看发起者这路流的地址、自己这路流的推流地址 + 播放凭据
    * - 其他观众：什么都不给——流地址本身不鉴权（MediaMTX 只认路径名），凭据就是钥匙，
    *   绝不能出现在非当事人的视图里；callId / userName 也不给。
+   * - 所有人都能拿到 busy：主播是不是在通话中、还要多久结束（不含通话 ID 与发起人）。
    */
   async roomView(roomId: string, userId: string) {
     const cfg = await this.config();
@@ -293,6 +297,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
             }
           : null,
       pendingCount: isParticipant ? pending.length : 0,
+      // 主播忙碌状态：对所有人公开（只有剩余时间）
+      busy: busyView(roomId, active),
     };
   }
 
@@ -354,6 +360,16 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     const { hasPerm } = await import("../common/user-perms");
     if (!(await hasPerm(room.ownerId, "broadcast"))) {
       throw new BizException(ErrorCode.FORBIDDEN, "该主播未开通直播权限，无法发起私密通话", 403);
+    }
+    // 主播正在和别人通话时不接受新申请：否则这笔钱会被冻结着排队，观众也不知道要等到什么时候。
+    // 直接告诉他还要等多久，界面同样会显示倒计时。
+    const ongoing = await findActiveCallOfRoom(roomId);
+    if (ongoing) {
+      throw new BizException(
+        ErrorCode.CONFLICT,
+        `主播正在私密通话中，约 ${waitHint(ongoing.expiresAt)} 后结束，请稍后再发起`,
+        409,
+      );
     }
 
     const pkg = cfg.packages[Math.max(0, packageIndex)] ?? cfg.packages[0];
@@ -424,9 +440,12 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       if (other && other.id !== callId) {
         throw new BizException(ErrorCode.CONFLICT, "你已有一路进行中的私密通话，请先结束");
       }
-      const expiresAt = Date.now() + call.minutes * 60_000;
+      const startedAt = Date.now();
+      const expiresAt = startedAt + call.minutes * 60_000;
       await setPrivateCallStatus(callId, "active", { expiresAt });
       publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "active", expiresAt }));
+      // 全房间：主播进入通话，告诉大家还要等多久（不含通话 ID 与发起人）
+      publishEvent(EVT.PV_BUSY, busyView(call.roomId, { ...call, status: "active", expiresAt, approvedAt: startedAt })!);
     } finally {
       await release();
     }
@@ -471,6 +490,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         await settleOrThrow(call);
         await setPrivateCallStatus(callId, "ended", { endedBy: userId });
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "ended" }));
+        publishEvent(EVT.PV_BUSY, idleView(call.roomId));
       }
       // 通话结束：播放凭据立即作废（流在 2 秒内被拒）
       await revokeCallPlaySession(call.id).catch(() => undefined);
@@ -513,6 +533,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
           await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:expired" });
           await revokeCallPlaySession(fresh.id).catch(() => undefined);
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
+          publishEvent(EVT.PV_BUSY, idleView(fresh.roomId));
           this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档），费用已结算给主播`);
         } else if (
           fresh.status === "active" &&
@@ -525,6 +546,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
           await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:room_offline" });
           await revokeCallPlaySession(fresh.id).catch(() => undefined);
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
+          publishEvent(EVT.PV_BUSY, idleView(fresh.roomId));
           this.logger.warn(`[pv:${fresh.id}] 房间已停播超过 1 分钟，自动挂断并把费用结算给主播`);
         } else if (fresh.status === "pending" && now - fresh.createdAt > PENDING_TTL_MS) {
           // 先退款后落状态：退款失败则保持 pending，下一轮继续重试（不会出现「已取消但没退钱」）

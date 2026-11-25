@@ -27,6 +27,7 @@ export const EVT = {
   MUTE: WS_EVENTS.MUTE,
   MIC_UPDATED: WS_EVENTS.MIC_UPDATED,
   PV_UPDATED: WS_EVENTS.PV_UPDATED,
+  PV_BUSY: WS_EVENTS.PV_BUSY,
   SYSTEM_RELOAD: WS_EVENTS.SYSTEM_RELOAD,
 } as const;
 
@@ -44,6 +45,7 @@ export interface EventPayloads {
   [EVT.MUTE]: { roomId: string; userId?: string; guestId?: string; durationSec?: number };
   [EVT.MIC_UPDATED]: MicSeatMessage;
   [EVT.PV_UPDATED]: import("@starlive/shared").PrivateCallMessage;
+  [EVT.PV_BUSY]: import("@starlive/shared").PrivateCallBusyMessage;
   [EVT.SYSTEM_RELOAD]: { reason: string; ts: number };
 }
 

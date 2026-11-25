@@ -132,11 +132,28 @@ export async function callPlaySession(callId: string, ttlMs: number): Promise<st
       await redis().pexpire(callKey(callId), Math.max(ttlMs, 30_000));
       return s.sid;
     }
+    if (!s) {
+      // 映射还在、会话却读不到（写入失败 / 会话被单独清掉）：用同一个 sid 重建，
+      // 不能换个新 sid——第一个当事人手里已经拿着旧 sid 的播放地址了。
+      const ttl = Math.max(ttlMs, 30_000);
+      await writeSession({ sid: existing, subject: "call", roomId: "", callId }, ttl);
+      await redis().pexpire(callKey(callId), ttl);
+      invalidateCache(`playsess:${existing}`);
+      return existing;
+    }
   }
   const sid = randomBytes(18).toString("base64url");
-  await writeSession({ sid, subject: "call", roomId: "", callId }, Math.max(ttlMs, 30_000));
-  await redis().set(callKey(callId), sid, "PX", Math.max(ttlMs, 30_000));
+  const ttl = Math.max(ttlMs, 30_000);
+  await writeSession({ sid, subject: "call", roomId: "", callId }, ttl);
+  // 只让第一个写入者胜出：双方同时取地址时可能都走到这里，NX 保证两边最终用同一个 sid，
+  // 否则会各发一个凭据（后写的覆盖映射），先拿到的那个会话就成了没人续期的孤儿。
+  const ok = await redis().set(callKey(callId), sid, "PX", ttl, "NX");
   invalidateCache(`playsess:${sid}`);
+  if (ok !== "OK") {
+    const other = await redis().get(callKey(callId));
+    const s = other ? await getPlaySession(other) : null;
+    if (s?.callId === callId) return s.sid;
+  }
   return sid;
 }
 

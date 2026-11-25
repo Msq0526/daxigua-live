@@ -6,6 +6,7 @@ import { cached, invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
 import { issueRoomPlaySession, PLAY_SESSION_TTL_MS } from "../common/play-session";
 import { roomPublishToken, withPublishToken } from "../common/publish-token";
+import { busyView, findActiveCallOfRoom } from "../private-call/pv-store";
 import {
   bindStreamKey,
   countNormalRoomsByOwner,
@@ -205,6 +206,10 @@ export class RoomsService {
       deny = "trial_expired";
     }
 
+    // 主播是否正在私密通话中（公开状态，只有剩余时间，不含通话 ID 与发起人）：
+    // 进房的人一开始就知道要等多久；之后的变化由 pv.busy 房间事件推送
+    const hostBusy = busyView(roomId, await findActiveCallOfRoom(roomId).catch(() => undefined));
+
     const result: Record<string, unknown> = {
       ...room,
       status,
@@ -212,6 +217,7 @@ export class RoomsService {
       playSid,
       // 游客被拒的原因：前端据此直接弹付费墙（登录 / 开通会员），而不是让播放器对着 403 黑屏
       ...(deny ? { watchDenied: deny } : {}),
+      ...(hostBusy ? { hostBusy } : {}),
       // redirect 房（外部拉流源）：ffmpeg 转码 RTMP 入流的 WHEP 会话不稳定且冷路径必 404，
       // 前端先试 WHEP 失败再回落 HLS 白等 1.5s+ → 直接不给 whepUrl，前端走纯 HLS 起播更快。
       ...(room.roomType === "redirect"

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { applyTheme, getTheme, type Theme } from "../lib/theme";
-import { get } from "../lib/api";
+import { get, serverNow } from "../lib/api";
 
 interface VipStatus {
   active?: boolean;
@@ -18,7 +18,7 @@ function normalizeVip(r: VipStatus | null | undefined): { active: boolean; expir
   const active = r.active === true || r.isActive === true;
   const raw = r.expiresAt ?? r.expireAt ?? r.expires;
   const expiresAt = raw !== undefined && raw !== null ? raw : undefined;
-  return { active: active || (expiresAt !== undefined && Number(expiresAt) > Date.now()), expiresAt };
+  return { active: active || (expiresAt !== undefined && Number(expiresAt) > serverNow()), expiresAt };
 }
 
 function formatExpiry(v: number | string | undefined): string {

@@ -21,9 +21,8 @@ interface Props {
 
 /**
  * 付费墙：覆盖在播放器上。
- * - trial_expired：付费房试看结束（服务端 watch_trials 粘性记录，购买 VIP 是唯一恢复方式）
+ * - trial_expired：免费试看结束（服务端按账号在所有直播间累计，换房间不重新计时；开通会员是唯一恢复方式）
  * - insufficient_balance：付费房余额不足，App 内不放收款码，引导去充值页
- * - site_trial_expired：全站直播免费试看 180 秒到期（含 redirect 源房），开通会员畅看全部直播
  */
 export default function PaywallOverlay({
   kind,
@@ -37,22 +36,17 @@ export default function PaywallOverlay({
   onExit,
 }: Props) {
   const balance = kind === "insufficient_balance";
-  const siteTrial = kind === "site_trial_expired";
-  const title = balance ? "余额不足" : siteTrial ? "试看结束" : "试看结束";
+  const title = balance ? "余额不足" : "试看结束";
   const desc = balance
     ? `本直播间 ${pricePerMinCoins ?? 0} 币/分钟，余额不足，请先充值`
-    : siteTrial
-      ? `免费试看已结束，开通会员 ${vipPriceCoins ?? 0} 币 / ${vipDurationHours ?? 24} 小时畅看全部直播`
-      : `开通会员 ${vipPriceCoins ?? 0} 币 / ${vipDurationHours ?? 24} 小时畅看`;
+    : `免费试看已结束，开通会员 ${vipPriceCoins ?? 0} 币 / ${vipDurationHours ?? 24} 小时畅看全部直播间`;
   const hint = balance
     ? "充值入口在「我的」页面，到账由后台人工核对"
-    : siteTrial
-      ? "开通后有效期内畅看全部直播间"
-      : "西瓜币不够开会员？退出后在「我的」页充值";
+    : "试看额度在所有直播间累计，换房间不会重新计时；西瓜币不够可退出后在「我的」页充值";
   return (
     <View style={styles.overlay}>
       <View style={styles.card}>
-        <Text style={styles.emoji}>{balance ? "💸" : siteTrial ? "🎬" : "🔒"}</Text>
+        <Text style={styles.emoji}>{balance ? "💸" : "🎬"}</Text>
         <Text style={styles.title}>{title}</Text>
         <Text style={styles.desc}>{desc}</Text>
         {message ? <Text style={styles.msg}>{message}</Text> : null}

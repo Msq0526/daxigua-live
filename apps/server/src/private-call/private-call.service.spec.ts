@@ -17,7 +17,11 @@ const store = vi.hoisted(() => ({
   listRoomPrivateCalls: vi.fn(async () => []),
   setPrivateCallStatus: vi.fn(async () => undefined),
 }));
-vi.mock("./pv-store", () => store);
+// 查库函数用桩；busyView / idleView / waitHint 是纯函数，用真实实现（要测的正是「公开状态里带了什么」）
+vi.mock("./pv-store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./pv-store")>()),
+  ...store,
+}));
 
 const roomStore = vi.hoisted(() => ({ getRoom: vi.fn() }));
 vi.mock("../common/room-store", () => roomStore);
@@ -43,7 +47,12 @@ const wallet = vi.hoisted(() => ({
 vi.mock("../common/wallet-store", () => wallet);
 
 const bus = vi.hoisted(() => ({ publishEvent: vi.fn() }));
-vi.mock("../common/event-bus", () => ({ EVT: { PV_UPDATED: "pv.updated" }, publishEvent: bus.publishEvent }));
+vi.mock("../common/event-bus", () => ({
+  EVT: { PV_UPDATED: "pv.updated", PV_BUSY: "pv.busy" },
+  publishEvent: bus.publishEvent,
+}));
+
+const busyEvents = () => bus.publishEvent.mock.calls.filter((c) => c[0] === "pv.busy").map((c) => c[1]);
 
 vi.mock("../common/admin", () => ({
   resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] as string[] })),
@@ -109,6 +118,23 @@ describe("PrivateCallService.roomView 隐私边界", () => {
     // 整个响应里不得出现任何通话 id
     expect(JSON.stringify(v)).not.toContain("pv_abc");
     expect(JSON.stringify(v)).not.toContain("pv_def");
+  });
+
+  it("主播忙碌状态对所有人公开：有剩余时间，但没有通话 id、没有在和谁通话", async () => {
+    const expiresAt = Date.now() + 5 * 60_000;
+    store.listRoomPrivateCalls.mockResolvedValue([
+      callOf({ status: "active", expiresAt, approvedAt: Date.now() - 60_000 }),
+    ]);
+    for (const viewer of ["u_stranger", "u_owner", "u_caller"]) {
+      const v = await svc().roomView("room_1", viewer);
+      expect(v.busy).toMatchObject({ roomId: "room_1", inCall: true, expiresAt, minutes: 30 });
+      expect(JSON.stringify(v.busy)).not.toContain("pv_abc");
+      expect(JSON.stringify(v.busy)).not.toContain("u_caller");
+      expect(JSON.stringify(v.busy)).not.toContain("来电者");
+    }
+    // 没有进行中的通话 → null
+    store.listRoomPrivateCalls.mockResolvedValue([callOf()]);
+    expect((await svc().roomView("room_1", "u_stranger")).busy).toBeNull();
   });
 
   it("发起者：myCall 同步下发 callId（= id）与推流地址；不泄露资金托管的内部字段", async () => {
@@ -177,6 +203,54 @@ describe("PrivateCallService.apply：申请即冻结（钱不进主播钱包）"
     store.findOpenCallOfUser.mockResolvedValueOnce(callOf() as never);
     await expect(svc().apply("room_1", "u_caller", "来电者", 0)).rejects.toMatchObject({ code: ErrorCode.CONFLICT });
     expect(wallet.escrowCoins).not.toHaveBeenCalled();
+  });
+
+  it("主播正在和别人通话 → 不接受新申请（不冻结钱），并告知还要等多久", async () => {
+    store.findActiveCallOfRoom.mockResolvedValueOnce(
+      callOf({ id: "pv_other", userId: "u_other", status: "active", expiresAt: Date.now() + 125_000 }) as never,
+    );
+    const e = await svc().apply("room_1", "u_caller", "来电者", 0).catch((err) => err);
+    expect(e).toMatchObject({ code: ErrorCode.CONFLICT });
+    expect(e.message).toContain("主播正在私密通话中");
+    expect(e.message).toContain("2 分");
+    // 不泄露正在通话的是谁
+    expect(e.message).not.toContain("u_other");
+    expect(wallet.escrowCoins).not.toHaveBeenCalled();
+    expect(store.createPrivateCall).not.toHaveBeenCalled();
+  });
+});
+
+describe("PrivateCallService 房间公开状态（pv.busy）", () => {
+  it("接通 → 广播「主播通话中 + 到期时间」，载荷不含通话 id / 发起人", async () => {
+    store.getPrivateCall.mockResolvedValue(callOf({ minutes: 30 }));
+    await svc().approve("pv_abc", "u_owner");
+    const [msg] = busyEvents();
+    expect(busyEvents()).toHaveLength(1);
+    expect(msg).toMatchObject({ roomId: "room_1", inCall: true, minutes: 30 });
+    expect(msg.expiresAt - Date.now()).toBeGreaterThan(29 * 60_000);
+    expect(JSON.stringify(msg)).not.toContain("pv_abc");
+    expect(JSON.stringify(msg)).not.toContain("u_caller");
+  });
+
+  it("挂断进行中的通话 → 广播「主播空闲」", async () => {
+    store.getPrivateCall.mockResolvedValue(callOf({ status: "active", expiresAt: Date.now() + 60_000 }));
+    await svc().end("pv_abc", "u_caller");
+    expect(busyEvents()).toEqual([expect.objectContaining({ roomId: "room_1", inCall: false })]);
+  });
+
+  it("拒绝 / 取消待审批的申请：不改变主播忙碌状态，不发 pv.busy", async () => {
+    store.getPrivateCall.mockResolvedValue(callOf());
+    await svc().reject("pv_abc", "u_owner");
+    await svc().end("pv_def", "u_caller").catch(() => undefined);
+    expect(busyEvents()).toHaveLength(0);
+  });
+
+  it("到期自动挂断 → 广播「主播空闲」", async () => {
+    const expired = callOf({ status: "active", expiresAt: Date.now() - 1000 });
+    store.listActivePrivateCalls.mockResolvedValue([expired]);
+    store.getPrivateCall.mockResolvedValue(expired);
+    await svc().sweepExpired();
+    expect(busyEvents()).toEqual([expect.objectContaining({ roomId: "room_1", inCall: false })]);
   });
 });
 

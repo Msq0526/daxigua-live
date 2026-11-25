@@ -88,6 +88,7 @@ const VIP_KEYS = [
   "vip_duration_hours",
   "vip_packages",
   "free_trial_seconds",
+  "trial_scope",
 ] as const;
 
 /** VIP 档位编辑行（days=0 表示永久会员） */
@@ -1401,6 +1402,17 @@ export default function AdminSettings() {
                 placeholder="60"
                 onChange={(e) => setVipForm({ ...vipForm, free_trial_seconds: e.target.value })}
               />
+            </div>
+            <div className="field">
+              <label>试看范围</label>
+              <select
+                className="select"
+                value={vipForm.trial_scope === "room" ? "room" : "site"}
+                onChange={(e) => setVipForm({ ...vipForm, trial_scope: e.target.value })}
+              >
+                <option value="site">全站累计（所有直播间共用一段试看，换房间不重新计时）</option>
+                <option value="room">每个直播间单独计算</option>
+              </select>
             </div>
           </div>
           <div className="field">

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { DanmakuMessage } from "@starlive/shared";
 import EntryMessage, { entryOf } from "./EntryMessage";
+import { serverNow } from "../lib/api";
 
 const EMOJIS = [
   "😀", "😂", "🤣", "😍", "😎", "🥳", "😭", "🤔",
@@ -10,7 +11,7 @@ const EMOJIS = [
 ];
 
 function fmtCountdown(until: number): string {
-  const s = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  const s = Math.max(0, Math.ceil((until - serverNow()) / 1000));
   if (s >= 3600) return `${Math.ceil(s / 3600)} 小时`;
   if (s >= 60) return `${Math.ceil(s / 60)} 分钟`;
   return `${s} 秒`;
@@ -63,7 +64,7 @@ export default function ChatPanel({
   }, [messages.length]);
 
   // 是否禁言由 props 直接判定；倒计时刷新下放到 MutedBanner，避免整面板每秒重渲染
-  const isMuted = mutedUntil === Infinity || mutedUntil > Date.now();
+  const isMuted = mutedUntil === Infinity || mutedUntil > serverNow();
 
   const submit = () => {
     if (!text.trim() || isMuted) return;

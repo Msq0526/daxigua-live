@@ -15,6 +15,23 @@ interface ApiBody {
   data?: unknown;
 }
 
+/* ---------------- 服务器时间 ---------------- */
+/** 本机与服务器的时间差（服务器时间 − 本机时间）。设备时钟不准时，倒计时 / 到期判断以服务器时间为准 */
+let clockOffsetMs = 0;
+function syncClock(res: Response) {
+  const d = res.headers.get("date");
+  if (!d) return;
+  const server = Date.parse(d);
+  if (!Number.isFinite(server)) return;
+  const offset = server - Date.now();
+  // Date 头精确到秒：与现有偏差不到 2 秒就不动，免得每次请求都让倒计时跳一下
+  if (Math.abs(offset - clockOffsetMs) >= 2000) clockOffsetMs = offset;
+}
+/** 服务器当前时间（毫秒）：凡是和接口返回的时间戳比大小，都用它，不用 Date.now() */
+export function serverNow(): number {
+  return Date.now() + clockOffsetMs;
+}
+
 export async function api<T = unknown>(
   path: string,
   options: RequestInit = {},
@@ -27,6 +44,7 @@ export async function api<T = unknown>(
     },
     ...options,
   });
+  syncClock(res);
 
   let body: ApiBody;
   try {

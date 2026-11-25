@@ -25,6 +25,11 @@ export const WS_EVENTS = {
   MIC_UPDATED: "mic.updated",
   /** 1v1 私密视频通话状态变化（仅双方与后台消费） */
   PV_UPDATED: "pv.updated",
+  /**
+   * 直播间的「主播忙碌」状态：主播正在私密通话中 / 通话结束。全房间广播，
+   * 只带剩余时间，不带通话 ID 与发起人——同房观众只需要知道要等多久，不需要知道在和谁通话。
+   */
+  PV_BUSY: "pv.busy",
   /** 全站广播：要求所有在线页面刷新（维护模式切换 / 管理员手动触发） */
   SYSTEM_RELOAD: "system.reload",
 } as const;
@@ -181,5 +186,19 @@ export interface PrivateCallMessage {
   minutes: number;
   /** 通话到期时间戳（ms），active 才有 */
   expiresAt?: number;
+  ts: number;
+}
+
+/** 直播间公开的「主播忙碌」状态（不含通话 ID / 发起人） */
+export interface PrivateCallBusyMessage {
+  roomId: string;
+  /** true = 主播正在私密通话中 */
+  inCall: boolean;
+  /** 通话到期时间戳（ms）；inCall 为 true 时有 */
+  expiresAt?: number;
+  /** 本档通话时长（分钟） */
+  minutes?: number;
+  /** 接通时间戳（ms） */
+  startedAt?: number;
   ts: number;
 }

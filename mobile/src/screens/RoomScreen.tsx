@@ -2,16 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   BackHandler,
-  FlatList,
   Image,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
+  type TextStyle,
+  type ViewStyle,
 } from "react-native";
 import { io, type Socket } from "socket.io-client";
 import {
@@ -29,6 +28,7 @@ import {
   type EntryEffectTier,
   type GiftDef,
   type LotteryInfo,
+  type PvBusy,
   type LotteryStatus,
   type RedpacketItem,
   type RoomDetail,
@@ -45,22 +45,17 @@ import {
   withPlayToken,
 } from "../config";
 import { useAuth } from "../auth/AuthContext";
-import {
-  Animated,
-  Easing,
-  type StyleProp,
-  TextStyle,
-  ViewStyle,
-} from "react-native";
+import { Animated, Easing } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import WhepPlayer from "../components/WhepPlayer";
-import MicBoard from "../components/MicBoard";
-import PvBoard from "../components/PvBoard";
-import { useWhipPublish } from "../hooks/useWhipPublish";
-import { useMic, usePvCall } from "../hooks/useRoomInteractions";
 import GiftFxOverlay, { type GiftFxItem } from "../components/GiftFxOverlay";
-import { giftEmoji, giftTier } from "../lib/gift-emoji";
 import PaywallOverlay from "../components/PaywallOverlay";
-import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../utils/watch-access";
+import BottomSheet from "../components/BottomSheet";
+import ToolButton from "../components/ToolButton";
+import CallScreen from "./CallScreen";
+import { giftEmoji, giftTier } from "../lib/gift-emoji";
+import { useWhipPublish } from "../hooks/useWhipPublish";
+import { mmss, secondsUntil, useMic, usePvCall, useTicker } from "../hooks/useRoomInteractions";
 
 interface Props {
   roomId: string;
@@ -69,11 +64,8 @@ interface Props {
   onNeedMe?: () => void;
 }
 
-function fmtMMSS(total: number): string {
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
+/** 底部弹层：礼物 / 连麦 / 私密通话 / 红包抽奖 */
+type Sheet = "gift" | "mic" | "call" | "interact" | null;
 
 /** 进场消息档位样式（tier0 灰字不进 map，走默认） */
 const TIER_BADGE: Record<Exclude<EntryEffectTier, 0>, string> = {
@@ -100,8 +92,16 @@ function entryStyles(tier: EntryEffectTier | undefined): {
   }
 }
 
+/**
+ * 直播间（观看端）。
+ * 页面自上而下只有四块：播放器（含连麦小窗、试看倒计时、付费墙）、状态条、弹幕区、
+ * 底部的输入栏 + 一排功能入口。礼物 / 连麦 / 私密通话 / 红包抽奖都收在底部弹层里，
+ * 想用什么再拉开——不再把所有功能平铺在页面上。
+ * 私密通话接通后进入独立的全屏通话页（CallScreen），缩小后这里留一条可以点回来的状态条。
+ */
 export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const { user } = useAuth();
+  const insets = useSafeAreaInsets();
   const isSuperAdmin = !!user?.isSuperAdmin;
   const [room, setRoom] = useState<RoomDetail | null>(null);
   const [giftFx, setGiftFx] = useState<GiftFxItem | null>(null);
@@ -109,7 +109,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
    * 播放凭据：进房时服务端签发（room.playSid），观看心跳每次续期；
    * 心跳返回了不同的凭据（旧会话失效后新签的）时以心跳的为准。拉流地址不带它会被流服务器拒绝。
    */
-  const [heartSid, setHeartSid] = useState<string | undefined>();
+  const [heartSid, setHeartSid] = useState<string | undefined>(undefined);
   const playSid = heartSid ?? room?.playSid;
   const playSidRef = useRef<string | undefined>(undefined);
   playSidRef.current = playSid;
@@ -120,26 +120,20 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const [error, setError] = useState("");
   const [transport, setTransport] = useState<"webrtc" | "hls" | "">("");
   const [vip, setVip] = useState<VipStatus | null>(null);
-  /** vipState 就绪标记：/vip/status 首次返回（或失败）后才启动全站试看计时，避免会员被误拦 */
-  const [vipChecked, setVipChecked] = useState(false);
-  /** 全站试看倒计时（本房间一次，刷新页面重新计）；null = 不适用（会员/房主/admin/付费房） */
-  const [siteTrialLeft, setSiteTrialLeft] = useState<number | null>(null);
   const [paywall, setPaywall] = useState<WatchDenyReason | null>(null);
   const [trialLeft, setTrialLeft] = useState<number | null>(null);
   const [payBusy, setPayBusy] = useState(false);
   const [payMsg, setPayMsg] = useState("");
   const [banner, setBanner] = useState<RoomEntryMessage | null>(null);
-  /** 红包/抽奖面板开关（与礼物行同级的图标按钮切换） */
-  const [panel, setPanel] = useState<"none" | "redpacket" | "lottery">("none");
+  const [sheet, setSheet] = useState<Sheet>(null);
+  const [interactTab, setInteractTab] = useState<"redpacket" | "lottery">("redpacket");
   const [redpackets, setRedpackets] = useState<RedpacketItem[]>([]);
   const [lottery, setLottery] = useState<LotteryInfo | null>(null);
   const [lotteryStatus, setLotteryStatus] = useState<LotteryStatus | null>(null);
-  /** 抢红包结果 toast（金额 / 错误文案，3s 自动消失） */
-  const [rpToast, setRpToast] = useState<{ text: string; ok: boolean } | null>(null);
-  const rpToastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** 抽奖倒计时（每秒跳一次，仅面板打开且有活动抽奖时计算） */
-  const [lotteryTick, setLotteryTick] = useState(Date.now());
-  /** 面板发送表单 */
+  /** 操作结果 toast（抢红包金额 / 错误文案，3s 自动消失） */
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 红包 / 抽奖表单
   const [rpTotal, setRpTotal] = useState("100");
   const [rpCount, setRpCount] = useState("10");
   const [rpMode, setRpMode] = useState<"random" | "equal">("random");
@@ -148,13 +142,22 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const [ltWinners, setLtWinners] = useState("1");
   const [ltDuration, setLtDuration] = useState("60");
   const [ltBusy, setLtBusy] = useState(false);
+  /** 选中的通话档位（发起前选） */
+  const [callPkg, setCallPkg] = useState(0);
   const bannerAnim = useRef(new Animated.Value(0)).current;
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const socketRef = useRef<Socket | null>(null);
-  const listRef = useRef<FlatList<DanmakuItem>>(null);
+  const chatRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  /** 用户往上翻聊天记录时不再自动滚到底（回到离底部 80px 以内恢复） */
+  const nearBottomRef = useRef(true);
   const paywallRef = useRef<WatchDenyReason | null>(null);
-  const vipRef = useRef<VipStatus | null>(null);
-  vipRef.current = vip;
+
+  const closeSheet = useCallback(() => {
+    setSheet(null);
+    setToast(null);
+  }, []);
+  const sheetRef = useRef<Sheet>(null);
+  sheetRef.current = sheet;
 
   // tier3 顶部横幅：slide-down 进入，3s 后 state 移除（用 ref 持有最新 banner，避免重挂监听）
   const bannerRef = useRef<((m: RoomEntryMessage) => void) | null>(null);
@@ -189,27 +192,24 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       if (v) setVip(v);
     } catch (e) {
       setError((e as Error).message);
-    } finally {
-      // vipState 就绪（无论成功/失败）：全站试看计时以此为启动前提
-      setVipChecked(true);
     }
   }, [roomId]);
 
   useEffect(() => {
     void load();
-
   }, [load]);
+
   // ── 连麦 / 1v1 私密通话：只在平台开播房里有（推拉流导入的观看房仅可观看） ──
   const isNormalRoom = room?.roomType !== "redirect";
   const mic = useMic(roomId, isNormalRoom);
-  const pv = usePvCall(roomId, isNormalRoom);
+  const pv = usePvCall(roomId, isNormalRoom, room?.hostBusy);
 
   /**
    * 连麦申请被同意后，把自己的摄像头推到麦位。推流地址带申请人的推流令牌（mic/publish 下发）——
    * 麦位路径名对全房间公开，没有令牌谁都能往这个麦位推自己的画面。
    */
   const micActiveId = mic.info?.myApplication?.status === "active" ? mic.info.myApplication.id : undefined;
-  const [micWhip, setMicWhip] = useState<string | undefined>();
+  const [micWhip, setMicWhip] = useState<string | undefined>(undefined);
   useEffect(() => {
     setMicWhip(undefined);
     if (!micActiveId) return;
@@ -224,31 +224,68 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       cancelled = true;
     };
   }, [micActiveId]);
-  const micPubError = useWhipPublish(micWhip);
+  const micPub = useWhipPublish(micWhip);
 
   /**
    * 私密通话里我这一路的推流：发起者推 pv_<id>，主播推 pvo_<id>（双向通话，对方看这一路）。
    * 地址在接通后才下发，已带推流令牌；挂断 / 离开页面即停。
+   * 建连时的麦克风 / 摄像头开关取发起者在下单时选的（主播默认都开）。
    */
   const pvMyWhip = pv.view?.isOwner
-    ? pv.view.ownerView?.active
-      ? normalizeStreamUrl(pv.view.ownerView.active.ownerWhipUrl)
+    ? pv.ownerActive
+      ? normalizeStreamUrl(pv.ownerActive.ownerWhipUrl)
       : undefined
-    : pv.view?.myCall?.status === "active"
-      ? normalizeStreamUrl(pv.view.myCall.whipUrl)
+    : pv.myActive
+      ? normalizeStreamUrl(pv.myActive.whipUrl)
       : undefined;
-  const pvPubError = useWhipPublish(pvMyWhip);
+  const pvPub = useWhipPublish(pvMyWhip, undefined, pv.devices);
+
+  /** 通话页：接通后自动打开（并收起底部弹层）；「缩小」回到直播间，这里留一条可以点回来的状态条 */
+  const [callMinimized, setCallMinimized] = useState(false);
+  useEffect(() => {
+    setCallMinimized(false);
+    if (pv.inCall) setSheet(null);
+  }, [pv.inCall]);
+  const callPeer = pv.myActive
+    ? {
+        name: room?.title ?? "主播",
+        minutes: pv.myActive.minutes,
+        expiresAt: pv.myActive.expiresAt,
+        peerWhepUrl: pv.myActive.peerWhepUrl,
+        peerPlaybackUrl: pv.myActive.peerPlaybackUrl,
+        hangup: () => pv.end(pv.myActive!.callId),
+      }
+    : pv.ownerActive
+      ? {
+          name: pv.ownerActive.userName,
+          minutes: pv.ownerActive.minutes,
+          expiresAt: pv.ownerActive.expiresAt,
+          peerWhepUrl: pv.ownerActive.whepUrl,
+          peerPlaybackUrl: pv.ownerActive.playbackUrl,
+          hangup: () => pv.end(pv.ownerActive!.id),
+        }
+      : null;
+
+  // 主播「还要等多久」与通话剩余时间按到期时间实时算：有需要时每秒走一次
+  // 抽奖倒计时也走它（面板打开且有活动抽奖时才计时）
+  const tick = useTicker(
+    !!pv.hostBusy || pv.inCall || !!pv.myPending || (sheet === "interact" && !!lottery && !lottery.drawn),
+  );
+  // 按套餐时长封顶：本地时钟与服务器有几秒偏差时，别显示成「还要等 20:15」
+  const hostBusyLeft =
+    pv.hostBusy && !pv.inCall
+      ? Math.min(secondsUntil(pv.hostBusy.expiresAt, tick), (pv.hostBusy.minutes ?? Infinity) * 60)
+      : null;
+  const callLeft = callPeer ? secondsUntil(callPeer.expiresAt, tick) : 0;
 
   // ── 按需转推（redirect 房的 flv/直链源）：App 播放器只支持 HLS，
   // 打开房间时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
   const isFlvRoom = /\.flv(\?|$)/i.test(room?.playbackUrl ?? "");
   const [odUrl, setOdUrl] = useState<string | null>(null);
-  const [odBusy, setOdBusy] = useState(false);
   const [odError, setOdError] = useState("");
   useEffect(() => {
     if (!room || room.roomType !== "redirect" || !isFlvRoom) return;
     let cancelled = false;
-    setOdBusy(true);
     setOdError("");
     roomApi
       .playRedirect(roomId)
@@ -257,9 +294,6 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       })
       .catch((e: unknown) => {
         if (!cancelled) setOdError((e as Error).message || "转推启动失败");
-      })
-      .finally(() => {
-        if (!cancelled) setOdBusy(false);
       });
     return () => {
       cancelled = true;
@@ -271,12 +305,18 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   micRefreshRef.current = mic.refresh;
   const pvRefreshRef = useRef(pv.refresh);
   pvRefreshRef.current = pv.refresh;
+  const pvBusyRef = useRef(pv.onBusyEvent);
+  pvBusyRef.current = pv.onBusyEvent;
 
-  // 安卓返回键：退出直播间（否则按返回键直接退出整个 App）
+  // 安卓返回键：先收起弹层 / 通话页之外的东西，再退出直播间（否则按返回键直接退出整个 App）
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (sheetRef.current) {
+        setSheet(null);
+        return true;
+      }
       onBackRef.current();
       return true;
     });
@@ -314,28 +354,29 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     loadLotteryStatus();
   }, [loadRedpackets, loadLottery, loadLotteryStatus]);
 
-  /** 面板 toast：抢红包金额/失败文案，3s 自动消失 */
-  const showRpToast = useCallback((text: string, ok: boolean) => {
-    if (rpToastTimer.current) clearTimeout(rpToastTimer.current);
-    setRpToast({ text, ok });
-    rpToastTimer.current = setTimeout(() => setRpToast(null), 3000);
+  /** 操作结果 toast：3s 自动消失 */
+  const showToast = useCallback((text: string, ok: boolean) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ text, ok });
+    toastTimer.current = setTimeout(() => setToast(null), 3000);
   }, []);
 
-  // 抽奖进行中每秒跳一次倒计时（面板打开时才渲染剩余时间）
-  useEffect(() => {
-    if (panel !== "lottery" || !lottery || lottery.drawn) return;
-    const t = setInterval(() => setLotteryTick(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [panel, lottery]);
-
-  // 卸载清理 toast 定时器
+  // 卸载清理定时器
   useEffect(() => {
     return () => {
-      if (rpToastTimer.current) clearTimeout(rpToastTimer.current);
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      if (bannerTimer.current) clearTimeout(bannerTimer.current);
     };
   }, []);
 
-  // 观看心跳：每 10 秒；房主自己（mode=owner）跳过；402 → 弹付费墙并停发心跳（购买成功后由 resumeRef 恢复）
+  // 新消息到达时弹幕区滚到底（用户正在往上翻时不打扰）
+  useEffect(() => {
+    const el = chatRef.current;
+    if (el && nearBottomRef.current) requestAnimationFrame(() => el.scrollToEnd({ animated: false }));
+  }, [messages]);
+
+  // 观看心跳：每 10 秒；谁都要发（房主免票但凭据同样靠它续期）；
+  // 402 → 弹付费墙并停发心跳（购买成功后由 resumeRef 恢复）
   const resumeHeartbeatRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     let stopped = false;
@@ -363,17 +404,12 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         setPaywall(null);
         // 服务端给了新的播放凭据（旧会话已失效）：换上，播放地址随之更新
         if (hb.playSid && hb.playSid !== playSidRef.current) setHeartSid(hb.playSid);
-        if (hb.mode === "owner") {
+        if (hb.mode === "owner" || hb.mode === "vip") {
           setTrialLeft(null);
           return;
         }
-        // 服务端持久化 watchedSeconds（退出重进/重登不重置）；优先用它推剩余时间
-        const free = vipRef.current?.freeTrialSeconds;
-        if (typeof hb.watchedSeconds === "number" && typeof free === "number") {
-          setTrialLeft(Math.max(0, free - hb.watchedSeconds));
-        } else if (typeof hb.remainingSeconds === "number") {
-          setTrialLeft(hb.remainingSeconds);
-        }
+        // 剩余试看时间以服务端为准（试看额度全站累计，所有直播间共用）
+        if (typeof hb.remainingSeconds === "number") setTrialLeft(hb.remainingSeconds);
       } catch {
         /* 心跳失败静默，下个周期重试 */
       } finally {
@@ -396,7 +432,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     };
   }, [roomId]);
 
-  // 进出房间 + 弹幕/礼物/在线人数
+  // 进出房间 + 弹幕/礼物/在线人数/麦位/通话状态
   useEffect(() => {
     let socket: Socket | null = null;
     let cancelled = false;
@@ -441,7 +477,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
             ...prev.slice(-199),
             {
               id: `gift_${Date.now()}`,
-              name: "系统",
+              name: "礼物",
               content: `${m.fromName} 送出 ${m.giftName} ×${m.count}`,
               ts: Date.now(),
             },
@@ -465,6 +501,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket.on("pv.updated", (m: { roomId?: string }) => {
         if (!m?.roomId || m.roomId === roomId) pvRefreshRef.current();
       });
+      // 主播进入 / 结束私密通话：全房间公开的忙碌状态（只有剩余时间）
+      socket.on("pv.busy", (m: PvBusy & { roomId?: string }) => pvBusyRef.current(m));
       // 红包/抽奖事件驱动刷新（与 Web Room.tsx 同一套事件）
       socket.on("redpacket.created", (p: { roomId?: string }) => {
         if (p?.roomId && p.roomId !== roomId) return;
@@ -503,7 +541,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket.on("presence", (p: { registeredCount: number }) => {
         setRoom((prev) => (prev ? { ...prev, viewerCount: p.registeredCount } : prev));
       });
-      socket.on("connect_error", (e: Error) => setError(`聊天连接失败：${e.message}`));
+      socket.on("connect_error", () => setError("聊天连接失败，正在重连…"));
     })();
 
     return () => {
@@ -512,45 +550,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket?.disconnect();
       socketRef.current = null;
     };
-  }, [roomId]);
-
-  // 退出直播间清理横幅定时器
-  useEffect(() => {
-    return () => {
-      if (bannerTimer.current) clearTimeout(bannerTimer.current);
-    };
-  }, []);
-
-  /**
-   * 全站试看门禁（本房间一次，刷新页面重新计）：
-   * 非会员/游客进任何直播房（普通 active 房 + redirect 源房）试看 180 秒后弹会员遮罩；
-   * 会员/房主/admin 不受限；付费房不叠加（走服务端按分钟计费链路）。
-   * vipState 缓存 60s：vip 由 /vip/status 拉取（进房一次 + 购买后刷新）。
-   */
-  const siteTrialApplies =
-    !!room && vipChecked && needsSiteTrial(user, room, { active: vip?.active });
-  useEffect(() => {
-    if (!siteTrialApplies) {
-      setSiteTrialLeft(null);
-      return;
-    }
-    setSiteTrialLeft(SITE_TRIAL_SECONDS);
-    const t = setInterval(() => {
-      setSiteTrialLeft((s) => {
-        if (s == null) return null;
-        if (s <= 1) {
-          clearInterval(t);
-          // 标记本地门禁原因：防止服务端心跳（redirect/免费房返回 ok）把遮罩清掉
-          paywallRef.current = "site_trial_expired";
-          setPaywall((p) => p ?? "site_trial_expired");
-          setTrialLeft(null);
-          return 0;
-        }
-        return s - 1;
-      });
-    }, 1000);
-    return () => clearInterval(t);
-  }, [siteTrialApplies]);
+  }, [roomId, loadRedpackets, loadLottery, loadLotteryStatus]);
 
   const sendDanmaku = async () => {
     const content = text.trim();
@@ -568,13 +568,18 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     }
   };
 
+  const refreshCoins = async () => {
+    const w = await walletApi.balance().catch(() => null);
+    if (w) setCoins(w.coins);
+  };
+
   const sendGift = async (gift: GiftDef) => {
     try {
       await giftApi.send(roomId, gift.id, 1);
-      const w = await walletApi.balance().catch(() => null);
-      if (w) setCoins(w.coins);
+      await refreshCoins();
+      showToast(`已送出 ${giftEmoji(gift.id)} ${gift.name}`, true);
     } catch (e) {
-      setError((e as Error).message);
+      showToast((e as Error).message, false);
     }
   };
 
@@ -583,13 +588,12 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const claimRedpacket = async (id: string) => {
     try {
       const r = await redpacketApi.claim(id);
-      showRpToast(`🎉 抢到 ${r.amount} 币`, true);
+      showToast(`🎉 抢到 ${r.amount} 币`, true);
     } catch (e) {
-      showRpToast((e as Error).message, false);
+      showToast((e as Error).message, false);
     } finally {
       loadRedpackets();
-      const w = await walletApi.balance().catch(() => null);
-      if (w) setCoins(w.coins);
+      await refreshCoins();
     }
   };
 
@@ -598,18 +602,17 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     const total = Math.floor(Number(rpTotal));
     const count = Math.floor(Number(rpCount));
     if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(count) || count < 1) {
-      showRpToast("请填写有效的金额与个数", false);
+      showToast("请填写有效的金额与个数", false);
       return;
     }
     setRpBusy(true);
     try {
       await redpacketApi.create(roomId, total, count, rpMode);
-      showRpToast("🧧 红包已发出", true);
+      showToast("🧧 红包已发出", true);
       loadRedpackets();
-      const w = await walletApi.balance().catch(() => null);
-      if (w) setCoins(w.coins);
+      await refreshCoins();
     } catch (e) {
-      showRpToast((e as Error).message, false);
+      showToast((e as Error).message, false);
     } finally {
       setRpBusy(false);
     }
@@ -620,9 +623,9 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const joinLottery = async (id: string) => {
     try {
       await lotteryApi.join(id);
-      showRpToast("✅ 已参与抽奖", true);
+      showToast("✅ 已参与抽奖", true);
     } catch (e) {
-      showRpToast((e as Error).message, false);
+      showToast((e as Error).message, false);
     } finally {
       loadLottery();
     }
@@ -635,13 +638,11 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       const r = await lotteryApi.draw(id);
       // 开奖后服务端已清除当前抽奖：直接用返回值展示中奖名单
       setLottery((prev) =>
-        prev && prev.id === id
-          ? { ...prev, drawn: true, winners: r.winnerNames ?? r.winners }
-          : prev,
+        prev && prev.id === id ? { ...prev, drawn: true, winners: r.winnerNames ?? r.winners } : prev,
       );
-      showRpToast(`🎊 开奖完成：${(r.winnerNames ?? r.winners).join("、") || "无人参与"}`, true);
+      showToast(`🎊 开奖完成：${(r.winnerNames ?? r.winners).join("、") || "无人参与"}`, true);
     } catch (e) {
-      showRpToast((e as Error).message, false);
+      showToast((e as Error).message, false);
     } finally {
       setLtBusy(false);
     }
@@ -652,21 +653,21 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     const winnerCount = Math.floor(Number(ltWinners));
     const durationSec = Math.floor(Number(ltDuration));
     if (!Number.isFinite(winnerCount) || winnerCount < 1) {
-      showRpToast("中奖人数至少 1 人", false);
+      showToast("中奖人数至少 1 人", false);
       return;
     }
     if (!Number.isFinite(durationSec) || durationSec < 10) {
-      showRpToast("倒计时至少 10 秒", false);
+      showToast("倒计时至少 10 秒", false);
       return;
     }
     setLtBusy(true);
     try {
       const r = await lotteryApi.create(roomId, ltTitle.trim() || "幸运抽奖", winnerCount, durationSec);
-      showRpToast(r.free ? "🎰 抽奖已发起（今日免费额度内）" : `🎰 已发起（扣 ${r.charged} 币）`, true);
+      showToast(r.free ? "🎰 抽奖已发起（今日免费额度内）" : `🎰 已发起（扣 ${r.charged} 币）`, true);
       loadLottery();
       loadLotteryStatus();
     } catch (e) {
-      showRpToast((e as Error).message, false);
+      showToast((e as Error).message, false);
     } finally {
       setLtBusy(false);
     }
@@ -687,8 +688,6 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       setPaywall(null);
       setPayMsg("");
       setTrialLeft(null);
-      // 会员生效：全站试看计时不再适用，遮罩随之消失
-      setSiteTrialLeft(null);
       resumeHeartbeatRef.current?.();
       void load();
     } catch (e) {
@@ -704,10 +703,33 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     onNeedMe?.();
   };
 
+  /** 弹层内的操作反馈（送礼 / 抢红包 / 抽奖结果）：画在弹层里，画在页面上会被遮住 */
+  const sheetToast = toast ? (
+    <View style={[styles.sheetToast, !toast.ok && styles.toastErr]}>
+      <Text style={styles.toastText}>{toast.text}</Text>
+    </View>
+  ) : null;
+
+  /** 私密通话：独立的全屏通话页（缩小后回到直播间，通话继续） */
+  const callScreen =
+    callPeer && !callMinimized ? (
+      <CallScreen
+        peerName={callPeer.name}
+        minutes={callPeer.minutes}
+        expiresAt={callPeer.expiresAt}
+        peerWhepUrl={callPeer.peerWhepUrl}
+        peerPlaybackUrl={callPeer.peerPlaybackUrl}
+        publish={pvPub}
+        previewUrl={pvPub.previewUrl}
+        onHangup={callPeer.hangup}
+        onMinimize={() => setCallMinimized(true)}
+      />
+    ) : null;
+
   if (!room) {
     return (
       <View style={[styles.wrap, styles.center]}>
-        {error ? <Text style={styles.error}>{error}</Text> : <ActivityIndicator color="#60a5fa" />}
+        {error ? <Text style={styles.errorText}>{error}</Text> : <ActivityIndicator color="#60a5fa" />}
         <Pressable onPress={onBack} style={styles.backBtn}>
           <Text style={styles.backText}>返回</Text>
         </Pressable>
@@ -715,15 +737,19 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     );
   }
 
-  /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦入口（与 Web 端一致） */
+  /** 内容源观看房：仅观看，隐藏弹幕输入与连麦 / 私密通话入口（礼物、红包、抽奖照常） */
   const viewOnly = room.roomType === "redirect";
+  const isOwner = !!user && user.id === room.ownerId;
+  const showMic = !viewOnly && !isSuperAdmin && !!mic?.info?.enabled;
+  const showCall =
+    !viewOnly && !!user && !isSuperAdmin && !!(pv.view?.pvAvailable || pv.myPending || pv.inCall);
+  const micPendingCount = showMic && mic.info?.isOwner ? (mic.info.pending?.length ?? 0) : 0;
+  const claimableRedpackets = redpackets.filter((r) => !r.expired && !r.empty).length;
+  const interactBadge = claimableRedpackets + (lottery && !lottery.drawn ? 1 : 0);
 
   /** 抽奖剩余秒数（面板打开且活动抽奖未开奖时显示） */
   const lotteryLeftSec =
-    panel === "lottery" && lottery && !lottery.drawn
-      ? Math.max(0, Math.ceil((lottery.endsAt - lotteryTick) / 1000))
-      : 0;
-  const isOwner = !!user && user.id === room.ownerId;
+    sheet === "interact" && lottery && !lottery.drawn ? Math.max(0, Math.ceil((lottery.endsAt - tick) / 1000)) : 0;
 
   /** 红包面板列表项（可抢状态 = 未过期且未抢完） */
   const renderRedpacketRow = (r: RedpacketItem) => {
@@ -734,18 +760,10 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         <View style={{ flex: 1 }}>
           <Text style={styles.rpTitle}>
             {r.total} 币
-            <Text style={styles.rpMeta}>
-              {"  "}
-              {r.mode === "random" ? "拼手气" : "均分"} · {r.claimed}/{r.count} 已抢
-            </Text>
+            <Text style={styles.rpMeta}>{"  "}{r.mode === "random" ? "拼手气" : "均分"} · {r.claimed}/{r.count} 已抢</Text>
           </Text>
           <View style={styles.rpProgressBg}>
-            <View
-              style={[
-                styles.rpProgressBar,
-                { width: `${Math.min(100, (r.claimed / Math.max(1, r.count)) * 100)}%` as `${number}%` },
-              ]}
-            />
+            <View style={[styles.rpProgressBar, { width: `${Math.min(100, (r.claimed / Math.max(1, r.count)) * 100)}%` as `${number}%` }]} />
           </View>
         </View>
         <Pressable
@@ -761,365 +779,560 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     );
   };
 
-  return (
-    <KeyboardAvoidingView
-      style={styles.wrap}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-      {/* 礼物特效覆盖层（悬浮在最上层） */}
-      <GiftFxOverlay fx={giftFx} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 16 }}>
-        <View>
-          {isFlvRoom && !odUrl ? (
-            // FLV 频道：按需转推启动中/失败提示（转推就绪前不黑屏）
-            <View
-              style={{
-                aspectRatio: 16 / 9,
-                backgroundColor: "#111",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: 20,
-              }}
-            >
-              <Text style={{ color: "#ddd", fontSize: 14, textAlign: "center", lineHeight: 22 }}>
-                {odBusy
-                  ? "频道启动中，请稍候（首次进入约需数秒）…"
-                  : odError || "频道暂不可播放，请稍后重试"}
-              </Text>
-            </View>
-          ) : (
-            <WhepPlayer
-              // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS：
-              // 外部转码源 WHEP 冷路径首次必失败（白等 1.5s+ 试错）才回落，与 Web 端一致直接 HLS 起播
-              // flv 房：走按需转推的平台 HLS 输出（odUrl）；HLS 源直接透传
-              // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙）；第三方直链原样
-              whepUrl={
-                room.roomType === "redirect"
-                  ? undefined
-                  : withPlayToken(normalizeWhep(room.whepUrl), playSid)
-              }
-              hlsUrl={withPlayToken(
-                normalizeMediaUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl),
-                playSid,
-              )}
-              live={room.status === "active"}
-              // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙
-              blocked={paywall !== null}
-              onTransport={setTransport}
-            />
-          )}
-          {/* 传输方式角标：WebRTC=低延迟，HLS=兼容兜底 */}
-          {transport ? (
-            <View
-              style={[
-                styles.transportBadge,
-                transport === "webrtc" ? styles.transportWebrtc : styles.transportHls,
-              ]}
-            >
-              <Text style={styles.transportText}>
-                {transport === "webrtc" ? "⚡ WebRTC" : "HLS"}
-              </Text>
-            </View>
-          ) : null}
-          {/* 试看倒计时（付费房服务端返回了剩余/已看秒数时显示） */}
-          {trialLeft !== null && !paywall ? (
-            <View style={styles.trialBadge}>
-              <Text style={styles.trialText}>试看 {fmtMMSS(trialLeft)}</Text>
-            </View>
-          ) : null}
-          {/* 全站试看角标：非会员在所有直播房（含 redirect 源房）内的 180 秒倒计时 */}
-          {siteTrialLeft !== null && siteTrialLeft > 0 && !paywall && trialLeft === null ? (
-            <View style={styles.trialBadge}>
-              <Text style={styles.trialText}>
-                免费试看 {fmtMMSS(siteTrialLeft)}
-              </Text>
-            </View>
-          ) : null}
-          {/* 付费墙：覆盖播放器 */}
-          {paywall ? (
-            <PaywallOverlay
-              kind={paywall}
-              vipPriceCoins={vip?.priceCoins}
-              vipDurationHours={vip?.durationHours}
-              pricePerMinCoins={room.pricePerMinCoins}
-              busy={payBusy}
-              message={payMsg}
-              onPurchase={() => void buyVip()}
-              onRecharge={goRecharge}
-              onExit={onBack}
-            />
-          ) : null}
-        </View>
-
-        <View style={styles.head}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.title}>{room.title}</Text>
-            <Text style={styles.meta}>
-              {room.status === "active" ? "🔴 直播中" : "未开播"} · {room.viewerCount ?? 0} 人在看
-              {room.isPaid && room.pricePerMinCoins !== undefined
-                ? ` · 💰${room.pricePerMinCoins}币/分钟`
-                : " · 免费试看 180 秒 · 开通会员畅看"}
-              {coins !== null ? ` · 余额 ${coins} 币` : ""}
-            </Text>
+  /** 状态条：只在该出现的时候出现（主播通话中 / 自己的通话 / 有人在麦上等） */
+  const strips = (
+    <>
+      {hostBusyLeft != null && (
+        <View style={[styles.strip, styles.stripBusy]}>
+          <Text style={styles.stripIcon}>📵</Text>
+          <View style={styles.stripBody}>
+            <Text style={styles.stripTitle}>主播正在私密通话中</Text>
+            <Text style={styles.stripSub}>还要等 {mmss(hostBusyLeft)}，结束后可以发起</Text>
           </View>
-          <Pressable onPress={onBack}>
-            <Text style={styles.backText}>返回</Text>
+        </View>
+      )}
+      {callPeer && (
+        <View style={styles.strip}>
+          <Text style={styles.stripIcon}>📞</Text>
+          <View style={styles.stripBody}>
+            <Text style={styles.stripTitle} numberOfLines={1}>与 {callPeer.name} 私密通话中</Text>
+            <Text style={styles.stripSub}>剩余 {mmss(callLeft)} · 仅你们两人可见</Text>
+          </View>
+          <Pressable style={styles.stripBtn} onPress={() => setCallMinimized(false)}>
+            <Text style={styles.stripBtnText}>返回通话</Text>
+          </Pressable>
+          <Pressable style={[styles.stripBtn, styles.stripBtnDanger]} disabled={pv.acting} onPress={callPeer.hangup}>
+            <Text style={styles.stripBtnTextDanger}>挂断</Text>
           </Pressable>
         </View>
-
-        {room.announcement ? (
-          <Text style={styles.announce} numberOfLines={2}>
-            📢 {room.announcement}
-          </Text>
-        ) : null}
-
-        {error ? <Text style={styles.error}>{error}</Text> : null}
-
-        {/* 弹幕区 */}
-        <View style={styles.chatBox}>
-          {messages.length === 0 ? (
-            <Text style={styles.empty}>还没有弹幕，发一条吧</Text>
-          ) : (
-            messages.map((m) => {
-              // 进场消息按 effectTier 渲染：0=灰字 1=银条 2=金条 3=金条+顶部横幅
-              const tier = m.entry ? (m.effectTier ?? 0) : undefined;
-              const es = m.entry ? entryStyles(tier) : null;
-              if (es) {
-                return (
-                  <View key={m.id} style={[styles.entryBar, es.box]}>
-                    <Text style={[styles.entryText, es.text]} numberOfLines={1}>
-                      {es.badge ? `${es.badge} ` : ""}
-                      {m.levelBadge ? `${m.levelBadge} ` : ""}
-                      {m.name} 进入直播间
-                    </Text>
-                  </View>
-                );
-              }
-              if (m.entry) {
-                // 普通进场（无特效档位）：灰字「昵称 进入直播间」。此前落到普通弹幕分支，显示成「昵称：」后面空着
-                return (
-                  <Text key={m.id} style={styles.msgEntry} numberOfLines={1}>
-                    {m.levelBadge ? `${m.levelBadge} ` : ""}
-                    {m.name} 进入直播间
-                  </Text>
-                );
-              }
-              return (
-                <Text key={m.id} style={styles.msg}>
-                  <Text style={styles.msgName}>{m.name}：</Text>
-                  {m.content}
-                </Text>
-              );
-            })
-          )}
+      )}
+      {pv.myPending && (
+        <View style={styles.strip}>
+          <Text style={styles.stripIcon}>📞</Text>
+          <View style={styles.stripBody}>
+            <Text style={styles.stripTitle}>等待主播接通…</Text>
+            <Text style={styles.stripSub}>接通后自动进入通话页；取消全额退款</Text>
+          </View>
+          <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={() => pv.end(pv.myPending!.callId)}>
+            <Text style={styles.stripBtnText}>取消</Text>
+          </Pressable>
         </View>
-
-        {/* 连麦：麦位画面 + 申请/下麦（房主：审批）；观看房没有 */}
-        {!viewOnly ? (
-          <MicBoard
-            mic={mic.info}
-            playSid={playSid}
-            showVideo={paywall === null}
-            busy={mic.busy}
-            error={mic.error}
-            publishError={micPubError}
-            role={isOwner ? "owner" : "viewer"}
-            onApply={mic.apply}
-            onEnd={mic.end}
-            onApprove={(id) => mic.approve(id, true)}
-            onReject={(id) => mic.approve(id, false)}
-          />
-        ) : null}
-
-        {/* 1v1 私密视频通话（双向：双方都推自己这一路、都看对方那一路；仅当事人有界面）。
-            通话是单独付费的服务、凭据也是通话级的，不受房间试看 / 付费墙影响——
-            此前房间试看到期时会把它一起藏掉，付了钱的发起方反而看不到对方（真机实测） */}
-        {isNormalRoom ? <PvBoard pv={pv} publishError={pvPubError} /> : null}
-
-        {/* 礼物区（redirect 观看房开放礼物打赏；admin 不送礼物） */}
-        {!isSuperAdmin && gifts.length > 0 ? (
-          <View style={styles.giftRow}>
-            {gifts.map((g) => (
-              <Pressable key={g.id} style={styles.gift} onPress={() => sendGift(g)}>
-                {absoluteUrl(g.icon) ? (
-                  <Image source={{ uri: absoluteUrl(g.icon)! }} style={styles.giftIcon} />
-                ) : (
-                  <Text style={{ fontSize: 22 }}>{giftEmoji(g.id)}</Text>
-                )}
-                <Text style={styles.giftName}>{g.name}</Text>
-                <Text style={styles.giftPrice}>{g.price} 币</Text>
+      )}
+      {/* 主播不在通话里时，有人请求通话：直接出一条提示，不用去面板里找 */}
+      {pv.inCall
+        ? null
+        : pv.pending.map((p) => (
+            <View key={p.id} style={[styles.strip, styles.stripRequest]}>
+              <Text style={styles.stripIcon}>📞</Text>
+              <View style={styles.stripBody}>
+                <Text style={styles.stripTitle} numberOfLines={1}>{p.userName} 请求与你私密通话</Text>
+                <Text style={styles.stripSub}>{p.minutes ? `${p.minutes} 分钟档 · ` : ""}接通后进入通话页</Text>
+              </View>
+              <Pressable
+                style={[styles.stripBtn, styles.stripBtnPrimary]}
+                disabled={pv.acting}
+                onPress={() => pv.approve(p.id, true)}
+              >
+                <Text style={styles.stripBtnText}>接通</Text>
               </Pressable>
+              <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={() => pv.approve(p.id, false)}>
+                <Text style={styles.stripBtnText}>拒绝</Text>
+              </Pressable>
+            </View>
+          ))}
+      {mic.info?.myApplication?.status === "active" && (
+        <View style={styles.strip}>
+          <Text style={styles.stripIcon}>🎙️</Text>
+          <View style={styles.stripBody}>
+            <Text style={styles.stripTitle}>你正在 {mic.info.myApplication.seatNo} 号麦位</Text>
+          </View>
+          <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.end(mic.info!.myApplication!.id)}>
+            <Text style={styles.stripBtnText}>下麦</Text>
+          </Pressable>
+        </View>
+      )}
+      {micPendingCount > 0 && (
+        <Pressable style={[styles.strip, styles.stripBusy]} onPress={() => setSheet("mic")}>
+          <Text style={styles.stripIcon}>🎙️</Text>
+          <View style={styles.stripBody}>
+            <Text style={styles.stripTitle}>{micPendingCount} 人申请连麦</Text>
+            <Text style={styles.stripSub}>点这里处理</Text>
+          </View>
+        </Pressable>
+      )}
+    </>
+  );
+
+  /** 连麦画面小窗：播放器右下角（在麦的人自己不用看自己这一路） */
+  const micSeats = (mic.info?.activeSeats ?? []).filter((s) => s.id !== mic.info?.myApplication?.id).slice(0, 2);
+
+  const micSheet = (
+    <View>
+      {mic.error || micPub.error ? <Text style={styles.sheetError}>{mic.error || micPub.error}</Text> : null}
+      <View style={styles.seatRow}>
+        {Array.from({ length: mic.info?.maxSeats ?? 0 }, (_, i) => i + 1).map((n) => {
+          const seat = mic.info?.activeSeats.find((x) => x.seatNo === n);
+          const mine = !!seat && seat.id === mic.info?.myApplication?.id;
+          return (
+            <View key={n} style={[styles.seat, seat ? (mine ? styles.seatMine : styles.seatTaken) : null]}>
+              <Text style={styles.seatIcon}>{seat ? "🎤" : "＋"}</Text>
+              <Text style={styles.seatName} numberOfLines={1}>{seat ? seat.userName : `麦位 ${n}`}</Text>
+            </View>
+          );
+        })}
+      </View>
+      <Text style={styles.sheetHint}>🎙️ 连麦 {mic.info?.priceCoins ?? 0} 币 / 次 · 上麦后你的摄像头会推到麦位，全房间可见</Text>
+      {!mic.info?.isOwner ? (
+        !mic.info?.myApplication ? (
+          <Pressable
+            style={[styles.btn, styles.btnPrimary, (mic.busy || !user) && styles.disabled]}
+            disabled={mic.busy || !user}
+            onPress={() => mic.apply()}
+          >
+            <Text style={styles.btnText}>{mic.busy ? "处理中…" : `申请连麦（${mic.info?.priceCoins ?? 0} 币）`}</Text>
+          </Pressable>
+        ) : mic.info.myApplication.status === "pending" ? (
+          <View style={styles.rowBetween}>
+            <Text style={[styles.sheetHint, { flex: 1 }]}>
+              已付 {mic.info.myApplication.priceCoins} 币，等待房主同意…
+            </Text>
+            <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.end(mic.info!.myApplication!.id)}>
+              <Text style={styles.stripBtnText}>取消退款</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={styles.rowBetween}>
+            <Text style={[styles.sheetHint, { flex: 1 }]}>你正在 {mic.info.myApplication.seatNo} 号麦位</Text>
+            <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.end(mic.info!.myApplication!.id)}>
+              <Text style={styles.stripBtnText}>下麦</Text>
+            </Pressable>
+          </View>
+        )
+      ) : (
+        <>
+          {micPendingCount === 0 && (mic.info?.activeSeats.length ?? 0) === 0 ? (
+            <Text style={styles.sheetHint}>暂无连麦申请</Text>
+          ) : null}
+          {(mic.info?.pending ?? []).map((p) => (
+            <View key={p.id} style={styles.reqRow}>
+              <Text style={styles.reqText} numberOfLines={1}>{p.userName} 申请 {p.seatNo} 号麦 · {p.priceCoins} 币</Text>
+              <Pressable style={[styles.stripBtn, styles.stripBtnPrimary]} disabled={mic.busy} onPress={() => mic.approve(p.id, true)}>
+                <Text style={styles.stripBtnText}>同意</Text>
+              </Pressable>
+              <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.approve(p.id, false)}>
+                <Text style={styles.stripBtnText}>拒绝退款</Text>
+              </Pressable>
+            </View>
+          ))}
+          {(mic.info?.activeSeats ?? []).map((s) => (
+            <View key={s.id} style={styles.reqRow}>
+              <Text style={styles.reqText} numberOfLines={1}>{s.seatNo} 号麦：{s.userName}</Text>
+              <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.end(s.id)}>
+                <Text style={styles.stripBtnText}>结束连麦</Text>
+              </Pressable>
+            </View>
+          ))}
+        </>
+      )}
+    </View>
+  );
+
+  const callResumeRow = callPeer ? (
+    <View style={styles.reqRow}>
+      <Text style={styles.reqText} numberOfLines={1}>正在与 {callPeer.name} 私密通话</Text>
+      <Pressable style={[styles.stripBtn, styles.stripBtnPrimary]} onPress={() => setCallMinimized(false)}>
+        <Text style={styles.stripBtnText}>返回通话</Text>
+      </Pressable>
+      <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={callPeer.hangup}>
+        <Text style={styles.stripBtnTextDanger}>挂断</Text>
+      </Pressable>
+    </View>
+  ) : null;
+
+  const callSheet = (
+    <View>
+      {pv.error ? <Text style={styles.sheetError}>{pv.error}</Text> : null}
+      {callResumeRow}
+      {pv.view?.isOwner ? (
+        <>
+          {pv.inCall ? null : pv.pending.map((p) => (
+            <View key={p.id} style={styles.reqRow}>
+              <Text style={styles.reqText} numberOfLines={1}>{p.userName} 请求与你私密通话</Text>
+              <Pressable style={[styles.stripBtn, styles.stripBtnPrimary]} disabled={pv.acting} onPress={() => pv.approve(p.id, true)}>
+                <Text style={styles.stripBtnText}>接通</Text>
+              </Pressable>
+              <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={() => pv.approve(p.id, false)}>
+                <Text style={styles.stripBtnText}>拒绝</Text>
+              </Pressable>
+            </View>
+          ))}
+          {pv.pending.length === 0 && !pv.inCall ? <Text style={styles.sheetHint}>暂无私密通话申请</Text> : null}
+        </>
+      ) : (
+        <>
+          {pv.myPending && (
+            <View style={styles.reqRow}>
+              <Text style={styles.reqText} numberOfLines={1}>等待主播接通…（取消全额退款）</Text>
+              <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={() => pv.end(pv.myPending!.callId)}>
+                <Text style={styles.stripBtnText}>取消申请</Text>
+              </Pressable>
+            </View>
+          )}
+          {pv.inCall || pv.myPending ? null : hostBusyLeft != null ? (
+            <View style={styles.empty}>
+              <Text style={styles.emptyIcon}>📵</Text>
+              <Text style={styles.emptyText}>主播正在私密通话中</Text>
+              <Text style={styles.sheetHint}>还要等约 {mmss(hostBusyLeft)}，结束后可以发起</Text>
+            </View>
+          ) : (
+            <>
+              <View style={styles.pkgGrid}>
+                {(pv.view?.packages ?? []).map((p, i) => (
+                  <Pressable
+                    key={i}
+                    style={[styles.pkg, callPkg === i && styles.pkgActive]}
+                    onPress={() => setCallPkg(i)}
+                  >
+                    <Text style={styles.pkgMin}>{p.minutes} 分钟</Text>
+                    <Text style={styles.pkgCoins}>{p.coins} 币</Text>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={styles.rowWrap}>
+                <Pressable
+                  style={[styles.switch, pv.devices.mic && styles.switchOn]}
+                  onPress={() => pv.setDevices({ mic: !pv.devices.mic })}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: pv.devices.mic }}
+                >
+                  <Text style={styles.switchText}>{pv.devices.mic ? "🎤 开麦" : "🔇 不开麦"}</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.switch, pv.devices.camera && styles.switchOn]}
+                  onPress={() => pv.setDevices({ camera: !pv.devices.camera })}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: pv.devices.camera }}
+                >
+                  <Text style={styles.switchText}>{pv.devices.camera ? "📷 开摄像头" : "🚫 不开摄像头"}</Text>
+                </Pressable>
+              </View>
+              <Pressable
+                style={[styles.btn, styles.btnPrimary, pv.acting && styles.disabled]}
+                disabled={pv.acting}
+                onPress={() => pv.apply(callPkg)}
+              >
+                <Text style={styles.btnText}>{pv.acting ? "发起中…" : "发起私密通话"}</Text>
+              </Pressable>
+              <Text style={styles.sheetHint}>
+                接通后进入全屏通话页，只有你和主播能看到彼此的画面；通话中随时可以关掉麦克风或摄像头。
+              </Text>
+            </>
+          )}
+        </>
+      )}
+    </View>
+  );
+
+  const interactSheet = (
+    <View>
+      <View style={styles.tabs}>
+        <Pressable style={[styles.tab, interactTab === "redpacket" && styles.tabActive]} onPress={() => setInteractTab("redpacket")}>
+          <Text style={[styles.tabText, interactTab === "redpacket" && styles.tabTextActive]}>🧧 红包</Text>
+          {claimableRedpackets > 0 ? <Text style={styles.tabBadge}>{claimableRedpackets}</Text> : null}
+        </Pressable>
+        <Pressable style={[styles.tab, interactTab === "lottery" && styles.tabActive]} onPress={() => setInteractTab("lottery")}>
+          <Text style={[styles.tabText, interactTab === "lottery" && styles.tabTextActive]}>🎁 抽奖</Text>
+        </Pressable>
+      </View>
+
+      {interactTab === "redpacket" ? (
+        <>
+          {redpackets.length === 0 ? (
+            <Text style={styles.sheetHint}>暂无红包，发一个活跃气氛吧</Text>
+          ) : (
+            redpackets.map(renderRedpacketRow)
+          )}
+          {user ? (
+            <>
+              <View style={styles.formRow}>
+                <TextInput style={styles.input} keyboardType="number-pad" value={rpTotal} onChangeText={setRpTotal} placeholder="总金额" placeholderTextColor="#64748b" />
+                <TextInput style={styles.input} keyboardType="number-pad" value={rpCount} onChangeText={setRpCount} placeholder="个数" placeholderTextColor="#64748b" />
+                <Pressable style={styles.switch} onPress={() => setRpMode((m) => (m === "random" ? "equal" : "random"))}>
+                  <Text style={styles.switchText}>{rpMode === "random" ? "拼手气" : "均分"}</Text>
+                </Pressable>
+                <Pressable style={[styles.btn, styles.btnAccent, rpBusy && styles.disabled]} disabled={rpBusy} onPress={() => void createRedpacket()}>
+                  <Text style={styles.btnText}>{rpBusy ? "发送中…" : "发红包"}</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.sheetHint}>金额 1-99999 币 · 个数 1-100 · 24 小时有效</Text>
+            </>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {lottery ? (
+            <>
+              <Text style={styles.ltTitle}>{lottery.title}</Text>
+              <Text style={styles.sheetHint}>
+                {lottery.drawn ? `已开奖 · 中奖 ${lottery.winnerCount} 人` : `⏳ 剩余 ${lotteryLeftSec}s · 中奖 ${lottery.winnerCount} 人 · 👥 ${lottery.participants} 人参与`}
+              </Text>
+              {lottery.winners && lottery.winners.length > 0 ? <Text style={styles.ltWinners}>🎉 中奖：{lottery.winners.join("、")}</Text> : null}
+              <View style={styles.rowWrap}>
+                {!lottery.drawn && user ? (
+                  <Pressable style={[styles.btn, styles.btnPrimary, styles.btnSm]} onPress={() => void joinLottery(lottery.id)}>
+                    <Text style={styles.btnText}>参与</Text>
+                  </Pressable>
+                ) : null}
+                {!lottery.drawn && isOwner ? (
+                  <Pressable style={[styles.btn, styles.btnAccent, styles.btnSm, ltBusy && styles.disabled]} disabled={ltBusy} onPress={() => void drawLottery(lottery.id)}>
+                    <Text style={styles.btnText}>{ltBusy ? "开奖中…" : "开奖"}</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </>
+          ) : (
+            <Text style={styles.sheetHint}>暂无进行中的抽奖</Text>
+          )}
+          {isOwner ? (
+            <>
+              <View style={styles.formRow}>
+                <TextInput style={[styles.input, { flex: 2 }]} value={ltTitle} onChangeText={setLtTitle} placeholder="抽奖标题" placeholderTextColor="#64748b" />
+                <TextInput style={styles.input} keyboardType="number-pad" value={ltWinners} onChangeText={setLtWinners} placeholder="人数" placeholderTextColor="#64748b" />
+                <TextInput style={styles.input} keyboardType="number-pad" value={ltDuration} onChangeText={setLtDuration} placeholder="秒" placeholderTextColor="#64748b" />
+              </View>
+              <Pressable style={[styles.btn, styles.btnAccent, ltBusy && styles.disabled]} disabled={ltBusy} onPress={() => void createLottery()}>
+                <Text style={styles.btnText}>{ltBusy ? "发起中…" : "发起抽奖（奖品：免费连麦 ×1）"}</Text>
+              </Pressable>
+              {lotteryStatus ? (
+                <Text style={styles.sheetHint}>
+                  {lotteryStatus.freeLeft > 0
+                    ? `今日免费 ${lotteryStatus.freeLeft}/${lotteryStatus.dailyFree} 次，用完后每次 ${lotteryStatus.price} 币`
+                    : `今日免费次数已用完，下次发起需 ${lotteryStatus.price} 币`}
+                </Text>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      )}
+    </View>
+  );
+
+  return (
+    <View style={[styles.wrap, { paddingBottom: insets.bottom }]}>
+      {/* 礼物特效覆盖层（悬浮在最上层） */}
+      <GiftFxOverlay fx={giftFx} />
+      {callScreen}
+
+      {/* 播放器 */}
+      <View style={styles.playerArea}>
+        {isFlvRoom && !odUrl ? (
+          // FLV 频道：按需转推启动中 / 失败提示（转推就绪前不黑屏）
+          <View style={[styles.playerArea, styles.center, styles.playerBlack]}>
+            <Text style={{ color: "#ddd", fontSize: 14, textAlign: "center", lineHeight: 22 }}>
+              {odError || "频道启动中，请稍候（首次进入约需数秒）…"}
+            </Text>
+          </View>
+        ) : (
+          <WhepPlayer
+            // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS
+            // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙）；第三方直链原样
+            whepUrl={room.roomType === "redirect" ? undefined : withPlayToken(normalizeWhep(room.whepUrl), playSid)}
+            hlsUrl={withPlayToken(normalizeMediaUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl), playSid)}
+            live={room.status === "active"}
+            // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙
+            blocked={paywall !== null}
+            onTransport={setTransport}
+          />
+        )}
+        {/* 链路角标 */}
+        {transport ? (
+          <View style={[styles.transportBadge, transport === "webrtc" ? styles.transportWebrtc : styles.transportHls]}>
+            <Text style={styles.transportText}>{transport === "webrtc" ? "⚡ WebRTC" : "HLS"}</Text>
+          </View>
+        ) : null}
+        {/* 全站试看倒计时（服务端按账号在所有直播间累计） */}
+        {trialLeft !== null && !paywall ? (
+          <View style={styles.trialBadge}>
+            <Text style={styles.trialText}>全站试看 {mmss(trialLeft)}</Text>
+          </View>
+        ) : null}
+        {/* 连麦画面小窗 */}
+        {micSeats.length > 0 && !paywall ? (
+          <View style={styles.pipRow}>
+            {micSeats.map((s) => (
+              <View key={s.id} style={styles.pip}>
+                <WhepPlayer
+                  whepUrl={withPlayToken(normalizeStreamUrl(s.whepUrl), playSid)}
+                  hlsUrl={withPlayToken(normalizeStreamUrl(s.playbackUrl), playSid)}
+                  live
+                  controls={false}
+                  style={styles.pipVideo}
+                />
+                <Text style={styles.pipName} numberOfLines={1}>{s.userName}</Text>
+              </View>
             ))}
           </View>
         ) : null}
-
-        {/* 互动入口行：与礼物行同级（红包🧧 / 抽奖🎁图标）；admin 只看不玩，隐藏入口 */}
-        {!viewOnly && !isSuperAdmin ? (
-          <View style={styles.interactRow}>
-            <Pressable
-              style={[styles.interactBtn, panel === "redpacket" && styles.interactBtnActive]}
-              onPress={() => setPanel((p) => (p === "redpacket" ? "none" : "redpacket"))}
-            >
-              <Text style={styles.interactIcon}>🧧</Text>
-              <Text style={[styles.interactLabel, panel === "redpacket" && styles.interactLabelActive]}>
-                红包
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[styles.interactBtn, panel === "lottery" && styles.interactBtnActive]}
-              onPress={() => setPanel((p) => (p === "lottery" ? "none" : "lottery"))}
-            >
-              <Text style={styles.interactIcon}>🎁</Text>
-              <Text style={[styles.interactLabel, panel === "lottery" && styles.interactLabelActive]}>
-                抽奖
-              </Text>
-            </Pressable>
-          </View>
+        {/* 付费墙：覆盖播放器 */}
+        {paywall ? (
+          <PaywallOverlay
+            kind={paywall}
+            vipPriceCoins={vip?.priceCoins}
+            vipDurationHours={vip?.durationHours}
+            pricePerMinCoins={room.pricePerMinCoins}
+            busy={payBusy}
+            message={payMsg}
+            onPurchase={() => void buyVip()}
+            onRecharge={goRecharge}
+            onExit={onBack}
+          />
         ) : null}
+      </View>
 
-        {/* 红包面板 */}
-        {!viewOnly && !isSuperAdmin && panel === "redpacket" ? (
-          <View style={styles.panelCard}>
-            <Text style={styles.panelTitle}>🧧 红包</Text>
-            {redpackets.length === 0 ? (
-              <Text style={styles.panelEmpty}>暂无红包，发一个活跃气氛吧</Text>
-            ) : (
-              redpackets.map(renderRedpacketRow)
-            )}
-            {/* 发红包表单（未登录隐藏） */}
-            {user ? (
-              <>
-                <View style={styles.rpFormRow}>
-                  <TextInput
-                    style={styles.rpInput}
-                    keyboardType="number-pad"
-                    value={rpTotal}
-                    onChangeText={setRpTotal}
-                    placeholder="总金额"
-                    placeholderTextColor="#6b7280"
-                  />
-                  <TextInput
-                    style={styles.rpInput}
-                    keyboardType="number-pad"
-                    value={rpCount}
-                    onChangeText={setRpCount}
-                    placeholder="个数"
-                    placeholderTextColor="#6b7280"
-                  />
-                  <Pressable
-                    style={styles.rpModeBtn}
-                    onPress={() => setRpMode((m) => (m === "random" ? "equal" : "random"))}
-                  >
-                    <Text style={styles.rpModeText}>{rpMode === "random" ? "拼手气" : "均分"}</Text>
-                  </Pressable>
-                  <Pressable
-                    style={[styles.rpSendBtn, rpBusy && { opacity: 0.6 }]}
-                    disabled={rpBusy}
-                    onPress={() => void createRedpacket()}
-                  >
-                    <Text style={styles.rpSendText}>{rpBusy ? "发送中…" : "发红包"}</Text>
-                  </Pressable>
-                </View>
-                <Text style={styles.rpHint}>金额 1-99999 币 · 个数 1-100 · 24 小时有效</Text>
-              </>
-            ) : null}
-          </View>
-        ) : null}
+      {/* 信息条：标题 · 状态 · 人数 · 返回 */}
+      <View style={styles.head}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.title} numberOfLines={1}>
+            {room.title}
+            <Text style={styles.titleStatus}> {room.status === "active" ? "🔴 直播中" : "未开播"}</Text>
+          </Text>
+          <Text style={styles.meta} numberOfLines={1}>
+            {room.viewerCount ?? 0} 人在看
+            {room.isPaid && room.pricePerMinCoins !== undefined ? ` · 💰${room.pricePerMinCoins}币/分钟` : ""}
+            {coins !== null ? ` · 余额 ${coins} 币` : ""}
+          </Text>
+        </View>
+        <Pressable onPress={onBack} hitSlop={8}>
+          <Text style={styles.backText}>返回</Text>
+        </Pressable>
+      </View>
+      {room.announcement ? (
+        <Text style={styles.announce} numberOfLines={1}>📢 {room.announcement}</Text>
+      ) : null}
+      {error ? (
+        <Pressable style={styles.errorBar} onPress={() => setError("")}>
+          <Text style={styles.errorText} numberOfLines={2}>{error}</Text>
+          <Text style={styles.errorClose}>✕</Text>
+        </Pressable>
+      ) : null}
 
-        {/* 抽奖面板 */}
-        {!viewOnly && !isSuperAdmin && panel === "lottery" ? (
-          <View style={styles.panelCard}>
-            <View style={styles.ltHead}>
-              <Text style={styles.panelTitle}>🎰 抽奖 · 免费连麦 ×1</Text>
-              {lottery ? (
-                <Text style={styles.ltBadge}>👥 {lottery.participants}</Text>
-              ) : null}
-            </View>
-            {lottery ? (
-              <>
-                <Text style={styles.ltTitle}>{lottery.title}</Text>
-                <Text style={styles.ltMeta}>
-                  {lottery.drawn
-                    ? `已开奖 · 中奖 ${lottery.winnerCount} 人`
-                    : `⏳ 剩余 ${lotteryLeftSec}s · 中奖 ${lottery.winnerCount} 人`}
-                </Text>
-                {lottery.winners && lottery.winners.length > 0 ? (
-                  <Text style={styles.ltWinners}>🎉 中奖：{lottery.winners.join("、")}</Text>
-                ) : null}
-                <View style={styles.ltActions}>
-                  {!lottery.drawn && user ? (
-                    <Pressable style={styles.ltJoinBtn} onPress={() => void joinLottery(lottery.id)}>
-                      <Text style={styles.ltJoinText}>参与</Text>
-                    </Pressable>
-                  ) : null}
-                  {!lottery.drawn && isOwner ? (
-                    <Pressable
-                      style={[styles.ltDrawBtn, ltBusy && { opacity: 0.6 }]}
-                      disabled={ltBusy}
-                      onPress={() => void drawLottery(lottery.id)}
-                    >
-                      <Text style={styles.ltDrawText}>{ltBusy ? "开奖中…" : "开奖"}</Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </>
-            ) : (
-              <Text style={styles.panelEmpty}>暂无进行中的抽奖</Text>
-            )}
-            {/* 房主发起表单（非房主隐藏） */}
-            {isOwner ? (
-              <>
-                <View style={styles.rpFormRow}>
-                  <TextInput
-                    style={[styles.rpInput, { flex: 2 }]}
-                    value={ltTitle}
-                    onChangeText={setLtTitle}
-                    placeholder="抽奖标题"
-                    placeholderTextColor="#6b7280"
-                  />
-                  <TextInput
-                    style={styles.rpInput}
-                    keyboardType="number-pad"
-                    value={ltWinners}
-                    onChangeText={setLtWinners}
-                    placeholder="人数"
-                    placeholderTextColor="#6b7280"
-                  />
-                  <TextInput
-                    style={styles.rpInput}
-                    keyboardType="number-pad"
-                    value={ltDuration}
-                    onChangeText={setLtDuration}
-                    placeholder="秒"
-                    placeholderTextColor="#6b7280"
-                  />
-                  <Pressable
-                    style={[styles.rpSendBtn, ltBusy && { opacity: 0.6 }]}
-                    disabled={ltBusy}
-                    onPress={() => void createLottery()}
-                  >
-                    <Text style={styles.rpSendText}>{ltBusy ? "发起中…" : "发起"}</Text>
-                  </Pressable>
-                </View>
-                {lotteryStatus ? (
-                  <Text style={styles.rpHint}>
-                    {lotteryStatus.freeLeft > 0
-                      ? `今日免费 ${lotteryStatus.freeLeft}/${lotteryStatus.dailyFree} 次，用完后每次 ${lotteryStatus.price} 币`
-                      : `今日免费次数已用完，下次发起需 ${lotteryStatus.price} 币`}
+      {/* 状态条 */}
+      {strips}
+
+      {/* 弹幕区 */}
+      <ScrollView
+        ref={chatRef}
+        style={styles.chat}
+        contentContainerStyle={styles.chatContent}
+        keyboardShouldPersistTaps="handled"
+        onScroll={(e) => {
+          const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
+          nearBottomRef.current =
+            layoutMeasurement.height + contentOffset.y >= contentSize.height - 80;
+        }}
+        scrollEventThrottle={200}
+      >
+        {messages.length === 0 ? (
+          <Text style={styles.chatEmpty}>还没有弹幕，发一条吧</Text>
+        ) : (
+          messages.map((m) => {
+            // 进场消息按 effectTier 渲染：0=灰字 1=银条 2=金条 3=金条+顶部横幅
+            const tier = m.entry ? (m.effectTier ?? 0) : undefined;
+            const es = m.entry ? entryStyles(tier) : null;
+            if (es) {
+              return (
+                <View key={m.id} style={[styles.entryBar, es.box]}>
+                  <Text style={[styles.entryText, es.text]} numberOfLines={1}>
+                    {es.badge ? `${es.badge} ` : ""}
+                    {m.levelBadge ? `${m.levelBadge} ` : ""}
+                    {m.name} 进入直播间
                   </Text>
-                ) : null}
-              </>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* 抢红包/抽奖结果 toast */}
-        {rpToast ? (
-          <View style={styles.rpToastBox} pointerEvents="none">
-            <Text style={[styles.rpToastText, !rpToast.ok && styles.rpToastErr]}>{rpToast.text}</Text>
-          </View>
-        ) : null}
+                </View>
+              );
+            }
+            if (m.entry) {
+              return (
+                <Text key={m.id} style={styles.msgEntry} numberOfLines={1}>
+                  {m.levelBadge ? `${m.levelBadge} ` : ""}
+                  {m.name} 进入直播间
+                </Text>
+              );
+            }
+            const isGift = m.id.startsWith("gift_");
+            return (
+              <Text key={m.id} style={isGift ? styles.msgGift : styles.msg}>
+                <Text style={isGift ? styles.msgGiftName : styles.msgName}>{m.name}：</Text>
+                {m.content}
+              </Text>
+            );
+          })
+        )}
       </ScrollView>
+
+      {/* 弹幕输入（观看房没有） */}
+      {!viewOnly ? (
+        <View style={styles.bar}>
+          <TextInput
+            style={styles.input}
+            placeholder="发条弹幕…"
+            placeholderTextColor="#64748b"
+            value={text}
+            onChangeText={setText}
+            onSubmitEditing={() => void sendDanmaku()}
+            returnKeyType="send"
+          />
+          <Pressable style={styles.sendBtn} onPress={() => void sendDanmaku()}>
+            <Text style={styles.sendText}>发送</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* 功能入口：礼物 / 连麦 / 私密通话 / 互动 */}
+      <View style={styles.tools}>
+        {!isSuperAdmin && gifts.length > 0 ? (
+          <ToolButton icon="🎁" label="礼物" active={sheet === "gift"} onPress={() => setSheet("gift")} />
+        ) : null}
+        {showMic ? (
+          <ToolButton icon="🎙️" label="连麦" badge={micPendingCount} active={sheet === "mic"} onPress={() => setSheet("mic")} />
+        ) : null}
+        {showCall ? (
+          <ToolButton icon="📞" label="私密通话" badge={pv.inCall ? 0 : pv.pending.length} dot={pv.inCall || !!pv.myPending} active={sheet === "call"} onPress={() => setSheet("call")} />
+        ) : null}
+        {!isSuperAdmin ? (
+          <ToolButton icon="🧧" label="互动" badge={interactBadge} active={sheet === "interact"} onPress={() => setSheet("interact")} />
+        ) : null}
+      </View>
+
+      {/* 底部弹层：同一时间只开一个 */}
+      <BottomSheet visible={sheet === "gift"} title="🎁 礼物" onClose={closeSheet}>
+        {sheetToast}
+        <Text style={styles.sheetHint}>点一下直接送出 1 个{coins !== null ? ` · 余额 ${coins} 币` : ""}</Text>
+        <View style={styles.giftGrid}>
+          {gifts.map((g) => (
+            <Pressable key={g.id} style={styles.gift} onPress={() => void sendGift(g)}>
+              {absoluteUrl(g.icon) ? (
+                <Image source={{ uri: absoluteUrl(g.icon)! }} style={styles.giftIcon} />
+              ) : (
+                <Text style={styles.giftEmoji}>{giftEmoji(g.id)}</Text>
+              )}
+              <Text style={styles.giftName} numberOfLines={1}>{g.name}</Text>
+              <Text style={styles.giftPrice}>{g.price} 币</Text>
+            </Pressable>
+          ))}
+        </View>
+      </BottomSheet>
+      <BottomSheet visible={sheet === "mic"} title="🎙️ 连麦" onClose={closeSheet}>
+        {sheetToast}
+        {micSheet}
+      </BottomSheet>
+      <BottomSheet visible={sheet === "call"} title="📞 私密通话" onClose={closeSheet}>
+        {sheetToast}
+        {callSheet}
+      </BottomSheet>
+      <BottomSheet visible={sheet === "interact"} title="红包与抽奖" onClose={closeSheet}>
+        {sheetToast}
+        {interactSheet}
+      </BottomSheet>
 
       {/* tier3 进场横幅：顶部 slide-down，3s 后移除 */}
       {banner ? (
@@ -1128,14 +1341,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           style={[
             styles.entryBannerWrap,
             {
-              transform: [
-                {
-                  translateY: bannerAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [-80, 0],
-                  }),
-                },
-              ],
+              transform: [{ translateY: bannerAnim.interpolate({ inputRange: [0, 1], outputRange: [-80, 0] }) }],
               opacity: bannerAnim,
             },
           ]}
@@ -1148,276 +1354,149 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           </View>
         </Animated.View>
       ) : null}
-
-      {/* 输入栏（观看房隐藏输入，仅观看） */}
-      {!viewOnly ? (
-        <View style={styles.bar}>
-          <TextInput
-            style={styles.input}
-            placeholder="发条弹幕…"
-            placeholderTextColor="#6b7280"
-            value={text}
-            onChangeText={setText}
-            onSubmitEditing={() => void sendDanmaku()}
-            returnKeyType="send"
-          />
-          <Pressable style={styles.sendBtn} onPress={() => void sendDanmaku()}>
-            <Text style={styles.sendText}>发送</Text>
-          </Pressable>
-        </View>
-      ) : null}
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: "#0b0f17" },
-  center: { alignItems: "center", justifyContent: "center" },
-  head: { flexDirection: "row", alignItems: "center", padding: 12 },
-  title: { color: "#f1f5f9", fontSize: 16, fontWeight: "700" },
-  meta: { color: "#8b97a8", fontSize: 12, marginTop: 4 },
-  announce: { color: "#94a3b8", fontSize: 12, paddingHorizontal: 12, paddingBottom: 8 },
-  chatBox: { paddingHorizontal: 12, minHeight: 120 },
-  empty: { color: "#475569", fontSize: 12 },
-  msg: { color: "#cbd5e1", fontSize: 13, marginBottom: 4 },
-  msgName: { color: "#60a5fa" },
-  msgEntry: { color: "#64748b", fontSize: 12, marginBottom: 4 },
-  /* 进场特效：字幕条（tier1 银 / tier2·3 金） */
-  entryBar: {
-    alignSelf: "flex-start",
-    maxWidth: "100%",
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    marginBottom: 4,
-    borderWidth: 1,
-  },
-  entryText: { fontSize: 13, fontWeight: "600" },
-  entrySilver: {
-    backgroundColor: "#c0c0c022",
-    borderColor: "#c0c0c0aa",
-  },
-  entrySilverText: { color: "#e2e8f0" },
-  entryGold: {
-    backgroundColor: "#f59e0b33",
-    borderColor: "#f59e0b",
-  },
-  entryGoldText: { color: "#fbbf24" },
-  /* tier3 顶部横幅 */
-  entryBannerWrap: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    alignItems: "center",
-    zIndex: 50,
-    elevation: 50,
-  },
-  entryBanner: {
-    marginTop: 8,
-    marginHorizontal: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 12,
-    backgroundColor: "#f59e0b33",
-    borderWidth: 1,
-    borderColor: "#f59e0b",
-  },
-  entryBannerText: { color: "#fbbf24", fontSize: 16, fontWeight: "700" },
-  micCard: { margin: 12, padding: 12, backgroundColor: "#141a24", borderRadius: 12 },
-  micTitle: { color: "#e2e8f0", fontSize: 13, fontWeight: "600", marginBottom: 10 },
-  micSeats: { flexDirection: "row", gap: 8 },
-  micSeat: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: "rgba(148,163,184,.10)",
-    borderWidth: 1,
-    borderColor: "#334155",
-    alignItems: "center",
-  },
-  micSeatTaken: { backgroundColor: "rgba(34,197,94,.16)", borderColor: "#22c55e" },
-  micSeatMine: { backgroundColor: "rgba(37,99,235,.25)", borderColor: "#2563eb" },
-  micSeatName: { color: "#cbd5e1", fontSize: 11, marginTop: 4, maxWidth: 76 },
-  micRow: { flexDirection: "row", alignItems: "center", marginTop: 10 },
-  micStatus: { flex: 1, color: "#94a3b8", fontSize: 12 },
-  micBtn: {
-    marginTop: 10,
-    backgroundColor: "#2563eb",
-    borderRadius: 10,
-    paddingVertical: 11,
-    alignItems: "center",
-  },
-  micBtnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
-  micBtnGhost: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, borderWidth: 1, borderColor: "#475569" },
-  micBtnGhostText: { color: "#cbd5e1", fontSize: 12 },
-  giftRow: { flexDirection: "row", flexWrap: "wrap", padding: 12, gap: 10 },
-  gift: {
-    width: 78,
-    paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: "#141a24",
-    alignItems: "center",
-  },
-  giftIcon: { width: 28, height: 28 },
-  giftName: { color: "#e2e8f0", fontSize: 12, marginTop: 4 },
-  giftPrice: { color: "#f59e0b", fontSize: 11 },
-  bar: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 10,
-    borderTopWidth: 1,
-    borderTopColor: "#1e293b",
-    backgroundColor: "#0f1520",
-  },
-  input: {
-    flex: 1,
-    backgroundColor: "#141a24",
-    borderRadius: 20,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    color: "#fff",
-  },
-  sendBtn: { marginLeft: 8, backgroundColor: "#2563eb", borderRadius: 18, paddingHorizontal: 16, paddingVertical: 9 },
-  sendText: { color: "#fff", fontWeight: "600" },
-  backBtn: { marginTop: 16, padding: 10 },
-  backText: { color: "#60a5fa", fontSize: 14 },
-  error: { color: "#f87171", padding: 12 },
-  transportBadge: {
-    position: "absolute",
-    top: 8,
-    right: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    zIndex: 5,
-  },
+  center: { alignItems: "center", justifyContent: "center", padding: 20 },
+  /* 播放器 */
+  playerArea: { width: "100%", aspectRatio: 16 / 9, backgroundColor: "#000" },
+  playerBlack: { backgroundColor: "#111" },
+  transportBadge: { position: "absolute", top: 8, right: 10, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, zIndex: 5 },
   transportWebrtc: { backgroundColor: "rgba(34,197,94,.85)" },
   transportHls: { backgroundColor: "rgba(0,0,0,.55)" },
   transportText: { color: "#fff", fontSize: 11, fontWeight: "600" },
-  trialBadge: {
-    position: "absolute",
-    top: 8,
-    left: 10,
-    backgroundColor: "rgba(217,119,6,.85)",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    zIndex: 5,
-  },
+  trialBadge: { position: "absolute", top: 8, left: 10, backgroundColor: "rgba(217,119,6,.85)", paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, zIndex: 5 },
   trialText: { color: "#fff", fontSize: 11, fontWeight: "600" },
-  /* 红包/抽奖互动入口行（与礼物行同级） */
-  interactRow: { flexDirection: "row", paddingHorizontal: 12, paddingTop: 4, gap: 10 },
-  interactBtn: {
-    flex: 1,
+  pipRow: { position: "absolute", right: 8, bottom: 8, flexDirection: "row", gap: 6, zIndex: 6 },
+  pip: { width: 104, borderRadius: 10, overflow: "hidden", backgroundColor: "#000", borderWidth: 1, borderColor: "rgba(148,163,184,.35)" },
+  pipVideo: { width: "100%" },
+  pipName: { color: "#e5e7eb", fontSize: 10, paddingHorizontal: 5, paddingVertical: 2, backgroundColor: "rgba(0,0,0,.55)" },
+  /* 信息条 */
+  head: { flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingTop: 10, paddingBottom: 2 },
+  title: { color: "#f1f5f9", fontSize: 15, fontWeight: "700" },
+  titleStatus: { color: "#f87171", fontSize: 12, fontWeight: "600" },
+  meta: { color: "#8b97a8", fontSize: 12, marginTop: 2 },
+  backText: { color: "#60a5fa", fontSize: 14 },
+  announce: { color: "#94a3b8", fontSize: 12, paddingHorizontal: 12, paddingTop: 2 },
+  errorBar: { flexDirection: "row", alignItems: "center", marginHorizontal: 12, marginTop: 6, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: "rgba(248,113,113,.12)", borderWidth: 1, borderColor: "rgba(248,113,113,.35)" },
+  errorText: { color: "#fca5a5", fontSize: 12, flex: 1 },
+  errorClose: { color: "#fca5a5", fontSize: 12, paddingHorizontal: 6 },
+  /* 状态条 */
+  strip: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    paddingVertical: 9,
-    borderRadius: 10,
+    marginHorizontal: 10,
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 12,
     backgroundColor: "#141a24",
     borderWidth: 1,
-    borderColor: "#1e293b",
-    gap: 6,
+    borderColor: "#26314a",
+    gap: 8,
   },
-  interactBtnActive: { borderColor: "#f59e0b", backgroundColor: "rgba(245,158,11,.12)" },
-  interactIcon: { fontSize: 18 },
-  interactLabel: { color: "#94a3b8", fontSize: 13, fontWeight: "600" },
-  interactLabelActive: { color: "#fbbf24" },
-  /* 面板卡片（红包/抽奖共用，同 micCard 底色） */
-  panelCard: { margin: 12, marginTop: 10, padding: 12, backgroundColor: "#141a24", borderRadius: 12 },
-  panelTitle: { color: "#e2e8f0", fontSize: 13, fontWeight: "600" },
-  panelEmpty: { color: "#475569", fontSize: 12, paddingVertical: 10 },
-  /* 红包列表行 */
+  stripBusy: { borderColor: "rgba(94,92,230,.55)" },
+  stripRequest: { borderColor: "rgba(10,132,255,.55)" },
+  stripIcon: { fontSize: 18 },
+  stripBody: { flex: 1 },
+  stripTitle: { color: "#f1f5f9", fontSize: 13, fontWeight: "700" },
+  stripSub: { color: "#94a3b8", fontSize: 11, marginTop: 1 },
+  stripBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, borderWidth: 1, borderColor: "#475569" },
+  stripBtnText: { color: "#e2e8f0", fontSize: 12, fontWeight: "600" },
+  stripBtnDanger: { borderColor: "rgba(255,69,58,.6)" },
+  stripBtnPrimary: { backgroundColor: "#2563eb", borderColor: "#2563eb" },
+  stripBtnTextDanger: { color: "#ff6b6b", fontSize: 12, fontWeight: "600" },
+  /* 弹幕 */
+  chat: { flex: 1 },
+  chatContent: { paddingHorizontal: 12, paddingTop: 6, paddingBottom: 8 },
+  chatEmpty: { color: "#475569", fontSize: 12 },
+  msg: { color: "#cbd5e1", fontSize: 13, marginBottom: 5 },
+  msgName: { color: "#60a5fa" },
+  msgGift: { color: "#fbbf24", fontSize: 12, marginBottom: 5 },
+  msgGiftName: { color: "#f59e0b" },
+  msgEntry: { color: "#64748b", fontSize: 12, marginBottom: 4 },
+  entryBar: { alignSelf: "flex-start", maxWidth: "100%", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 4, borderWidth: 1 },
+  entryText: { fontSize: 13, fontWeight: "600" },
+  entrySilver: { backgroundColor: "#c0c0c022", borderColor: "#c0c0c0aa" },
+  entrySilverText: { color: "#e2e8f0" },
+  entryGold: { backgroundColor: "#f59e0b33", borderColor: "#f59e0b" },
+  entryGoldText: { color: "#fbbf24" },
+  entryBannerWrap: { position: "absolute", top: 0, left: 0, right: 0, alignItems: "center", zIndex: 50, elevation: 50 },
+  entryBanner: { marginTop: 8, marginHorizontal: 16, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 12, backgroundColor: "#f59e0b33", borderWidth: 1, borderColor: "#f59e0b" },
+  entryBannerText: { color: "#fbbf24", fontSize: 16, fontWeight: "700" },
+  /* 输入栏 */
+  bar: { flexDirection: "row", alignItems: "center", paddingHorizontal: 10, paddingTop: 6, gap: 8 },
+  input: { flex: 1, backgroundColor: "#141a24", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, color: "#fff" },
+  sendBtn: { backgroundColor: "#2563eb", borderRadius: 18, paddingHorizontal: 16, paddingVertical: 9 },
+  sendText: { color: "#fff", fontWeight: "600" },
+  /* 功能入口 */
+  tools: { flexDirection: "row", paddingHorizontal: 8, paddingTop: 6 },
+  /* 弹层内容 */
+  sheetError: { color: "#ff6b6b", fontSize: 12, marginBottom: 8 },
+  sheetHint: { color: "#8b97a8", fontSize: 12, lineHeight: 17, marginBottom: 10 },
+  empty: { alignItems: "center", paddingVertical: 14 },
+  emptyIcon: { fontSize: 30 },
+  emptyText: { color: "#e2e8f0", fontSize: 14, fontWeight: "600", marginTop: 6, marginBottom: 4 },
+  rowBetween: { flexDirection: "row", alignItems: "center", gap: 10 },
+  rowWrap: { flexDirection: "row", flexWrap: "wrap", gap: 10, marginBottom: 12 },
+  btn: { backgroundColor: "#2563eb", borderRadius: 12, paddingVertical: 12, alignItems: "center", marginTop: 4 },
+  btnPrimary: { backgroundColor: "#2563eb" },
+  btnAccent: { backgroundColor: "#f59e0b" },
+  btnSm: { flex: 1, paddingVertical: 10 },
+  btnText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  disabled: { opacity: 0.5 },
+  /* 礼物 */
+  giftGrid: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
+  gift: { width: "22%", alignItems: "center", paddingVertical: 10, borderRadius: 12, backgroundColor: "rgba(148,163,184,.07)" },
+  giftIcon: { width: 28, height: 28 },
+  giftEmoji: { fontSize: 26 },
+  giftName: { color: "#e2e8f0", fontSize: 11, marginTop: 4 },
+  giftPrice: { color: "#f59e0b", fontSize: 11 },
+  /* 连麦 */
+  seatRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 8 },
+  seat: { width: "30%", paddingVertical: 10, borderRadius: 10, backgroundColor: "rgba(148,163,184,.10)", borderWidth: 1, borderColor: "#334155", alignItems: "center" },
+  seatTaken: { backgroundColor: "rgba(34,197,94,.14)", borderColor: "#22c55e" },
+  seatMine: { backgroundColor: "rgba(37,99,235,.25)", borderColor: "#2563eb" },
+  seatIcon: { fontSize: 18 },
+  seatName: { color: "#cbd5e1", fontSize: 11, marginTop: 4 },
+  reqRow: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 12, backgroundColor: "rgba(148,163,184,.07)", marginBottom: 8 },
+  reqText: { flex: 1, color: "#e2e8f0", fontSize: 13 },
+  /* 私密通话 */
+  pkgGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 12 },
+  pkg: { width: "47%", paddingVertical: 10, paddingHorizontal: 12, borderRadius: 12, backgroundColor: "rgba(148,163,184,.07)", borderWidth: 1, borderColor: "#334155" },
+  pkgActive: { borderColor: "#0a84ff", backgroundColor: "rgba(10,132,255,.14)" },
+  pkgMin: { color: "#f1f5f9", fontSize: 15, fontWeight: "700" },
+  pkgCoins: { color: "#ffd60a", fontSize: 12, fontWeight: "700", marginTop: 2 },
+  switch: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, borderWidth: 1, borderColor: "#334155", backgroundColor: "rgba(148,163,184,.06)" },
+  switchOn: { borderColor: "rgba(48,209,88,.5)" },
+  switchText: { color: "#cbd5e1", fontSize: 13 },
+  /* 互动 */
+  tabs: { flexDirection: "row", gap: 8, marginBottom: 12 },
+  tab: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 999, borderWidth: 1, borderColor: "#334155" },
+  tabActive: { borderColor: "#f59e0b", backgroundColor: "rgba(245,158,11,.12)" },
+  tabText: { color: "#94a3b8", fontSize: 13, fontWeight: "600" },
+  tabTextActive: { color: "#fbbf24" },
+  tabBadge: { marginLeft: 6, minWidth: 17, height: 17, paddingHorizontal: 4, borderRadius: 9, backgroundColor: "#ff453a", color: "#fff", fontSize: 10, fontWeight: "700", lineHeight: 17, textAlign: "center", overflow: "hidden" },
   rpRow: { flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 10 },
   rpRowDone: { opacity: 0.45 },
   rpIcon: { fontSize: 22 },
   rpTitle: { color: "#f1f5f9", fontSize: 14, fontWeight: "600" },
   rpMeta: { color: "#8b97a8", fontSize: 11, fontWeight: "400" },
-  rpProgressBg: {
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: "rgba(148,163,184,.18)",
-    marginTop: 6,
-    overflow: "hidden",
-  },
+  rpProgressBg: { height: 4, borderRadius: 2, backgroundColor: "rgba(148,163,184,.18)", marginTop: 6, overflow: "hidden" },
   rpProgressBar: { height: 4, borderRadius: 2, backgroundColor: "#f59e0b" },
-  rpClaimBtn: {
-    backgroundColor: "#f59e0b",
-    borderRadius: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-  },
+  rpClaimBtn: { backgroundColor: "#f59e0b", borderRadius: 8, paddingHorizontal: 14, paddingVertical: 6 },
   rpClaimBtnDone: { backgroundColor: "#334155" },
   rpClaimText: { color: "#1c1206", fontSize: 13, fontWeight: "700" },
   rpClaimTextDone: { color: "#94a3b8" },
-  /* 发送表单行 */
-  rpFormRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10 },
-  rpInput: {
-    flex: 1,
-    minWidth: 56,
-    backgroundColor: "rgba(148,163,184,.10)",
-    borderWidth: 1,
-    borderColor: "#334155",
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    color: "#f1f5f9",
-    fontSize: 13,
-  },
-  rpModeBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "#475569",
-  },
-  rpModeText: { color: "#cbd5e1", fontSize: 12 },
-  rpSendBtn: { backgroundColor: "#f59e0b", borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
-  rpSendText: { color: "#1c1206", fontSize: 12, fontWeight: "700" },
-  rpHint: { color: "#64748b", fontSize: 11, marginTop: 8 },
-  /* 抽奖面板 */
-  ltHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  ltBadge: { color: "#94a3b8", fontSize: 12 },
-  ltTitle: { color: "#f1f5f9", fontSize: 15, fontWeight: "700", marginTop: 8 },
-  ltMeta: { color: "#8b97a8", fontSize: 12, marginTop: 4 },
-  ltWinners: { color: "#34d399", fontSize: 12, marginTop: 6 },
-  ltActions: { flexDirection: "row", gap: 10, marginTop: 10 },
-  ltJoinBtn: {
-    backgroundColor: "#2563eb",
-    borderRadius: 8,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-  },
-  ltJoinText: { color: "#fff", fontSize: 13, fontWeight: "600" },
-  ltDrawBtn: {
-    backgroundColor: "#f59e0b",
-    borderRadius: 8,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-  },
-  ltDrawText: { color: "#1c1206", fontSize: 13, fontWeight: "700" },
-  /* 抢红包/抽奖 toast（屏幕下方悬浮） */
-  rpToastBox: {
-    position: "absolute",
-    bottom: 90,
-    left: 0,
-    right: 0,
-    alignItems: "center",
-    zIndex: 60,
-    elevation: 60,
-  },
-  rpToastText: {
-    color: "#fff",
-    fontSize: 13,
-    fontWeight: "600",
-    backgroundColor: "rgba(15,23,42,.92)",
-    borderWidth: 1,
-    borderColor: "#22c55e",
-    borderRadius: 999,
-    paddingHorizontal: 18,
-    paddingVertical: 9,
-    overflow: "hidden",
-  },
-  rpToastErr: { borderColor: "#f87171" },
+  formRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 8 },
+  ltTitle: { color: "#f1f5f9", fontSize: 15, fontWeight: "700" },
+  ltWinners: { color: "#34d399", fontSize: 13, marginBottom: 8 },
+  /* toast */
+  sheetToast: { alignSelf: "stretch", alignItems: "center", marginBottom: 8 },
+  toastText: { color: "#fff", fontSize: 13, fontWeight: "600", backgroundColor: "rgba(15,23,42,.94)", borderWidth: 1, borderColor: "#22c55e", borderRadius: 999, paddingHorizontal: 18, paddingVertical: 9, overflow: "hidden" },
+  toastErr: { borderColor: "rgba(248,113,113,.5)" },
+  backBtn: { marginTop: 16, padding: 10 },
 });

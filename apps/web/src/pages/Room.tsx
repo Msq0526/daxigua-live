@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type { DanmakuMessage, GiftDefinition, GiftMessage, RoomEntryMessage } from "@starlive/shared";
 import type { EntryDanmaku } from "../components/EntryMessage";
+import CallOverlay from "../components/CallOverlay";
 import ChatPanel from "../components/ChatPanel";
 import DanmakuLayer from "../components/DanmakuLayer";
 import GiftEffectLayer, { giftFxDuration, giftTier, type GiftFx } from "../components/GiftEffectLayer";
-import PrivateCallPanel from "../components/PrivateCallPanel";
 import GiftPanel from "../components/GiftPanel";
 import LiveEvents from "../components/LiveEvents";
 import LotteryPanel, { type LotteryInfo, type LotteryStatus } from "../components/LotteryPanel";
@@ -17,15 +17,17 @@ import Player from "../components/Player";
 import Publisher from "../components/Publisher";
 import RankPanel, { type RewardRecord } from "../components/RankPanel";
 import RedpacketPanel, { type RedpacketItem } from "../components/RedpacketPanel";
+import RoomDock, { type DockItem, type DockPanel } from "../components/RoomDock";
 import RoomModPanel from "../components/RoomModPanel";
 import VipDialog, { type VipStatus } from "../components/VipDialog";
 import { useAuth } from "../context/AuthContext";
-import { API_BASE, ApiError, get, post } from "../lib/api";
+import { API_BASE, ApiError, get, post, serverNow } from "../lib/api";
 import { giftEmoji } from "../lib/gift-emoji";
 import { getGuestId } from "../lib/guest";
 import { getSocket } from "../lib/socket";
-import { platformStreamUrl, whepUrlFor, withPlayToken } from "../lib/play-token";
-import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../lib/watch-access";
+import { platformStreamUrl, normalizeStreamHost, whepUrlFor, withPlayToken } from "../lib/play-token";
+import { mmss, secondsUntil, type PvBusy } from "../lib/pv-types";
+import { usePrivateCall, type CallDeviceOptions } from "../lib/use-private-call";
 
 const REPORT_REASONS = ["违法违规", "色情低俗", "辱骂骚扰", "垃圾广告", "血腥暴力", "其他"];
 
@@ -47,6 +49,8 @@ interface RoomData {
   playSid?: string;
   /** 进房时就被拒（游客试看已用完 / 游客进付费房 / 拿不到游客身份）：没有播放凭据，前端直接弹付费墙 */
   watchDenied?: PaywallReason;
+  /** 主播是否正在私密通话中（公开状态：只有剩余时间） */
+  hostBusy?: PvBusy | null;
   provider?: string;
   viewerCount: number;
   registeredCount: number;
@@ -138,9 +142,7 @@ export default function Room() {
   const [paywall, setPaywall] = useState<PaywallReason | null>(null);
   const [trialLeft, setTrialLeft] = useState<number | null>(null);
   const [vipOpen, setVipOpen] = useState(false);
-  /** vipState 就绪标记：/vip/status 首次返回（或失败）后才启动全站试看计时，避免会员被误拦 */
-  const [vipChecked, setVipChecked] = useState(false);
-  // 402 trial_expired 后必须停止心跳，直到购买 VIP 成功（试看计时持久化，重进不重置）
+  // 402 trial_expired 后必须停止心跳，直到购买 VIP 成功（试看额度由服务端全站累计，重进 / 换房间都不重置）
   const heartbeatPausedRef = useRef(false);
   const loadVipStatus = useCallback(() => {
     get<VipStatus>("/vip/status")
@@ -148,8 +150,7 @@ export default function Room() {
         setVipStatus(s ?? null);
         if (s?.active) heartbeatPausedRef.current = false;
       })
-      .catch(() => undefined)
-      .finally(() => setVipChecked(true));
+      .catch(() => undefined);
   }, []);
 
   const isOwner = user?.id === room?.ownerId;
@@ -170,33 +171,56 @@ export default function Room() {
     />
   );
   const canModerate = isOwner || (!!user && moderatorIds.includes(user.id));
-  /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦等互动入口 */
+  /** 内容源观看房：仅观看，隐藏连麦 / 私密通话入口（礼物、红包、抽奖照常） */
   const viewOnly = room?.roomType === "redirect";
-  /**
-   * 全站试看门禁（本房间一次，刷新页面重新计）：
-   * 非会员/游客进任何直播房（普通 active 房 + redirect 源房）试看 180 秒后弹会员遮罩；
-   * 会员/房主/admin 不受限；付费房不叠加（走服务端按分钟计费链路）。
-   * vipState 缓存 60s：vipStatus 由 /vip/status 拉取（进房一次 + 购买后刷新）。
-   */
-  const siteTrialApplies =
-    !!room && vipChecked && needsSiteTrial(user, room, { active: vipStatus?.active });
-  const [siteTrialLeft, setSiteTrialLeft] = useState(SITE_TRIAL_SECONDS);
+
+  /* —— 私密通话：独立的全屏通话层 ——
+     通话进行中时全屏显示；「缩小」后回到直播间，播放器上留一条可点回来的小条 */
+  const call = usePrivateCall(roomId, user, room?.hostBusy);
+  const [callUi, setCallUi] = useState<"full" | "mini">("full");
+  const [callDevices, setCallDevices] = useState<CallDeviceOptions>({ mic: true, camera: true });
+  const [callPkg, setCallPkg] = useState(0);
   useEffect(() => {
-    if (!siteTrialApplies) return;
-    setSiteTrialLeft(SITE_TRIAL_SECONDS);
-    const t = setInterval(() => {
-      setSiteTrialLeft((s) => {
-        if (s <= 1) {
-          clearInterval(t);
-          setPaywall((p) => p ?? "site_trial_expired");
-          setTrialLeft(null);
-          return 0;
+    // 新接通的通话：自动进入全屏；通话结束：状态复位
+    setCallUi("full");
+  }, [call.inCall]);
+  /** 发起方看到的「对方」就是主播；主播看到的是发起者 */
+  const callPeer = call.myActive
+    ? {
+        name: room?.title ?? "主播",
+        minutes: call.myActive.minutes,
+        expiresAt: call.myActive.expiresAt,
+        myWhipUrl: normalizeStreamHost(call.myActive.whipUrl) ?? "",
+        peerWhepUrl: call.myActive.peerWhepUrl,
+        peerPlaybackUrl: call.myActive.peerPlaybackUrl,
+        devices: callDevices,
+        hangup: () => void call.act("end", { callId: call.myActive!.callId }),
+      }
+    : call.ownerActive
+      ? {
+          name: call.ownerActive.userName,
+          minutes: call.ownerActive.minutes,
+          expiresAt: call.ownerActive.expiresAt,
+          myWhipUrl: normalizeStreamHost(call.ownerActive.ownerWhipUrl) ?? "",
+          peerWhepUrl: call.ownerActive.whepUrl,
+          peerPlaybackUrl: call.ownerActive.playbackUrl,
+          devices: { mic: true, camera: true },
+          hangup: () => void call.act("end", { callId: call.ownerActive!.id }),
         }
-        return s - 1;
-      });
-    }, 1000);
+      : null;
+  // 每秒走一次：主播「还要等多久」与通话剩余时间都按到期时间实时算
+  const [tick, setTick] = useState(serverNow);
+  useEffect(() => {
+    if (!call.busy && !call.inCall) return;
+    const t = setInterval(() => setTick(serverNow()), 1000);
     return () => clearInterval(t);
-  }, [siteTrialApplies]);
+  }, [!!call.busy, call.inCall]);
+  // 按套餐时长封顶：本地时钟与服务器有几秒偏差时，别显示成「还要等 20:15」
+  const hostBusyLeft =
+    call.busy && !call.inCall
+      ? Math.min(secondsUntil(call.busy.expiresAt, tick), (call.busy.minutes ?? Infinity) * 60)
+      : null;
+  const myCallLeft = callPeer ? secondsUntil(callPeer.expiresAt, tick) : 0;
   // 推流地址：Mux 房间用官方 RTMPS 入口；自建按当前访问域名（MediaMTX :1935）
   const rtmpUrl =
     room?.provider === "mux"
@@ -302,13 +326,13 @@ export default function Room() {
   /**
    * /watch/heartbeat（每10秒）：402 trial_expired / insufficient_balance → 付费墙 + 停心跳。
    * 鉴权走 cookie（credentials:include），402 时 api() 会丢弃 data.reason，用原生 fetch。
+   * 谁都要发——游客、房主也不例外：播放凭据（进房时签发）只活 90 秒，靠心跳续期。
+   * 房主此前被跳过，结果在自己的直播间停留超过 90 秒后画面就黑了；
+   * 服务端对房主免票，心跳只是替他续期，不会计费也不会记试看。
    */
   const sendWatchHeartbeat = useCallback(
     async () => {
       if (heartbeatPausedRef.current) return;
-      // 房主看自己房不校验，不发心跳
-      if (user?.id && room?.ownerId && user.id === room.ownerId) return;
-      // 游客也要发：试看按签名游客身份在服务端累计，播放凭据靠心跳续期（不发 90 秒内断流）
       try {
         // 带上当前凭据：服务端据此续期（同一 sid 原样返回），而不是每次新签
         const res = await fetch(`${API_BASE}/api/watch/heartbeat`, {
@@ -346,12 +370,13 @@ export default function Room() {
           heartbeatPausedRef.current = false;
           return;
         }
-        // mode=trial：倒计时优先用 watchedSeconds（服务端持久化为准），否则 remainingSeconds
+        // mode=trial：倒计时以服务端为准（试看额度全站累计，服务端算的才是真实剩余）；
+        // 没给 remainingSeconds 时再按「总额度 − 已看秒数」推算
         const total = vipCfg?.freeTrialSeconds;
-        if (typeof d.watchedSeconds === "number" && typeof total === "number") {
-          setTrialLeft(Math.max(0, total - d.watchedSeconds));
-        } else if (typeof d.remainingSeconds === "number") {
+        if (typeof d.remainingSeconds === "number") {
           setTrialLeft(d.remainingSeconds);
+        } else if (typeof d.watchedSeconds === "number" && typeof total === "number") {
+          setTrialLeft(Math.max(0, total - d.watchedSeconds));
         }
         heartbeatPausedRef.current = false;
       } catch {
@@ -789,6 +814,20 @@ export default function Room() {
     [roomId, loadLottery, loadLotteryStatus],
   );
 
+  /* —— 功能栏：播放器下方一排入口，同一时间只开一个面板 —— */
+  const [dockPanel, setDockPanel] = useState<DockPanel | null>(null);
+  const [streamInfoOpen, setStreamInfoOpen] = useState(false);
+  const closeDock = useCallback(() => setDockPanel(null), []);
+  const toggleDock = useCallback((key: DockPanel) => {
+    // 推流信息内容较长，走独立弹窗
+    if (key === "stream") {
+      setDockPanel(null);
+      setStreamInfoOpen(true);
+      return;
+    }
+    setDockPanel((cur) => (cur === key ? null : key));
+  }, []);
+
   if (needPassword) {
     return (
       <div className="container">
@@ -848,22 +887,298 @@ export default function Room() {
     );
   }
 
+  /* —— 功能栏：播放器下方一排入口，同一时间只开一个面板 —— */
+  const claimableRedpackets = redpackets.filter((r) => !r.expired && !r.empty).length;
+  const dockItems: DockItem[] = [];
+  if (!user?.isSuperAdmin && gifts.length > 0) {
+    dockItems.push({ key: "gift", icon: "🎁", label: "礼物", title: "礼物" });
+  }
+  if (!viewOnly && !user?.isSuperAdmin && mic?.enabled) {
+    dockItems.push({
+      key: "mic",
+      icon: "🎙️",
+      label: "连麦",
+      title: `连麦 · ${mic.priceCoins} SC / 次`,
+      badge: mic.isOwner ? (mic.pending?.length ?? 0) : 0,
+    });
+  }
+  if (!viewOnly && user && !user.isSuperAdmin && (call.view?.pvAvailable || call.myPending || call.inCall)) {
+    dockItems.push({ key: "call", icon: "📞", label: "私密通话", title: "私密通话", badge: call.inCall ? 0 : call.pending.length });
+  }
+  if (!user?.isSuperAdmin) {
+    dockItems.push({
+      key: "interact",
+      icon: "🧧",
+      label: "互动",
+      title: "红包与抽奖",
+      badge: claimableRedpackets + (lottery && !lottery.drawn ? 1 : 0),
+    });
+  }
+  dockItems.push({ key: "rank", icon: "💎", label: "贡献榜", title: "贡献榜" });
+  if (isOwner && room.streamKey) {
+    dockItems.push({ key: "stream", icon: "📡", label: "推流信息", title: "推流信息" });
+  }
+
+  /** 通话面板里的「返回通话 / 挂断」 */
+  const callResumeRow = callPeer && (
+    <div className="call-request">
+      <span className="call-request-icon">📞</span>
+      <div className="call-request-text">
+        <b>正在与 {callPeer.name} 私密通话</b>
+        <span className="muted small">剩余 {mmss(myCallLeft)} · 仅你们两人可见</span>
+      </div>
+      <button type="button" className="btn btn-sm btn-primary" onClick={() => setCallUi("full")}>
+        返回通话
+      </button>
+      <button type="button" className="btn btn-sm btn-danger" disabled={call.acting} onClick={callPeer.hangup}>
+        挂断
+      </button>
+    </div>
+  );
+
+  const callPopover = call.view?.isOwner ? (
+    <>
+      {call.err && <div className="alert alert-error">{call.err}</div>}
+      {callResumeRow}
+      {call.pending.map((p) => (
+        <div key={p.id} className="call-request call-request-in">
+          <span className="call-request-icon">📞</span>
+          <div className="call-request-text">
+            <b>{p.userName} 请求与你私密通话</b>
+            <span className="muted small">{p.minutes ? `${p.minutes} 分钟档 · ` : ""}接通后进入全屏通话页</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={call.acting}
+            onClick={() => void call.act("approve", { callId: p.id })}
+          >
+            接通
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={call.acting}
+            onClick={() => void call.act("reject", { callId: p.id })}
+          >
+            拒绝
+          </button>
+        </div>
+      ))}
+      {call.pending.length === 0 && !call.inCall && <div className="dock-empty">暂无私密通话申请</div>}
+    </>
+  ) : (
+    <>
+      {call.err && <div className="alert alert-error">{call.err}</div>}
+      {callResumeRow}
+      {call.myPending && (
+        <div className="call-request">
+          <span className="call-request-icon">📞</span>
+          <div className="call-request-text">
+            <b>等待主播接通…</b>
+            <span className="muted small">接通后自动进入通话页；取消全额退款</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={call.acting}
+            onClick={() => void call.act("end", { callId: call.myPending!.callId })}
+          >
+            取消申请
+          </button>
+        </div>
+      )}
+      {!call.inCall && !call.myPending && (
+        hostBusyLeft != null ? (
+          <div className="dock-empty">
+            <div className="dock-empty-icon">📵</div>
+            <div>主播正在私密通话中</div>
+            <div className="muted small">还要等约 {mmss(hostBusyLeft)}，结束后可以发起</div>
+          </div>
+        ) : (
+          <>
+            <div className="call-pkgs">
+              {(call.view?.packages ?? []).map((p, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  className={`call-pkg${callPkg === i ? " active" : ""}`}
+                  aria-pressed={callPkg === i}
+                  onClick={() => setCallPkg(i)}
+                >
+                  <b>{p.minutes} 分钟</b>
+                  <span>{p.coins} SC</span>
+                </button>
+              ))}
+            </div>
+            <div className="call-device-row">
+              <label className={`call-switch${callDevices.mic ? " on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={callDevices.mic}
+                  onChange={(e) => setCallDevices((d) => ({ ...d, mic: e.target.checked }))}
+                />
+                {callDevices.mic ? "🎤 开麦" : "🔇 不开麦"}
+              </label>
+              <label className={`call-switch${callDevices.camera ? " on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={callDevices.camera}
+                  onChange={(e) => setCallDevices((d) => ({ ...d, camera: e.target.checked }))}
+                />
+                {callDevices.camera ? "📷 开摄像头" : "🚫 不开摄像头"}
+              </label>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ width: "100%" }}
+              disabled={call.acting}
+              onClick={() => void call.act("apply", { roomId, packageIndex: callPkg })}
+            >
+              {call.acting ? "发起中…" : "发起私密通话"}
+            </button>
+            <p className="muted small" style={{ margin: "10px 0 0" }}>
+              接通后进入全屏通话页，只有你和主播能看到彼此的画面；通话中随时可以关掉麦克风或摄像头。
+            </p>
+          </>
+        )
+      )}
+    </>
+  );
+
+  /** 播放器上的状态提示：主播通话中 / 有人在麦上等。只在该出现的时候出现 */
+  const playerToasts = (
+    <>
+      {hostBusyLeft != null && (
+        <div className="room-toast room-toast-busy">
+          <span className="room-toast-icon">📵</span>
+          <div className="room-toast-text">
+            <b>主播正在私密通话中</b>
+            <span>还要等 {mmss(hostBusyLeft)}，结束后可以发起</span>
+          </div>
+        </div>
+      )}
+      {callPeer && callUi === "mini" && (
+        <div className="room-toast">
+          <span className="room-toast-icon">📞</span>
+          <div className="room-toast-text">
+            <b>私密通话中</b>
+            <span>剩余 {mmss(myCallLeft)}</span>
+          </div>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => setCallUi("full")}>
+            返回通话
+          </button>
+          <button type="button" className="btn btn-sm btn-danger" disabled={call.acting} onClick={callPeer.hangup}>
+            挂断
+          </button>
+        </div>
+      )}
+      {call.inCall && callUi === "full" ? null : call.pending.length > 0 && !call.inCall ? (
+        // 主播不在通话里时，有人请求通话：直接在播放器上提示，不用去面板里找
+        call.pending.map((p) => (
+          <div key={p.id} className="room-toast room-toast-in">
+            <span className="room-toast-icon">📞</span>
+            <div className="room-toast-text">
+              <b>{p.userName} 请求与你私密通话</b>
+              <span>{p.minutes ? `${p.minutes} 分钟档 · ` : ""}仅你们两人可见</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={call.acting}
+              onClick={() => void call.act("approve", { callId: p.id })}
+            >
+              接通
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={call.acting}
+              onClick={() => void call.act("reject", { callId: p.id })}
+            >
+              拒绝
+            </button>
+          </div>
+        ))
+      ) : null}
+      {mic?.myApplication?.status === "active" && (
+        <div className="room-toast">
+          <span className="room-toast-icon">🎙️</span>
+          <div className="room-toast-text">
+            <b>你正在 {mic.myApplication.seatNo} 号麦位</b>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={micBusy}
+            onClick={() => void micAction("/mic/end", { applicationId: mic.myApplication!.id })}
+          >
+            下麦
+          </button>
+        </div>
+      )}
+    </>
+  );
+
+  const trialTotal = vipCfg?.freeTrialSeconds && vipCfg.freeTrialSeconds > 0 ? vipCfg.freeTrialSeconds : 0;
+  /** 播放器上的覆盖层：弹幕 / 特效 / 付费墙 / 试看倒计时 / 红包抽奖挂件 / 状态提示 / 连麦画中画 */
+  const overlays = (withMic: boolean) => (
+    <>
+      <DanmakuLayer messages={messages} visible={danmakuOn && !paywall} />
+      <GiftEffectLayer effects={giftFx} />
+      {paywall && paywallEl(paywall)}
+      {trialLeft != null && !paywall && (
+        <div className="room-pill">
+          <span>全站试看 {mmss(trialLeft)}</span>
+          <span className="room-pill-bar">
+            <span style={{ width: trialTotal ? `${Math.min(100, (trialLeft / trialTotal) * 100)}%` : "100%" }} />
+          </span>
+        </div>
+      )}
+      <LiveEvents
+        redpackets={redpackets}
+        lottery={lottery}
+        isLoggedIn={!!user}
+        isOwner={isOwner}
+        onClaim={claimRedpacket}
+        onJoin={joinLottery}
+        onDraw={onDrawLottery}
+      />
+      <div className="room-toasts">{playerToasts}</div>
+      {withMic && mic?.enabled && mic.activeSeats.length > 0 && !paywall && (
+        <div className="mic-pip">
+          {mic.activeSeats.map((s) => (
+            <MicTile
+              key={s.id}
+              // 麦位的流属于这个房间：房间的播放凭据就能看
+              whepUrl={whepUrlFor(s.whepUrl, playSid)}
+              playbackUrl={platformStreamUrl(s.playbackUrl, playSid)}
+              streamKey={s.streamKey}
+              userName={s.userName}
+            />
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   return (
-    <div className="container container-wide">
+    <div className="container container-wide room-page">
       <div className="flex between room-head" style={{ marginBottom: 12 }}>
-        <div>
+        <div className="room-head-main">
           <h2 style={{ margin: 0 }}>
             {room.title}
             {room.status === "active" && <span className="badge badge-live" style={{ marginLeft: 8 }}>直播中</span>}
             {room.isPaid === true && (
               <span className="badge badge-warn" style={{ marginLeft: 8 }}>💰 {room.pricePerMinCoins ?? "?"}币/分钟</span>
             )}
-            {!room.isPaid && (
-              <span className="badge" style={{ marginLeft: 8 }}>免费试看 180 秒 · 开通会员畅看</span>
-            )}
           </h2>
           <span className="flex" style={{ gap: 8 }}>
             <span className="muted small">{viewers} 人在看</span>
+            {!room.isPaid && vipCfg?.freeTrialSeconds != null && (
+              <span className="muted small">· 全站免费试看 {vipCfg.freeTrialSeconds} 秒</span>
+            )}
             {onlineUsers.length > 0 && (
               <span className="avatar-stack">
                 {onlineUsers.slice(0, 6).map((u) => (
@@ -930,7 +1245,7 @@ export default function Room() {
       )}
 
       <div className="room-grid">
-        <div>
+        <div className="room-main">
           {isOwner && room.whipUrl && (
             <Publisher
               whipUrl={room.whipUrl}
@@ -955,217 +1270,22 @@ export default function Room() {
               danmakuOn={danmakuOn}
               onToggleDanmaku={() => setDanmakuOn((v) => !v)}
             >
-              <DanmakuLayer messages={messages} visible={danmakuOn && !paywall} />
-              <GiftEffectLayer effects={giftFx} />
-              {paywall === "site_trial_expired" && paywallEl("site_trial_expired")}
-              {paywall === "trial_expired" && paywallEl("trial_expired")}
-              {paywall === "insufficient_balance" && paywallEl("insufficient_balance")}
-              {trialLeft != null && !paywall && (
-                <div
-                  style={{
-                    position: "absolute",
-                    top: 10,
-                    left: 12,
-                    zIndex: 30,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: 12,
-                    padding: "4px 10px",
-                    borderRadius: 999,
-                    background: "rgba(0,0,0,.6)",
-                    color: "#fff",
-                    pointerEvents: "none",
-                  }}
-                >
-                  试看 {Math.floor(trialLeft / 60)}:{String(trialLeft % 60).padStart(2, "0")}
-                  <span
-                    style={{
-                      width: 80,
-                      height: 4,
-                      borderRadius: 2,
-                      background: "rgba(255,255,255,.25)",
-                      overflow: "hidden",
-                      display: "inline-block",
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "block",
-                        height: "100%",
-                        width:
-                          vipCfg?.freeTrialSeconds && vipCfg.freeTrialSeconds > 0
-                            ? `${Math.min(100, Math.max(0, (trialLeft / vipCfg.freeTrialSeconds) * 100))}%`
-                            : "100%",
-                        background: "#ffd60a",
-                        transition: "width 1s linear",
-                      }}
-                    />
-                  </span>
-                </div>
-              )}
-              {/* 全站试看角标：非会员在所有直播房（含 redirect 源房）内的 180 秒倒计时 */}
-              {siteTrialApplies && siteTrialLeft > 0 && !paywall && trialLeft == null && (
-                <div
-                  style={{
-                    position: "absolute",
-                    top: 10,
-                    left: 12,
-                    zIndex: 30,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: 12,
-                    padding: "4px 10px",
-                    borderRadius: 999,
-                    background: "rgba(0,0,0,.6)",
-                    color: "#fff",
-                    pointerEvents: "none",
-                  }}
-                >
-                  免费试看 {Math.floor(siteTrialLeft / 60)}:
-                  {String(siteTrialLeft % 60).padStart(2, "0")}
-                  <span
-                    style={{
-                      width: 80,
-                      height: 4,
-                      borderRadius: 2,
-                      background: "rgba(255,255,255,.25)",
-                      overflow: "hidden",
-                      display: "inline-block",
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "block",
-                        height: "100%",
-                        width: `${(siteTrialLeft / SITE_TRIAL_SECONDS) * 100}%`,
-                        background: "#ffd60a",
-                        transition: "width 1s linear",
-                      }}
-                    />
-                  </span>
-                </div>
-              )}
-              <LiveEvents
-                redpackets={redpackets}
-                lottery={lottery}
-                isLoggedIn={!!user}
-                isOwner={isOwner}
-                onClaim={claimRedpacket}
-                onJoin={joinLottery}
-                onDraw={onDrawLottery}
-              />
+              {overlays(true)}
             </Player>
           ) : (
-            <div className="player-wrap" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <GiftEffectLayer effects={giftFx} />
-              {paywall === "site_trial_expired" && paywallEl("site_trial_expired")}
-              {paywall === "trial_expired" && paywallEl("trial_expired")}
-              {paywall === "insufficient_balance" && paywallEl("insufficient_balance")}
-              <LiveEvents
-                redpackets={redpackets}
-                lottery={lottery}
-                isLoggedIn={!!user}
-                isOwner={isOwner}
-                onClaim={claimRedpacket}
-                onJoin={joinLottery}
-                onDraw={onDrawLottery}
-              />
+            <div className="player-wrap room-idle" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+              {overlays(false)}
               <div style={{ textAlign: "center" }}>
                 <div style={{ fontSize: 48 }}>📺</div>
-                <p className="muted">主播暂未开播</p>
-                {isOwner && room.streamKey && (
-                  <div className="card small" style={{ textAlign: "left" }}>
-                    <p>推流地址：<code>{rtmpUrl}</code></p>
-                    <p>推流密钥：见下方「推流信息」</p>
-                  </div>
-                )}
+                <p className="muted" style={{ margin: 0 }}>主播暂未开播</p>
               </div>
             </div>
           )}
-          {isOwner && room.streamKey && (
-            <div className="card small" style={{ marginTop: 12 }}>
-              <div className="flex between" style={{ marginBottom: 8 }}>
-                <b>
-                  📡 推流信息（OBS）
-                  <span className="muted" style={{ fontWeight: 400, marginLeft: 8 }}>
-                    {room.provider === "mux" ? "Mux" : "自建 MediaMTX"}
-                  </span>
-                </b>
-                <span className="flex" style={{ gap: 6 }}>
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => {
-                      // OBS 的「串流密钥」要填带推流令牌的整串：只知道 streamKey 推不了流
-                      void navigator.clipboard?.writeText(room.rtmpStreamKey ?? room.streamKey ?? "");
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    }}
-                  >
-                    {copied ? "✓ 已复制" : "复制密钥"}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    disabled={resetting}
-                    title="迁移到后台当前配置的直播流服务，推流密钥会更换"
-                    onClick={onResetStream}
-                  >
-                    {resetting ? "迁移中…" : "重置推流"}
-                  </button>
-                </span>
-              </div>
-              <p style={{ margin: "4px 0" }}>
-                服务器：<code>{rtmpUrl}</code>
-              </p>
-              <p style={{ margin: "4px 0" }}>
-                串流密钥：
-                <code>
-                  {showKey
-                    ? room.rtmpStreamKey ?? room.streamKey
-                    : "•".repeat(Math.min((room.rtmpStreamKey ?? room.streamKey).length, 24))}
-                </code>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  style={{ marginLeft: 8, padding: "2px 8px" }}
-                  title={showKey ? "隐藏密钥" : "显示密钥"}
-                  onClick={() => setShowKey((v) => !v)}
-                >
-                  {showKey ? "🙈 隐藏" : "👁 显示"}
-                </button>
-              </p>
-              {resetMsg && (
-                <p className="small" style={{ margin: "8px 0 0" }}>
-                  {resetMsg}
-                </p>
-              )}
-            </div>
-          )}
 
-          {/* 连麦多画面：主画面旁最多展示 3 个在麦观众的画中画（被拦停时一并断流） */}
-          {mic?.enabled && mic.activeSeats.length > 0 && !paywall && (
-            <div className="mic-tiles">
-              {mic.activeSeats.map((s) => (
-                <MicTile
-                  key={s.id}
-                  // 麦位的流属于这个房间：房间的播放凭据就能看
-                  whepUrl={whepUrlFor(s.whepUrl, playSid)}
-                  playbackUrl={platformStreamUrl(s.playbackUrl, playSid)}
-                  streamKey={s.streamKey}
-                  userName={s.userName}
-                />
-              ))}
-            </div>
-          )}
-
-          {/* 互动面板：填充播放器下方区域（redirect 观看房开放礼物打赏、隐藏连麦；admin 纯管理角色：不消费，隐藏礼物/红包/抽奖） */}
-          <div className="room-widgets">
-            {!user?.isSuperAdmin && <GiftPanel gifts={gifts} onSend={onSendGift} />}
-            {/* 1v1 私密视频通话（仅发起者与主播渲染 UI；观众无感知） */}
-            {user && !user.isSuperAdmin && room && (
-              <PrivateCallPanel roomId={room.id} userId={user.id} />
-            )}
-            {!viewOnly && !user?.isSuperAdmin && (
+          {/* 功能栏：礼物 / 连麦 / 私密通话 / 互动 / 贡献榜 / 推流信息 */}
+          <RoomDock items={dockItems} active={dockPanel} onToggle={toggleDock} onClose={closeDock}>
+            {dockPanel === "gift" && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {dockPanel === "mic" && (
               <MicPanel
                 mic={mic}
                 isLoggedIn={!!user}
@@ -1177,27 +1297,28 @@ export default function Room() {
                 onEnd={(id) => micAction("/mic/end", { applicationId: id })}
               />
             )}
-            <RankPanel rewards={rewards} />
-            {!user?.isSuperAdmin && (
-              <RedpacketPanel
-                redpackets={redpackets}
-                isLoggedIn={!!user}
-                onClaim={onClaimRedpacket}
-                onCreate={onCreateRedpacket}
-              />
+            {dockPanel === "call" && callPopover}
+            {dockPanel === "interact" && (
+              <div className="dock-stack">
+                <RedpacketPanel
+                  redpackets={redpackets}
+                  isLoggedIn={!!user}
+                  onClaim={onClaimRedpacket}
+                  onCreate={onCreateRedpacket}
+                />
+                <LotteryPanel
+                  lottery={lottery}
+                  status={lotteryStatus}
+                  isOwner={isOwner}
+                  isLoggedIn={!!user}
+                  onJoin={onJoinLottery}
+                  onDraw={onDrawLottery}
+                  onCreate={onCreateLottery}
+                />
+              </div>
             )}
-            {!user?.isSuperAdmin && (
-              <LotteryPanel
-                lottery={lottery}
-                status={lotteryStatus}
-                isOwner={isOwner}
-                isLoggedIn={!!user}
-                onJoin={onJoinLottery}
-                onDraw={onDrawLottery}
-                onCreate={onCreateLottery}
-              />
-            )}
-          </div>
+            {dockPanel === "rank" && <RankPanel rewards={rewards} />}
+          </RoomDock>
         </div>
 
         {/* 聊天：sticky 定高，列表内部滚动（观看房隐藏输入，仅看弹幕流） */}
@@ -1217,6 +1338,79 @@ export default function Room() {
         </div>
       </div>
 
+      {/* 房主的 OBS 推流信息：内容较长，放在弹窗里，不再占页面 */}
+      {streamInfoOpen && isOwner && room.streamKey && (
+        <Modal title="📡 推流信息（OBS）" onClose={() => setStreamInfoOpen(false)} width={560}>
+          <p className="muted small" style={{ marginTop: 0 }}>
+            OBS「串流密钥」要填下面这整串（带 ?tok=）——只知道流密钥是推不了流的。
+          </p>
+          <div className="field">
+            <label>服务器</label>
+            <code>{rtmpUrl}</code>
+          </div>
+          <div className="field">
+            <label>
+              串流密钥
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ marginLeft: 8, padding: "2px 8px" }}
+                title={showKey ? "隐藏密钥" : "显示密钥"}
+                onClick={() => setShowKey((v) => !v)}
+              >
+                {showKey ? "🙈 隐藏" : "👁 显示"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ marginLeft: 6, padding: "2px 8px" }}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(room.rtmpStreamKey ?? room.streamKey ?? "");
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                }}
+              >
+                {copied ? "✓ 已复制" : "复制密钥"}
+              </button>
+            </label>
+            <code>
+              {showKey
+                ? room.rtmpStreamKey ?? room.streamKey
+                : "•".repeat(Math.min((room.rtmpStreamKey ?? room.streamKey).length, 24))}
+            </code>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={resetting}
+            title="迁移到后台当前配置的直播流服务，推流密钥会更换"
+            onClick={onResetStream}
+          >
+            {resetting ? "迁移中…" : "重置推流（迁移到后台当前配置的直播流服务）"}
+          </button>
+          {resetMsg && (
+            <p className="small" style={{ margin: "8px 0 0" }}>
+              {resetMsg}
+            </p>
+          )}
+        </Modal>
+      )}
+
+      {/* 私密通话：全屏通话层（缩小后回到直播间，播放器上留一条可点回来的小条） */}
+      {callPeer && callUi === "full" && (
+        <CallOverlay
+          peerName={callPeer.name}
+          minutes={callPeer.minutes}
+          expiresAt={callPeer.expiresAt}
+          myWhipUrl={callPeer.myWhipUrl}
+          peerWhepUrl={callPeer.peerWhepUrl}
+          peerPlaybackUrl={callPeer.peerPlaybackUrl}
+          initial={callPeer.devices}
+          onHangup={callPeer.hangup}
+          onMinimize={() => setCallUi("mini")}
+        />
+      )}
+
       {vipOpen && (
         <VipDialog
           onClose={() => setVipOpen(false)}
@@ -1226,8 +1420,6 @@ export default function Room() {
             setPaywall(null);
             setTrialLeft(null);
             heartbeatPausedRef.current = false;
-            // 会员生效：全站试看计时不再适用，遮罩随之消失
-            setSiteTrialLeft(0);
             // 购买成功：立即恢复心跳，随后的 interval 循环会因 pausedRef 复位自动续上
             void sendWatchHeartbeat();
           }}

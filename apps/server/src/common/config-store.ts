@@ -24,6 +24,8 @@ const DEFAULT_CONFIG: Record<string, string> = {
   vip_packages:
     '[{"days":1,"coins":50},{"days":3,"coins":120},{"days":7,"coins":250},{"days":30,"coins":800},{"days":0,"coins":3000}]',
   free_trial_seconds: "180",
+  // 免费试看的计算范围：site = 全站累计（所有直播间共用一段额度，换房间不重新计时）；room = 每个直播间各算各的
+  trial_scope: "site",
   paid_room_enabled: "true",
   // 1v1 私密视频通话：开关 + 时长档位（JSON 数组 [{minutes,coins}]，后台可改）
   pv_enabled: "false",

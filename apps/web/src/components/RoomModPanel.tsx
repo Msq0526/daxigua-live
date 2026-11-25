@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { get, post } from "../lib/api";
+import { get, post, serverNow } from "../lib/api";
 import Modal from "./Modal";
 
 interface Moderator {
@@ -34,7 +34,7 @@ function fmtTime(ts: number): string {
 
 function fmtRemaining(expiresAt: number): string {
   if (expiresAt === 0) return "永久";
-  const s = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+  const s = Math.max(0, Math.round((expiresAt - serverNow()) / 1000));
   if (s >= 3600) return `剩 ${Math.ceil(s / 3600)} 小时`;
   if (s >= 60) return `剩 ${Math.ceil(s / 60)} 分钟`;
   return `剩 ${s} 秒`;

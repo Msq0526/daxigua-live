@@ -24,19 +24,22 @@ import {
   roomApi,
   watchHeartbeat,
   type DanmakuItem,
+  type PvBusy,
   type RoomDetail,
 } from "../api/client";
-import { mediaHost, mediaSecure, normalizeStreamUrl, socketBase } from "../config";
+import { mediaHost, mediaSecure, normalizeStreamUrl, socketBase, withPlayToken } from "../config";
 import {
   restoreBeautyParams,
   saveBeautyParams,
   type BeautyParams,
 } from "../utils/beauty";
 import BeautyPanel from "../components/BeautyPanel";
-import MicBoard from "../components/MicBoard";
-import PvBoard from "../components/PvBoard";
+import BottomSheet from "../components/BottomSheet";
+import ToolButton from "../components/ToolButton";
+import WhepPlayer from "../components/WhepPlayer";
+import CallScreen from "./CallScreen";
 import { useWhipPublish } from "../hooks/useWhipPublish";
-import { useMic, usePvCall } from "../hooks/useRoomInteractions";
+import { mmss, secondsUntil, useMic, usePvCall, useTicker } from "../hooks/useRoomInteractions";
 import { preferH264 } from "../webrtc/whip-publish";
 import { giftEmoji } from "../lib/gift-emoji";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -118,7 +121,12 @@ function friendlyError(e: unknown): string {
  *
  * 直播中同时连着房间的消息通道：看弹幕 / 礼物 / 在线人数，审批连麦与私密通话
  * （这些入口以前只在观看页有——主播一离开开播页推流就断了，服务端会以「主播未开播」拒绝接通）。
+ * 页面上只留预览、弹幕和一排入口：连麦 / 私密通话 / 美颜都在底部弹层里；
+ * 私密通话接通后进入独立的全屏通话页（缩小后回到这里，通话继续）。
  */
+
+/** 开播页的底部弹层 */
+type Sheet = "mic" | "call" | "beauty" | null;
 export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const [roomId, setRoomId] = useState(roomIdProp ?? "");
   const [room, setRoom] = useState<RoomDetail | null>(null);
@@ -200,10 +208,30 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
    * 私密通话里主播这一路：把直播中的摄像头 / 麦克风轨道同时送进另一条连接，推到 pvo_<通话ID>。
    * 同一个摄像头不能再开一次，所以复用轨道；关播 / 挂断 / 离开页面即停。
    */
-  const pvWhip = pv.view?.ownerView?.active
-    ? normalizeStreamUrl(pv.view.ownerView.active.ownerWhipUrl)
+  const pvWhip = pv.ownerActive
+    ? normalizeStreamUrl(pv.ownerActive.ownerWhipUrl)
     : undefined;
-  const pvPubError = useWhipPublish(live ? pvWhip : undefined, streamRef.current?.getTracks());
+  const pvPub = useWhipPublish(live ? pvWhip : undefined, streamRef.current?.getTracks());
+
+  /** 通话页：接通后自动打开；「缩小」回到开播页，这里留一条可以点回来的状态条 */
+  const [callMinimized, setCallMinimized] = useState(false);
+  useEffect(() => {
+    setCallMinimized(false);
+  }, [pv.inCall]);
+  const callPeer = pv.ownerActive
+    ? {
+        name: pv.ownerActive.userName,
+        minutes: pv.ownerActive.minutes,
+        expiresAt: pv.ownerActive.expiresAt,
+        peerWhepUrl: pv.ownerActive.whepUrl,
+        peerPlaybackUrl: pv.ownerActive.playbackUrl,
+      }
+    : null;
+  const tick = useTicker(!!callPeer);
+  const callLeft = callPeer ? secondsUntil(callPeer.expiresAt, tick) : 0;
+
+  const [sheet, setSheet] = useState<Sheet>(null);
+  const closeSheet = useCallback(() => setSheet(null), []);
 
   // ---- 直播中的房间消息：弹幕 / 礼物 / 在线人数 / 麦位与通话变化 ----
   const [chat, setChat] = useState<DanmakuItem[]>([]);
@@ -212,16 +240,18 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   micRefreshRef.current = mic.refresh;
   const pvRefreshRef = useRef(pv.refresh);
   pvRefreshRef.current = pv.refresh;
+  const pvBusyRef = useRef(pv.onBusyEvent);
+  pvBusyRef.current = pv.onBusyEvent;
   useEffect(() => {
     if (!live || !roomId) return;
     let socket: Socket | null = null;
     let cancelled = false;
 
-    // 进场先把最近弹幕拉出来（服务端倒序返回，显示时翻回正序）
+    // 进场先把最近弹幕拉出来（服务端已按时间正序返回，只留最后 30 条）
     danmakuApi
       .recent(roomId)
       .then((h) => {
-        if (!cancelled) setChat([...h].reverse().slice(-30));
+        if (!cancelled) setChat(h.slice(-30));
       })
       .catch(() => undefined);
 
@@ -256,6 +286,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       });
       socket.on("mic.updated", () => micRefreshRef.current());
       socket.on("pv.updated", () => pvRefreshRef.current());
+      socket.on("pv.busy", (m: PvBusy & { roomId?: string }) => pvBusyRef.current(m));
     })();
 
     return () => {
@@ -462,9 +493,141 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
     onDone?.();
   }, [stop, onDone]);
 
+  /** 主播视角的连麦 / 私密通话状态 */
+  const micPending = mic.info?.pending ?? [];
+  const micSeats = live && playSid ? (mic.info?.activeSeats ?? []) : [];
+  const micSheet = (
+    <View>
+      {mic.error ? <Text style={styles.sheetError}>{mic.error}</Text> : null}
+      {!mic.info?.enabled ? (
+        <Text style={styles.sheetHint}>该直播间没有开启连麦</Text>
+      ) : (
+        <>
+          {micPending.length > 0 ? (
+            <>
+              <Text style={styles.sheetHint}>排队申请 · 同意后对方进入麦位</Text>
+              {micPending.map((p) => (
+                <View key={p.id} style={styles.reqRow}>
+                  <Text style={styles.reqText} numberOfLines={1}>
+                    {p.userName} 申请上麦 · {p.priceCoins} 币
+                  </Text>
+                  <Pressable
+                    style={[styles.stripBtn, styles.stripBtnPrimary, mic.busy && styles.disabled]}
+                    disabled={mic.busy}
+                    onPress={() => mic.approve(p.id, true)}
+                  >
+                    <Text style={styles.stripBtnText}>同意</Text>
+                  </Pressable>
+                  <Pressable style={[styles.stripBtn, mic.busy && styles.disabled]} disabled={mic.busy} onPress={() => mic.approve(p.id, false)}>
+                    <Text style={styles.stripBtnText}>拒绝</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </>
+          ) : null}
+
+          <Text style={styles.sheetHint}>麦位由观众付费申请；同意后对方的摄像头会进你的直播间</Text>
+          <View style={styles.seatRow}>
+            {Array.from({ length: mic.info?.maxSeats ?? 0 }, (_, i) => i + 1).map((n) => {
+              const seat = mic.info?.activeSeats.find((x) => x.seatNo === n);
+              if (!seat) {
+                return (
+                  <View key={n} style={styles.seatEmpty}>
+                    <Text style={styles.seatEmptyIcon}>＋</Text>
+                    <Text style={styles.seatName}>麦位 {n} · 空闲</Text>
+                  </View>
+                );
+              }
+              return (
+                <View key={n} style={styles.seatTile}>
+                  <WhepPlayer
+                    whepUrl={withPlayToken(normalizeStreamUrl(seat.whepUrl), playSid)}
+                    hlsUrl={withPlayToken(normalizeStreamUrl(seat.playbackUrl), playSid)}
+                    // 在麦 = 这路流应该马上就有：审批刚通过时对方还没推上来（WHEP 404），播放器要重试等它
+                    live
+                    controls={false}
+                    style={styles.seatVideo}
+                  />
+                  <View style={styles.seatFoot}>
+                    <Text style={styles.seatName} numberOfLines={1}>
+                      {seat.seatNo} 号麦 · {seat.userName}
+                    </Text>
+                    <Pressable style={styles.stripBtn} disabled={mic.busy} onPress={() => mic.end(seat.id)}>
+                      <Text style={styles.stripBtnText}>结束连麦</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        </>
+      )}
+    </View>
+  );
+
+  const callSheet = (
+    <View>
+      {pv.error || pvPub.error ? (
+        <Text style={styles.sheetError}>{[pv.error, pvPub.error].filter(Boolean).join("；")}</Text>
+      ) : null}
+      {callPeer ? (
+        <View style={styles.reqRow}>
+          <Text style={styles.reqText} numberOfLines={1}>
+            正在与 {callPeer.name} 私密通话 · 剩余 {mmss(callLeft)}
+          </Text>
+          <Pressable style={[styles.stripBtn, styles.stripBtnPrimary]} onPress={() => setCallMinimized(false)}>
+            <Text style={styles.stripBtnText}>返回通话</Text>
+          </Pressable>
+          <Pressable style={styles.stripBtn} disabled={pv.acting} onPress={() => pv.end(pv.ownerActive!.id)}>
+            <Text style={styles.stripBtnTextDanger}>挂断</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <>
+          {pv.pending.map((p) => (
+            <View key={p.id} style={styles.reqRow}>
+              <Text style={styles.reqText} numberOfLines={1}>
+                {p.userName} 请求与你私密通话{p.minutes ? ` · ${p.minutes} 分钟` : ""}
+              </Text>
+              <Pressable
+                style={[styles.stripBtn, styles.stripBtnPrimary, pv.acting && styles.disabled]}
+                disabled={pv.acting}
+                onPress={() => pv.approve(p.id, true)}
+              >
+                <Text style={styles.stripBtnText}>接通</Text>
+              </Pressable>
+              <Pressable style={[styles.stripBtn, pv.acting && styles.disabled]} disabled={pv.acting} onPress={() => pv.approve(p.id, false)}>
+                <Text style={styles.stripBtnText}>拒绝</Text>
+              </Pressable>
+            </View>
+          ))}
+          {pv.pending.length === 0 ? (
+            <Text style={styles.sheetHint}>
+              暂无私密通话申请。接通后自动进入全屏通话页；直播间里的其他人只看到「主播通话中」和剩余时间，看不到是谁。
+            </Text>
+          ) : null}
+        </>
+      )}
+    </View>
+  );
+
   if (live || phase === "connecting") {
     return (
       <View style={[styles.root, { paddingBottom: insets.bottom }]}>
+        {callPeer && !callMinimized ? (
+          <CallScreen
+            peerName={callPeer.name}
+            minutes={callPeer.minutes}
+            expiresAt={callPeer.expiresAt}
+            peerWhepUrl={callPeer.peerWhepUrl}
+            peerPlaybackUrl={callPeer.peerPlaybackUrl}
+            publish={pvPub}
+            previewUrl={pvPub.previewUrl}
+            onHangup={() => pv.end(pv.ownerActive!.id)}
+            onMinimize={() => setCallMinimized(true)}
+          />
+        ) : null}
+
         <View style={styles.previewWrap}>
           {previewUrl ? (
             <RTCView
@@ -495,7 +658,103 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
             </View>
           ) : null}
           {connState ? <Text style={styles.connState}>{CONN_LABEL[connState] ?? connState}</Text> : null}
+
+          {/* 连麦画面小窗（连麦面板打开时不重复显示） */}
+          {live && sheet !== "mic" ? (
+            <View style={styles.pipRow}>
+              {micSeats.slice(0, 2).map((s) => (
+                <View key={s.id} style={styles.pip}>
+                  <WhepPlayer
+                    whepUrl={withPlayToken(normalizeStreamUrl(s.whepUrl), playSid)}
+                    hlsUrl={withPlayToken(normalizeStreamUrl(s.playbackUrl), playSid)}
+                    live
+                    controls={false}
+                    style={styles.pipVideo}
+                  />
+                  <Text style={styles.pipName} numberOfLines={1}>
+                    {s.seatNo} 号麦 · {s.userName}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
+
+        {/* 待处理：私密通话 / 连麦申请（直接在这里处理，不用去面板里找） */}
+        {live ? (
+          <>
+            {!callPeer
+              ? pv.pending.map((p) => (
+                  <View key={p.id} style={[styles.strip, styles.stripRequest]}>
+                    <Text style={styles.stripIcon}>📞</Text>
+                    <View style={styles.stripBody}>
+                      <Text style={styles.stripTitle} numberOfLines={1}>
+                        {p.userName} 请求与你私密通话
+                      </Text>
+                      <Text style={styles.stripSub}>{p.minutes ? `${p.minutes} 分钟档 · ` : ""}接通后进入通话页</Text>
+                    </View>
+                    <Pressable
+                      style={[styles.stripBtn, styles.stripBtnPrimary, pv.acting && styles.disabled]}
+                      disabled={pv.acting}
+                      onPress={() => pv.approve(p.id, true)}
+                    >
+                      <Text style={styles.stripBtnText}>接通</Text>
+                    </Pressable>
+                    <Pressable style={[styles.stripBtn, pv.acting && styles.disabled]} disabled={pv.acting} onPress={() => pv.approve(p.id, false)}>
+                      <Text style={styles.stripBtnText}>拒绝</Text>
+                    </Pressable>
+                  </View>
+                ))
+              : null}
+            {callPeer ? (
+              <View style={styles.strip}>
+                <Text style={styles.stripIcon}>📞</Text>
+                <View style={styles.stripBody}>
+                  <Text style={styles.stripTitle} numberOfLines={1}>
+                    与 {callPeer.name} 私密通话中
+                  </Text>
+                  <Text style={styles.stripSub}>剩余 {mmss(callLeft)} · 仅你们两人可见</Text>
+                </View>
+                <Pressable style={styles.stripBtn} onPress={() => setCallMinimized(false)}>
+                  <Text style={styles.stripBtnText}>返回通话</Text>
+                </Pressable>
+                <Pressable style={[styles.stripBtn, styles.stripBtnDanger]} disabled={pv.acting} onPress={() => pv.end(pv.ownerActive!.id)}>
+                  <Text style={styles.stripBtnTextDanger}>挂断</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {micPending.slice(0, 2).map((p) => (
+              <View key={p.id} style={styles.strip}>
+                <Text style={styles.stripIcon}>🎙️</Text>
+                <View style={styles.stripBody}>
+                  <Text style={styles.stripTitle} numberOfLines={1}>
+                    {p.userName} 申请上麦
+                  </Text>
+                  <Text style={styles.stripSub}>{p.priceCoins} 币</Text>
+                </View>
+                <Pressable
+                  style={[styles.stripBtn, styles.stripBtnPrimary, mic.busy && styles.disabled]}
+                  disabled={mic.busy}
+                  onPress={() => mic.approve(p.id, true)}
+                >
+                  <Text style={styles.stripBtnText}>同意</Text>
+                </Pressable>
+                <Pressable style={[styles.stripBtn, mic.busy && styles.disabled]} disabled={mic.busy} onPress={() => mic.approve(p.id, false)}>
+                  <Text style={styles.stripBtnText}>拒绝</Text>
+                </Pressable>
+              </View>
+            ))}
+            {micPending.length > 2 ? (
+              <Pressable style={[styles.strip, styles.stripBusy]} onPress={() => setSheet("mic")}>
+                <Text style={styles.stripIcon}>🎙️</Text>
+                <View style={styles.stripBody}>
+                  <Text style={styles.stripTitle}>还有 {micPending.length - 2} 人在排队</Text>
+                  <Text style={styles.stripSub}>点这里处理</Text>
+                </View>
+              </Pressable>
+            ) : null}
+          </>
+        ) : null}
 
         {/* 弹幕 / 礼物：最近几条，主播不用切回观看页也能看到观众在说什么 */}
         <View style={styles.chatBox}>
@@ -511,25 +770,31 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
           )}
         </View>
 
-        <ScrollView style={styles.panel} contentContainerStyle={{ paddingBottom: 4 }}>
-          <PvBoard pv={pv} publishError={pvPubError} compact />
-          <MicBoard
-            mic={mic.info}
-            playSid={playSid}
-            busy={mic.busy}
-            error={mic.error}
-            role="owner"
-            onEnd={mic.end}
-            onApprove={(id) => mic.approve(id, true)}
-            onReject={(id) => mic.approve(id, false)}
-          />
-        </ScrollView>
+        {/* 入口：连麦 / 私密通话 / 美颜 */}
+        {live ? (
+          <View style={styles.tools}>
+            <ToolButton icon="🎙️" label="连麦" badge={micPending.length} active={sheet === "mic"} onPress={() => setSheet("mic")} />
+            <ToolButton
+              icon="📞"
+              label="私密通话"
+              badge={callPeer ? 0 : pv.pending.length}
+              dot={!!callPeer}
+              active={sheet === "call"}
+              onPress={() => setSheet("call")}
+            />
+            <ToolButton icon="💄" label="美颜" active={sheet === "beauty"} onPress={() => setSheet("beauty")} />
+          </View>
+        ) : null}
 
-        <BeautyPanel
-          params={beautyParams}
-          onChange={onBeautyChange}
-          supported={beautySupported}
-        />
+        <BottomSheet visible={sheet === "mic"} title="🎙️ 连麦" onClose={closeSheet}>
+          {micSheet}
+        </BottomSheet>
+        <BottomSheet visible={sheet === "call"} title="📞 私密通话" onClose={closeSheet}>
+          {callSheet}
+        </BottomSheet>
+        <BottomSheet visible={sheet === "beauty"} title="💄 美颜" onClose={closeSheet}>
+          <BeautyPanel params={beautyParams} onChange={onBeautyChange} supported={beautySupported} />
+        </BottomSheet>
 
         <Pressable style={[styles.btn, styles.endBtn]} onPress={end}>
           <Text style={styles.endBtnText}>结束直播</Text>
@@ -733,8 +998,50 @@ const styles = StyleSheet.create({
   chatEmpty: { color: "#475569", fontSize: 12, paddingVertical: 8 },
   chatLine: { color: "#cbd5e1", fontSize: 12, lineHeight: 16 },
   chatName: { color: "#60a5fa" },
-  /* 连麦 / 私密通话面板（可滚动，避免把结束按钮挤出屏幕） */
-  panel: { flex: 1 },
+  /* 连麦小窗 */
+  pipRow: { position: "absolute", right: 10, bottom: 10, flexDirection: "row", gap: 6 },
+  pip: { width: 104, borderRadius: 10, overflow: "hidden", backgroundColor: "#000", borderWidth: 1, borderColor: "rgba(148,163,184,.35)" },
+  pipVideo: { width: "100%" },
+  pipName: { color: "#e5e7eb", fontSize: 10, paddingHorizontal: 5, paddingVertical: 2, backgroundColor: "rgba(0,0,0,.55)" },
+  /* 待处理状态条 */
+  strip: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginHorizontal: 10,
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: "#141a24",
+    borderWidth: 1,
+    borderColor: "#26314a",
+    gap: 8,
+  },
+  stripRequest: { borderColor: "rgba(10,132,255,.55)" },
+  stripBusy: { borderColor: "rgba(94,92,230,.55)" },
+  stripIcon: { fontSize: 18 },
+  stripBody: { flex: 1 },
+  stripTitle: { color: "#f1f5f9", fontSize: 13, fontWeight: "700" },
+  stripSub: { color: "#94a3b8", fontSize: 11, marginTop: 1 },
+  stripBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, borderWidth: 1, borderColor: "#475569" },
+  stripBtnText: { color: "#e2e8f0", fontSize: 12, fontWeight: "600" },
+  stripBtnPrimary: { backgroundColor: "#2563eb", borderColor: "#2563eb" },
+  stripBtnDanger: { borderColor: "rgba(255,69,58,.6)" },
+  stripBtnTextDanger: { color: "#ff6b6b", fontSize: 12, fontWeight: "600" },
+  tools: { flexDirection: "row", paddingHorizontal: 8, paddingTop: 6 },
+  /* 弹层内容 */
+  sheetError: { color: "#ff6b6b", fontSize: 12, marginBottom: 8 },
+  sheetHint: { color: "#8b97a8", fontSize: 12, lineHeight: 17, marginBottom: 10 },
+  reqRow: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 12, backgroundColor: "rgba(148,163,184,.07)", marginBottom: 8 },
+  reqText: { flex: 1, color: "#e2e8f0", fontSize: 13 },
+  seatRow: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
+  seatTile: { width: "47%", borderRadius: 12, overflow: "hidden", backgroundColor: "#0b0f17", borderWidth: 1, borderColor: "#22c55e" },
+  seatVideo: { width: "100%" },
+  seatFoot: { flexDirection: "row", alignItems: "center", paddingHorizontal: 8, paddingVertical: 6, gap: 6 },
+  seatEmpty: { width: "47%", aspectRatio: 16 / 9, borderRadius: 12, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "#334155", borderStyle: "dashed" },
+  seatEmptyIcon: { color: "#475569", fontSize: 22 },
+  seatName: { flex: 1, color: "#cbd5e1", fontSize: 11 },
+  disabled: { opacity: 0.5 },
   meta: { color: "#475569", fontSize: 12, textAlign: "center", paddingBottom: 12 },
   roomList: { marginBottom: 8 },
   roomCard: {

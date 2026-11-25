@@ -159,6 +159,21 @@ export class ApiError extends Error {
   }
 }
 
+/* ---------------- 服务器时间 ---------------- */
+/** 本机与服务器的时间差（服务器时间 − 本机时间）。设备时钟不准时，倒计时 / 到期判断以服务器时间为准 */
+let clockOffsetMs = 0;
+function syncClock(res: Response) {
+  const d = res.headers.get("date");
+  if (!d) return;
+  const server = Date.parse(d);
+  if (!Number.isFinite(server)) return;
+  const offset = server - Date.now();
+  // Date 头精确到秒：与现有偏差不到 2 秒就不动，免得每次请求都让倒计时跳一下
+  if (Math.abs(offset - clockOffsetMs) >= 2000) clockOffsetMs = offset;
+}
+export function serverNow(): number {
+  return Date.now() + clockOffsetMs;
+}
 async function request<T>(
   path: string,
   init: RequestInit & { auth?: boolean } = {},
@@ -180,6 +195,7 @@ async function request<T>(
   if (!serverConfigured()) throw new ApiError(NO_SERVER_MESSAGE, -2);
   let res: Response;
   res = await fetchWithTimeout(`${apiBase()}${path}`, { ...rest, headers });
+  syncClock(res);
 
   // 登录态失效：清掉令牌并通知全局回登录页（只对需要登录的请求；登录 / 注册本身返回 401 是密码错，不触发）
   if (auth && res.status === 401 && !path.startsWith("/auth/login")) {
@@ -303,9 +319,18 @@ export interface RoomListItem {
    * 观看心跳每次续期，服务端拒绝续期（试看到期 / 余额不足）后流会随即中断。
    */
   playSid?: string;
+  /** 主播是否正在私密通话中（公开状态：只有剩余时间，不含通话 ID 和发起人） */
+  hostBusy?: PvBusy | null;
 }
 
-/** 房间详情（房主 / 管理员额外拿到推流信息） */
+/** 直播间公开的「主播忙碌」状态 */
+export interface PvBusy {
+  inCall: boolean;
+  /** 通话到期时间戳（ms） */
+  expiresAt?: number;
+  minutes?: number;
+  startedAt?: number;
+}
 export interface RoomDetail extends RoomListItem {
   streamKey?: string;
   /** 推流令牌（仅房主 / 管理员）：推流地址必须带上，知道 streamKey 不等于能推流 */
@@ -708,10 +733,13 @@ export interface PvCallView {
   }) | null;
   /** 主播：接通后拿到看发起者这路流的地址 + 自己这路流的推流地址（owner*） */
   ownerView: {
-    pending: { id: string; userName: string }[];
+    pending: { id: string; userName: string; minutes?: number }[];
     active: {
       id: string;
       userName: string;
+      /** 选的档位与到期时间（服务端 baseView 给的） */
+      minutes: number;
+      expiresAt?: number;
       sid: string;
       whepUrl?: string;
       playbackUrl?: string;
@@ -721,6 +749,8 @@ export interface PvCallView {
   } | null;
   active: { callId: string; userId: string; userName: string; minutes: number; expiresAt?: number } | null;
   pendingCount: number;
+  /** 主播忙碌状态：对所有人公开（只有剩余时间） */
+  busy: PvBusy | null;
 }
 
 /** 发起者取流（/pv/publish）：pending 阶段只有自己这路的推流地址；接通后另有播放凭据 + 看主播那路流的地址 */
