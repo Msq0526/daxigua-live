@@ -4,6 +4,7 @@ import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { signJwt, verifyJwt } from "../common/jwt";
 import { q, q1 } from "../common/mysql";
+import { withPlayToken } from "../common/play-session";
 import { config } from "../config/config";
 import {
   createRedirectRoom,
@@ -149,6 +150,28 @@ interface ChannelRow {
  * 无 token / token 无效 / 会员过期 → 403「会员无效」（壳上表现为订阅失败）。
  * 生产环境建议：独立 token 表（可吊销）+ HTTPS + 访问日志脱敏，见 docs/TVBox接入.md。
  */
+/** 会员判定：memberships 存在未过期记录（与 VipService.isVipActive 同一口径） */
+async function memberActive(userId: string): Promise<boolean> {
+  const row = await q1<{ n: string | number }>(
+    "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
+    [userId, Date.now()],
+  );
+  return Number(row?.n ?? 0) > 0;
+}
+
+/**
+ * 校验 TVBox 专用 token：必须是 scope=tvbox 的 30 天 token 且会员仍有效。
+ * 除订阅接口外，播放鉴权也用它——订阅里每个频道地址都带 tok=sub:<token>，
+ * 电视盒子拉流时凭「会员资格」放行（token 过期或会员到期 → 订阅和拉流一起失效）。
+ */
+export async function authorizeTvboxToken(token: string | undefined): Promise<{ userId: string } | null> {
+  if (!token) return null;
+  const payload = await verifyJwt(token);
+  if (!payload?.sub || payload.scope !== "tvbox") return null;
+  if (!(await memberActive(payload.sub))) return null;
+  return { userId: payload.sub };
+}
+
 @Injectable()
 export class TvboxService {
   constructor(private readonly mix: MixService) {}
@@ -156,8 +179,9 @@ export class TvboxService {
   /**
    * 频道列表 = 在播（active）+ 公开 + 无密码 + 已有推流 key 的房间；
    * 私密房/密码房不出现在电视端（避免绕过进房密码）；混流中的房间切 mix_<roomId>。
+   * playSid：播放会话（订阅 token 即凭据），追加到每个频道地址上。
    */
-  async listChannels(): Promise<TvboxChannel[]> {
+  async listChannels(playSid?: string): Promise<TvboxChannel[]> {
     const rows = await q<ChannelRow>(
       `SELECT id, title, stream_key
          FROM rooms
@@ -173,30 +197,22 @@ export class TvboxService {
     for (const r of rows) {
       // 活跃混流：与 Web 端行为一致，观众看合成流（主画面 + 连麦小窗）
       const key = this.mix.hasActiveMix(r.id) ? `mix_${r.id}` : r.stream_key!;
-      out.push({ name: r.title, url: hlsUrl(config.appBaseUrl, key) });
+      out.push({ name: r.title, url: withPlayToken(hlsUrl(config.appBaseUrl, key), playSid) });
     }
     return out;
   }
 
   /** 会员判定：memberships 存在未过期记录（与 VipService.isVipActive 同一口径） */
   async isMember(userId: string): Promise<boolean> {
-    const row = await q1<{ n: string | number }>(
-      "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
-      [userId, Date.now()],
-    );
-    return Number(row?.n ?? 0) > 0;
+    return memberActive(userId);
   }
 
   /** 校验 ?token=：必须是 TVBox 专用 token（scope=tvbox，30 天）+ 会员有效才放行。
    *  M3：普通登录 JWT（无 scope 或 scope≠tvbox）一律拒绝——
    *  否则 7 天会话 token 可被当 30 天订阅 token 使用，语义混淆且无法独立吊销。 */
   async authorize(token: string | undefined): Promise<{ ok: boolean; userId?: string }> {
-    if (!token) return { ok: false };
-    const payload = await verifyJwt(token);
-    if (!payload?.sub) return { ok: false };
-    if (payload.scope !== "tvbox") return { ok: false };
-    if (!(await this.isMember(payload.sub))) return { ok: false };
-    return { ok: true, userId: payload.sub };
+    const who = await authorizeTvboxToken(token);
+    return who ? { ok: true, userId: who.userId } : { ok: false };
   }
 
   /** 为「我的」页签发个人专属 TVBox token（30 天），并拼出三个完整订阅地址 */

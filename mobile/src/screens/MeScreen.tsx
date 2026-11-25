@@ -16,6 +16,7 @@ import { api, sessionApi, systemApi, vipApi, walletApi, type LiveSessionItem, ty
 import { absoluteUrl } from "../config";
 import { useAuth } from "../auth/AuthContext";
 import ProfileScreen from "./ProfileScreen";
+import ServerScreen from "./ServerScreen";
 
 interface Order {
   orderId: string;
@@ -192,7 +193,9 @@ function QrMatrix({ text, size }: { text: string; size: number }) {
 }
 
 export default function MeScreen() {
-  const { user, logout, refresh } = useAuth();
+  const { user, logout, refresh, recheckServer } = useAuth();
+  /** 服务器设置弹窗：换了服务器后当前登录态作废（属于原服务器），退出登录 */
+  const [serverOpen, setServerOpen] = useState(false);
   /** admin（超管）App 端只读：隐藏充值/提现，展示只读配置卡 */
   const isAdmin = user?.isSuperAdmin === true;
   const [showProfile, setShowProfile] = useState(false);
@@ -601,8 +604,16 @@ export default function MeScreen() {
         >
           <Text style={styles.link}>刷新</Text>
         </Pressable>
+        <Pressable hitSlop={8} style={styles.headerLink} onPress={() => setServerOpen(true)}>
+          <Text style={styles.link}>服务器</Text>
+        </Pressable>
         <Text style={styles.headerChevron}>›</Text>
       </Pressable>
+      <ServerScreen
+        visible={serverOpen}
+        onClose={() => setServerOpen(false)}
+        onSaved={() => void logout().then(recheckServer)}
+      />
 
       <View style={styles.balanceCard}>
         <Text style={styles.balanceLabel}>{sys?.currencyName ?? "西瓜币"}余额</Text>
@@ -926,6 +937,7 @@ const styles = StyleSheet.create({
   name: { color: "#f1f5f9", fontSize: 16, fontWeight: "700" },
   sub: { color: "#8b97a8", fontSize: 12, marginTop: 2 },
   link: { color: "#60a5fa", fontSize: 13 },
+  headerLink: { marginLeft: 14 },
   balanceCard: { backgroundColor: "#141a24", borderRadius: 14, padding: 16, marginBottom: 16 },
   balanceLabel: { color: "#8b97a8", fontSize: 12 },
   balanceValue: { color: "#fbbf24", fontSize: 28, fontWeight: "700", marginTop: 6 },

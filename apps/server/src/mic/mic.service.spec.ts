@@ -61,6 +61,7 @@ vi.mock("../common/admin", async (importOriginal) => {
 vi.mock("../common/wallet-store", () => ({ transferCoins: vi.fn(async () => undefined) }));
 
 import { ErrorCode } from "@starlive/shared";
+import { micPublishToken } from "../common/publish-token";
 import type { MicApplication } from "../common/mic-store";
 import { BizException } from "../common/errors";
 import { MicService } from "./mic.service";
@@ -150,15 +151,18 @@ describe("MicService.publishInfo 推流端点", () => {
   it("在麦上：返回契约字段（applicationId/roomId/streamKey/whipUrl/playbackUrl）", async () => {
     store.findActiveMicOfUserAnywhere.mockResolvedValue(app() as unknown as MicApplication);
     const res = await svc.publishInfo("u_1");
+    // 推流地址带申请人的推流令牌（麦位路径名对全房间公开，知道路径不等于能推）
+    const expectedWhip = `http://localhost:8889/mic_test1/whip?tok=${micPublishToken("mic_test1")}`;
     expect(res).toEqual({
       applicationId: "mic_test1",
       roomId: "room_1",
       seatNo: 1,
       streamKey: "mic_test1",
-      whipUrl: "http://localhost:8889/mic_test1/whip",
+      whipUrl: expectedWhip,
       whepUrl: "http://localhost:8889/mic_test1/whep",
       playbackUrl: "/hls/mic_test1/index.m3u8",
     });
+    expect(micPublishToken("mic_test1")).toHaveLength(32);
   });
 
   it("没在麦上：NOT_FOUND『当前没有在麦上』", async () => {

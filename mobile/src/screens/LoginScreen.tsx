@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -11,9 +12,10 @@ import {
 } from "react-native";
 import { useAuth } from "../auth/AuthContext";
 import { api, loadLastAccount } from "../api/client";
+import ServerScreen from "./ServerScreen";
 
 export default function LoginScreen() {
-  const { login, register } = useAuth();
+  const { login, register, recheckServer } = useAuth();
   const [mode, setMode] = useState<"login" | "register">("login");
   // 预填上一次登录的账号（异步读取，无记录则留空，不影响注册模式手动输入）
   const [account, setAccount] = useState("");
@@ -26,6 +28,8 @@ export default function LoginScreen() {
   const [devCode, setDevCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** 服务器设置弹窗（连别的部署实例不必重新打包） */
+  const [serverOpen, setServerOpen] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -183,7 +187,15 @@ export default function LoginScreen() {
             {mode === "login" ? "没有账号？去注册" : "已有账号？去登录"}
           </Text>
         </Pressable>
+        <Pressable style={styles.serverLink} onPress={() => setServerOpen(true)}>
+          <Text style={styles.serverLinkText}>⚙ 服务器设置</Text>
+        </Pressable>
       </View>
+      <ServerScreen
+        visible={serverOpen}
+        onClose={() => setServerOpen(false)}
+        onSaved={() => void recheckServer()}
+      />
     </KeyboardAvoidingView>
   );
 }
@@ -225,4 +237,6 @@ const styles = StyleSheet.create({
   btnText: { color: "#fff", fontWeight: "600", fontSize: 16 },
   error: { color: "#f87171", marginBottom: 10 },
   switch: { color: "#60a5fa", textAlign: "center", marginTop: 16 },
+  serverLink: { alignItems: "center", marginTop: 10, paddingVertical: 4 },
+  serverLinkText: { color: "#64748b", fontSize: 13 },
 });

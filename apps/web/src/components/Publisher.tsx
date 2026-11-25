@@ -11,10 +11,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 type State = "idle" | "preparing" | "live" | "error";
 
 interface Props {
-  /** MediaMTX 路径名（房间的 streamKey） */
-  streamKey?: string;
-  /** WHIP 基址，如 http://localhost:8889 */
-  whipBaseUrl?: string;
+  /** 完整 WHIP 推流地址（服务端下发，带房间的推流令牌 ?tok=…）——只下发给房主 / 管理员 */
+  whipUrl?: string;
   /** 推流成功（房间置 active 由服务端 hook 完成） */
   onLive?: () => void;
   /** 推流结束 */
@@ -22,8 +20,7 @@ interface Props {
 }
 
 export default function Publisher({
-  streamKey,
-  whipBaseUrl,
+  whipUrl,
   onLive,
   onEnd,
 }: Props) {
@@ -35,8 +32,6 @@ export default function Publisher({
   const [errMsg, setErrMsg] = useState("");
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
-
-  const whipUrl = streamKey && whipBaseUrl ? `${whipBaseUrl}/${streamKey}/whip` : undefined;
 
   // 本地预览：video 元素在 state 变 live/error 后才挂载，故在 effect 里挂 srcObject
   // （原 bug：start() 里提前赋值时 video 尚未渲染，videoRef 为 null → 黑屏）
@@ -80,7 +75,10 @@ export default function Publisher({
       pcRef.current = pc;
       media.getTracks().forEach((track) => pc.addTrack(track, media));
 
-      // 收集完 ICE 再发 offer（内网 immediate complete）
+      // 先 setLocalDescription 再等 ICE 收集：候选是在这之后才开始收集的
+      // （原实现把等待放在 createOffer 之前，那时状态恒为 new，白等 1.5s 且 offer 里没有候选）
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
       await new Promise<void>((resolve) => {
         if (pc.iceGatheringState === "complete") return resolve();
         const done = () => resolve();
@@ -90,9 +88,7 @@ export default function Publisher({
         setTimeout(done, 1500); // 兜底
       });
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-
+      // 推流地址带房间的推流令牌（服务端下发）：知道路径名不等于能推流
       const res = await fetch(whipUrl, {
         method: "POST",
         headers: { "Content-Type": "application/sdp" },
@@ -103,13 +99,15 @@ export default function Publisher({
         throw new Error(`WHIP ${res.status}: ${txt.slice(0, 120)}`);
       }
       const answerSdp = await res.text();
-      const answerType = res.headers.get("Content-Type")?.includes("sdp") ? "answer" : "answer";
-      await pc.setRemoteDescription({ type: answerType, sdp: answerSdp });
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
-      // WHIP 标准头：Location 是会话 URL，用于 DELETE
+      // WHIP 标准头：Location 是会话 URL，用于 DELETE（带上同一个令牌，流服务器才认）
       const loc = res.headers.get("Location");
       if (loc) {
-        sessionUrlRef.current = new URL(loc, whipUrl).toString();
+        const session = new URL(loc, whipUrl);
+        const tok = new URL(whipUrl, window.location.origin).searchParams.get("tok");
+        if (tok && !session.searchParams.has("tok")) session.searchParams.set("tok", tok);
+        sessionUrlRef.current = session.toString();
       }
 
       // 本地预览由上方 useEffect 在 state 变 live 后挂载（video 元素此时才渲染）
@@ -154,7 +152,8 @@ export default function Publisher({
     }
   };
 
-  if (!streamKey) return null;
+  // 没有推流地址（不是房主 / 管理员，或服务端未下发）就不渲染开播面板
+  if (!whipUrl) return null;
 
   return (
     <div className="card publisher-card">

@@ -13,7 +13,45 @@ import { TransformInterceptor } from "./common/interceptor";
 import { maintenanceGuard } from "./common/maintenance";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
+import { authorizeStreamPath, streamPathOf } from "./common/play-session";
 import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
+import { Logger } from "@nestjs/common";
+
+/**
+ * 进程级兜底：异步资源（流 / 定时器 / 没接住的 Promise）抛出的错误如果没有处理者，
+ * Node 的默认行为是让整个进程退出——一个观众网络卡顿、一次第三方接口超时，都能把整站打挂。
+ * - 没 await 到的 Promise 拒绝：记日志，继续运行
+ * - 未捕获异常：网络 / 流这类 I/O 错误记日志后继续；其它未知异常说明状态可能已不一致，
+ *   记录完整堆栈后退出，交给 systemd / 容器编排拉起一个干净的进程
+ */
+const processLog = new Logger("ProcessGuard");
+const BENIGN_IO_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ABORT_ERR",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
+]);
+function isBenignIoError(e: NodeJS.ErrnoException): boolean {
+  return BENIGN_IO_CODES.has(String(e?.code ?? "")) || e?.name === "AbortError" || e?.name === "TimeoutError";
+}
+process.on("unhandledRejection", (reason) => {
+  processLog.error(`未处理的 Promise 拒绝（已忽略，进程继续）: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+});
+process.on("uncaughtExceptionMonitor", (e) => {
+  processLog.error(`未捕获异常: ${e.stack ?? e.message}`);
+});
+process.on("uncaughtException", (e: NodeJS.ErrnoException) => {
+  if (isBenignIoError(e)) return; // monitor 已记录；这类 I/O 错误不代表进程状态损坏
+  processLog.error(`未知异常，进程退出以便重启: ${e.stack ?? e.message}`);
+  process.exit(1);
+});
 
 // 出站代理（可选）：设置 HTTP_PROXY / HTTPS_PROXY 环境变量后，服务端全部出站 fetch
 // （订阅拉取、探活、平台遍历/解析）自动走代理；NO_PROXY 用于排除回环/内网地址。
@@ -23,50 +61,87 @@ import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
 // setGlobalDispatcher(new EnvHttpProxyAgent());
 
 /**
- * /hls 反向代理到 MediaMTX（fetch 实现）。
- * 挂起史：node:http 版本在本进程内对 MediaMTX 的请求「连接建立但应用层无响应」
- * （独立进程同请求 5ms 正常；dispatcher/agent/IPv4 均已排除）——换 undici fetch
- * （同进程 fetch 实测正常）后问题消失。
- * MediaMTX v1.21+ 的 HLS cookieCheck（302+Set-Cookie）在服务端消化（最多跟 3 跳），
- * 对浏览器/hls.js/健康探测/生产 HTTP 部署全部透明。
+ * 给播放列表里的每个地址续上凭据：主列表 → 子列表 → 分片，全是相对地址，
+ * 相对地址不会继承父请求的查询串，所以必须在列表正文里把 tok 带下去。
+ * 绝对地址（指向第三方域名的源）不带——凭据不能泄露给外部服务器。
  */
+function appendTok(uri: string, tok: string): string {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(uri)) return uri;
+  return `${uri}${uri.includes("?") ? "&" : "?"}tok=${encodeURIComponent(tok)}`;
+}
+
+function injectTok(manifest: string, tok: string): string {
+  return manifest
+    .split(/\r?\n/)
+    .map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      // 标签行：#EXT-X-MEDIA / #EXT-X-MAP / #EXT-X-KEY / #EXT-X-PART / #EXT-X-PRELOAD-HINT 里的 URI="…"
+      if (t.startsWith("#")) return line.replace(/\bURI="([^"]*)"/g, (_m, uri: string) => `URI="${appendTok(uri, tok)}"`);
+      return appendTok(t, tok);
+    })
+    .join("\n");
+}
+
 /**
- * /hls 反向代理到 MediaMTX（fetch 实现 + 服务端 cookie jar）。
+ * /hls 反向代理到 MediaMTX（fetch 实现 + 服务端 cookie jar）——同时是 HLS 的播放鉴权关口。
  * MediaMTX v1.21+ 的 HLS 有两级 cookie：
  *   1) 首次请求 302 + Set-Cookie: cookieCheck=…（证明客户端能存 cookie）；
  *   2) 带 cookieCheck 拉 master 时响应 Set-Cookie: hlsSession=…（真正的会话），
  *      后续子索引/分片必须带 hlsSession，否则 401 "session not found"。
  * 反代在服务端维护 cookie jar（同一 MediaMTX 的所有观众共享一个 HLS 会话，
- * 媒体流无个性化），对浏览器/hls.js/健康探测/生产 HTTP 部署完全透明。
+ * 媒体流无个性化），对浏览器/hls.js/生产 HTTP 部署完全透明。
  * 会话失效（MediaMTX 超时回收）时自动重走 302 流程刷新。
+ *
+ * 鉴权：每个请求都必须带 ?tok=<播放会话>，且这路流在该会话的授权范围内
+ * （此前流地址对任何人开放：拿到地址就能用任意播放器一直看，试看 / 付费房 / 私密房形同虚设）。
  */
 let hlsJar = ""; // cookie jar（服务端统一会话；进程级缓存）
 let hlsJarAt = 0;
+
+/** 连上游 + 拿到响应头的最长时间 */
+const HLS_UPSTREAM_TIMEOUT_MS = 10_000;
+
+/**
+ * 只约束「连上 + 拿到响应头」的超时，拿到响应头就撤掉。
+ * 不能用 AbortSignal.timeout()：它的计时覆盖整个响应体，客户端只要把一个分片拖慢到超时之后
+ * （暂停的播放器、弱网），响应体流就会被中止并抛出 error 事件。
+ */
+function headerTimeout(ms: number) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return { signal: ctrl.signal, clear: () => clearTimeout(timer) };
+}
 
 // 返回类型推断为 undici 的 fetch Response（不显式标注——`Response` 名字在本模块
 // 被 express 的 type import 遮蔽，标注会错误绑定到 express Response）
 async function upstreamHlsFetch(url: string) {
   const headers: Record<string, string> = { accept: "*/*" };
   if (hlsJar) headers.cookie = hlsJar;
+  const t = headerTimeout(HLS_UPSTREAM_TIMEOUT_MS);
   let resp = await fetch(url, {
     method: "GET",
     redirect: "manual",
     headers,
-    signal: AbortSignal.timeout(30000),
+    signal: t.signal,
   });
   // 跟随 cookieCheck 302（最多 3 跳），沿途收集全部 Set-Cookie
   for (let hop = 0; resp.status === 302 && hop < 3; hop++) {
     const sc = resp.headers.get("set-cookie");
     const loc = resp.headers.get("location");
     if (sc) hlsJar = sc.split(/,(?=[^;]+=)/).map((c) => c.split(";")[0]).join("; ");
+    // 302 的响应体没人读：主动取消，释放这条连接
+    await resp.body?.cancel().catch(() => undefined);
     if (!loc) break;
     resp = await fetch(new URL(loc, url).toString(), {
       method: "GET",
       redirect: "manual",
       headers: { accept: "*/*", ...(hlsJar ? { cookie: hlsJar } : {}) },
-      signal: AbortSignal.timeout(30000),
+      signal: t.signal,
     });
   }
+  // 响应头已到手：之后的响应体由调用方按客户端的速度转发，不再计时
+  t.clear();
   // 200 响应也可能下发 hlsSession（刷新 jar）
   const finalSc = resp.headers.get("set-cookie");
   if (finalSc) hlsJar = finalSc.split(/,(?=[^;]+=)/).map((c) => c.split(";")[0]).join("; ");
@@ -74,16 +149,58 @@ async function upstreamHlsFetch(url: string) {
   return resp;
 }
 
+const hlsLog = new Logger("HlsProxy");
+
+/** 把上游的响应体转发给客户端。上游中断 / 客户端提前断开都只影响这一条响应，绝不冒到进程级。 */
+async function pipeBody(resp: Awaited<ReturnType<typeof fetch>>, res: Response): Promise<void> {
+  if (!resp.body) {
+    res.end();
+    return;
+  }
+  const { Readable } = await import("stream");
+  const upstream = Readable.fromWeb(resp.body as Parameters<typeof Readable.fromWeb>[0]);
+  upstream.on("error", (e: NodeJS.ErrnoException) => {
+    // 没人监听的 error 事件会让 Node 直接退出进程——曾因此被一个卡住的播放器把整站打挂
+    if (e?.name !== "AbortError") {
+      hlsLog.warn(`上游流中断 ${res.req?.originalUrl ?? ""}: ${e?.code ?? ""} ${e?.message ?? e}`);
+    }
+    // 响应头可能已经发出去了：只能截断这条响应，不能改写成错误码
+    if (!res.destroyed) res.destroy();
+  });
+  // 客户端先断开：取消上游读取，别让这条转发一直挂着占资源
+  res.on("close", () => {
+    if (!res.writableEnded) upstream.destroy();
+  });
+  await new Promise<void>((resolve) => {
+    upstream.on("end", resolve);
+    upstream.on("close", resolve);
+    upstream.on("error", resolve);
+    upstream.pipe(res);
+  });
+}
+
 function hlsProxy(target: string) {
   const base = target.replace(/\/+$/, "");
   return async (req: Request, res: Response): Promise<void> => {
-    const upstream = base + req.url;
     try {
-      let resp = await upstreamHlsFetch(upstream);
+      // 用完整路径（带 /hls 前缀）解析流路径名；上游地址仍用去掉挂载前缀后的 req.url
+      const full = new URL(req.originalUrl, "http://local");
+      const url = new URL(req.url, "http://local");
+      const tok = full.searchParams.get("tok");
+      url.searchParams.delete("tok"); // 凭据不往上游带（上游是本机 MediaMTX，不需要）
+      const streamPath = streamPathOf(full.pathname);
+      if (!streamPath || !tok || !(await authorizeStreamPath(streamPath, tok))) {
+        if (!res.headersSent) {
+          res.writeHead(403, { "content-type": "text/plain", "cache-control": "no-store" });
+        }
+        res.end("forbidden");
+        return;
+      }
+      let resp = await upstreamHlsFetch(base + url.pathname + (url.search ? url.search : ""));
       // 会话失效（MediaMTX 回收后 cookie 过期）：清 jar 重走一遍
       if (resp.status === 401 && hlsJar) {
         hlsJar = "";
-        resp = await upstreamHlsFetch(upstream);
+        resp = await upstreamHlsFetch(base + url.pathname + (url.search ? url.search : ""));
       }
       const out: Record<string, string> = {};
       resp.headers.forEach((v, k) => {
@@ -91,14 +208,19 @@ function hlsProxy(target: string) {
         if (["content-length", "content-encoding", "transfer-encoding", "connection", "set-cookie"].includes(k)) return;
         out[k] = v;
       });
-      res.writeHead(resp.status, out);
-      if (resp.body) {
-        const { Readable } = await import("stream");
-        Readable.fromWeb(resp.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
-      } else {
-        res.end();
+      // 带凭据的响应只允许浏览器私有缓存，不进共享缓存
+      out["cache-control"] = "private, max-age=30";
+      const contentType = resp.headers.get("content-type") ?? "";
+      if (contentType.includes("mpegurl")) {
+        // 播放列表：把凭据续到里面的每个子地址上
+        const manifest = await resp.text();
+        res.writeHead(resp.status, { ...out, "cache-control": "no-store" });
+        res.end(resp.ok ? injectTok(manifest, tok) : manifest);
+        return;
       }
-    } catch (e) {
+      res.writeHead(resp.status, out);
+      await pipeBody(resp, res);
+    } catch {
       if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
       res.end("hls upstream unavailable");
     }

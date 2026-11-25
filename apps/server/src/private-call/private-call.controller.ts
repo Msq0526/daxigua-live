@@ -32,7 +32,13 @@ export class PrivateCallController {
   ) {
     if (!body?.roomId) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 roomId");
     await assertRateLimit(`pv-apply:${req.user!.sub}`, 5, 60, "操作太频繁，请稍后再试");
-    return this.svc.apply(body.roomId, req.user!.sub, body.userName ?? req.user!.sub, Number(body.packageIndex ?? 0));
+    // 申请人的显示名取库里的值：请求体里的 userName 不采信（否则可以在主播的审批队列里冒充任何人）
+    return this.svc.apply(
+      body.roomId,
+      req.user!.sub,
+      req.user!.name ?? "用户",
+      Math.max(0, Math.floor(Number(body.packageIndex ?? 0)) || 0),
+    );
   }
 
   /** 主播同意 */
@@ -70,7 +76,19 @@ export class PrivateCallController {
     return r;
   }
 
-  /** 主播拉当前通话的对方画面地址（WHEP） */
+  /**
+   * 主播端：接通后取「看发起者这路流的地址 + 自己这路流的推流地址 + 播放凭据」。
+   * 与 active-stream 返回一致（旧路径保留，兼容已发布的客户端）。
+   */
+  @Get("owner-publish")
+  @UseGuards(AuthGuard)
+  async ownerPublish(@Req() req: AuthedRequest, @Body() _body: unknown) {
+    const r = await this.svc.ownerPublish(this.roomIdOf(req), req.user!.sub);
+    if (!r) throw new BizException(ErrorCode.NOT_FOUND, "无进行中的私密通话", 404);
+    return r;
+  }
+
+  /** 主播端：当前通话双方的画面 / 推流地址（= owner-publish） */
   @Get("active-stream")
   @UseGuards(AuthGuard)
   async activeStream(@Req() req: AuthedRequest, @Body() _body: unknown) {

@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
-import { AuthGuard, type AuthedRequest } from "../common/guards";
+import { Body, Controller, Get, Param, Post, Req, Res, UseGuards } from "@nestjs/common";
+import type { Response } from "express";
+import { ensureGuestId } from "../common/guest-identity";
+import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guards";
 import { VipService } from "./vip.service";
 
 @Controller("vip")
@@ -32,11 +34,20 @@ export class VipController {
 export class WatchController {
   constructor(private readonly vip: VipService) {}
 
-  /** 观看心跳（前端每 10 秒一次）：房主免计费 / 免费房试看 / 付费房按分钟扣费 */
+  /**
+   * 观看心跳（前端每 10 秒一次）：房主免计费 / 免费房试看 / 付费房按分钟扣费；每次都续期播放凭据（playSid）。
+   * 游客也要发（身份 = 签名 Cookie / App 的身份头里的游客 ID）：试看按这个身份累计，
+   * 不发心跳的话凭据 90 秒内到期、流被拒——想靠「不发心跳」拖时间是不行的。
+   */
   @Post("watch/heartbeat")
-  @UseGuards(AuthGuard)
-  heartbeat(@Req() req: AuthedRequest, @Body() body: { roomId: string }) {
-    return this.vip.heartbeat(body.roomId, req.user!.sub);
+  @UseGuards(OptionalAuthGuard)
+  async heartbeat(
+    @Req() req: AuthedRequest,
+    @Res({ passthrough: true }) res: Response,
+    @Body() body: { roomId: string; sid?: string },
+  ) {
+    const subject = req.user?.sub ? `u:${req.user.sub}` : `g:${await ensureGuestId(req, res)}`;
+    return this.vip.heartbeat(body?.roomId, subject, typeof body?.sid === "string" ? body.sid : undefined);
   }
 }
 

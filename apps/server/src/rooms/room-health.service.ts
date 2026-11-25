@@ -135,11 +135,16 @@ export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
         let ok: boolean;
         if (url) {
           stats.probed += 1;
-          // external 源房存的是相对播放地址（/hls/ext_x/index.m3u8）：
-          // fetch 不接受相对 URL，必须按 appBaseUrl 补全后再探测（否则健康房恒判死 → 3min 快速下线误杀）
+          // external 源房存的是相对播放地址（/hls/ext_x/index.m3u8）：fetch 不接受相对 URL，必须补全。
+          // /hls/ 开头的直接探 MediaMTX 本机（流服务器的鉴权对本机来源放行）——
+          // 不能再走 appBaseUrl 的 /hls 反代：反代现在要求带播放凭据，服务端自己的探活会被 403，
+          // 结果就是所有 external 源房被判死、3 分钟内全部下线。
+          // 其它相对路径仍按 appBaseUrl 补全（否则健康房恒判死）。
           const absolute = /^https?:\/\//i.test(url)
             ? url
-            : `${(config.appBaseUrl ?? "").replace(/\/+$/, "")}${url.startsWith("/") ? "" : "/"}${url}`;
+            : url.startsWith("/hls/")
+              ? `${config.hlsProxyTarget.replace(/\/+$/, "")}${url.slice(4)}`
+              : `${(config.appBaseUrl ?? "").replace(/\/+$/, "")}${url.startsWith("/") ? "" : "/"}${url}`;
           // 深探测：轻探测(HTTP 200)过不掉「索引 cached 200 但流已断」的僵死房——
           // 那类房状态 active 却拉不到分片，观众点开永久转圈。probePlayable 取最新分片验证
           // （>10KB 视为真有流），对自托管 MediaMTX 路径开销可控（本机回环 + 20s 缓存不了也才一帧）。

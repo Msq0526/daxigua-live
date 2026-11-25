@@ -1,14 +1,15 @@
 import {
   MediaStream,
   RTCPeerConnection,
-  RTCRtpSender,
   RTCView,
   mediaDevices,
   registerGlobals,
 } from "react-native-webrtc";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { io, type Socket } from "socket.io-client";
 import {
   ActivityIndicator,
+  BackHandler,
   Platform,
   Pressable,
   ScrollView,
@@ -17,15 +18,28 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { roomApi, type RoomListItem } from "../api/client";
-import { MEDIA_HOST, normalizeWhep } from "../config";
 import {
-  applyBeautyParams,
+  danmakuApi,
+  loadToken,
+  roomApi,
+  watchHeartbeat,
+  type DanmakuItem,
+  type RoomDetail,
+} from "../api/client";
+import { mediaHost, mediaSecure, normalizeStreamUrl, socketBase } from "../config";
+import {
   restoreBeautyParams,
   saveBeautyParams,
   type BeautyParams,
 } from "../utils/beauty";
 import BeautyPanel from "../components/BeautyPanel";
+import MicBoard from "../components/MicBoard";
+import PvBoard from "../components/PvBoard";
+import { useWhipPublish } from "../hooks/useWhipPublish";
+import { useMic, usePvCall } from "../hooks/useRoomInteractions";
+import { preferH264 } from "../webrtc/whip-publish";
+import { giftEmoji } from "../lib/gift-emoji";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 // 原生模块在非 Expo Go 的裸工程里需手动挂到全局（幂等，可重复调用）
 registerGlobals();
@@ -38,16 +52,40 @@ interface Props {
 }
 
 const ICE_WAIT_MS = 2000;
-/** 模拟器里访问宿主机 MediaMTX 必须用 10.0.2.2 */
-const whipUrlFor = (streamKey: string) =>
-  `http://${MEDIA_HOST}:8889/${streamKey}/whip`;
+/** 开播页弹幕区最多显示几条 */
+const CHAT_LINES = 8;
 
 type Phase = "idle" | "connecting" | "live" | "error";
+
+/** 推流连接状态给主播看的说法（原始的 connected / failed 是给开发看的） */
+const CONN_LABEL: Record<string, string> = {
+  new: "连接中…",
+  connecting: "连接中…",
+  connected: "推流正常",
+  disconnected: "网络抖动，重连中…",
+  failed: "连接断开",
+  closed: "已断开",
+};
+
+/**
+ * 推流地址：优先用服务端下发的 WHIP 地址（已带推流令牌）；
+ * 只拿到令牌时按流密钥自己拼（8889 是流服务器的 WebRTC 端口）。
+ * 推流地址必须带令牌——流密钥对观众不是秘密，没有令牌谁知道路径都能顶替主播的流。
+ */
+function whipUrlFor(info: RoomDetail): string | undefined {
+  const fromServer = normalizeStreamUrl(info.whipUrl);
+  if (fromServer) return fromServer;
+  if (info.streamKey && info.publishToken) {
+    return `${mediaSecure() ? "https" : "http"}://${mediaHost()}:8889/${info.streamKey}/whip?tok=${encodeURIComponent(info.publishToken)}`;
+  }
+  return undefined;
+}
 
 /** 把底层异常翻译成用户能看懂的话（WHIP 失败 / 权限拒绝 / 网络不可达） */
 function friendlyError(e: unknown): string {
   const msg = (e as Error)?.message || String(e);
-  if (msg.includes("未拿到 streamKey")) return "你不是该房间的房主，无法开播（仅房主可见推流密钥）";
+  if (msg.includes("未拿到推流凭据")) return "你不是该房间的房主，无法开播（仅房主可见推流凭据）";
+  if (msg.includes("推流被拒绝")) return "推流被拒绝：推流凭据无效或已过期，请退出后重新进入开播页";
   if (msg.includes("WHIP 推流失败")) {
     const code = msg.match(/\d+/)?.[0];
     return `推流失败：MediaMTX 未就绪或推流地址错误${code ? `（HTTP ${code}）` : ""}，请确认后端已启动`;
@@ -77,19 +115,26 @@ function friendlyError(e: unknown): string {
  * 顺序与浏览器已验证版一致（Vanilla ICE，非 trickle）：
  *  getUserMedia → addTrack → createOffer → setLocalDescription
  *  → 等 ICE complete(≤2s 兜底) → POST SDP 到 /whip → setRemoteDescription(answer)
+ *
+ * 直播中同时连着房间的消息通道：看弹幕 / 礼物 / 在线人数，审批连麦与私密通话
+ * （这些入口以前只在观看页有——主播一离开开播页推流就断了，服务端会以「主播未开播」拒绝接通）。
  */
 export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const [roomId, setRoomId] = useState(roomIdProp ?? "");
-  const [room, setRoom] = useState<(RoomListItem & { streamKey?: string }) | null>(
-    null,
-  );
+  const [room, setRoom] = useState<RoomDetail | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [connState, setConnState] = useState("");
+  // 底部「结束直播」下面那行字曾被系统手势条压住
+  const insets = useSafeAreaInsets();
+  /** 房主的播放凭据：看麦位画面 / 私密通话对方的画面要带；靠观看心跳续期 */
+  const [playSid, setPlaySid] = useState<string | undefined>();
+  const playSidRef = useRef<string | undefined>(undefined);
+  playSidRef.current = playSid;
 
   // ---- 选房/建房（仅当未从路由带房间 id 进入时展示）----
-  const [myRooms, setMyRooms] = useState<RoomListItem[] | null>(null);
+  const [myRooms, setMyRooms] = useState<RoomDetail[] | null>(null);
   const [setupLoading, setSetupLoading] = useState(false);
   const [setupError, setSetupError] = useState("");
   const [createTitle, setCreateTitle] = useState("");
@@ -99,12 +144,17 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const streamRef = useRef<MediaStream | null>(null);
   const sessionRef = useRef(0);
   const busy = phase === "connecting";
+  const live = phase === "live";
 
   // phase 同步到 ref，供 onconnectionstatechange（回调闭包）读取当前是否在直播中
   const phaseRef = useRef<Phase>("idle");
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
+
+  // ---- 连麦 / 私密通话（直播中才有意义）----
+  const mic = useMic(roomId, live);
+  const pv = usePvCall(roomId, live);
 
   // ---- 美颜：仅 Android 有原生 GPU 处理器（BeautyProcessor 挂 videoEffects 管道）----
   const beautySupported = Platform.OS === "android";
@@ -146,6 +196,107 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
 
   useEffect(() => () => stop(), [stop]);
 
+  /**
+   * 私密通话里主播这一路：把直播中的摄像头 / 麦克风轨道同时送进另一条连接，推到 pvo_<通话ID>。
+   * 同一个摄像头不能再开一次，所以复用轨道；关播 / 挂断 / 离开页面即停。
+   */
+  const pvWhip = pv.view?.ownerView?.active
+    ? normalizeStreamUrl(pv.view.ownerView.active.ownerWhipUrl)
+    : undefined;
+  const pvPubError = useWhipPublish(live ? pvWhip : undefined, streamRef.current?.getTracks());
+
+  // ---- 直播中的房间消息：弹幕 / 礼物 / 在线人数 / 麦位与通话变化 ----
+  const [chat, setChat] = useState<DanmakuItem[]>([]);
+  const [viewers, setViewers] = useState(0);
+  const micRefreshRef = useRef(mic.refresh);
+  micRefreshRef.current = mic.refresh;
+  const pvRefreshRef = useRef(pv.refresh);
+  pvRefreshRef.current = pv.refresh;
+  useEffect(() => {
+    if (!live || !roomId) return;
+    let socket: Socket | null = null;
+    let cancelled = false;
+
+    // 进场先把最近弹幕拉出来（服务端倒序返回，显示时翻回正序）
+    danmakuApi
+      .recent(roomId)
+      .then((h) => {
+        if (!cancelled) setChat([...h].reverse().slice(-30));
+      })
+      .catch(() => undefined);
+
+    (async () => {
+      const token = await loadToken();
+      if (cancelled) return;
+      socket = io(socketBase(), {
+        auth: token ? { token } : {},
+        transports: ["websocket"],
+        reconnection: true,
+      });
+      socket.on("connect", () => socket?.emit("join_room", { roomId }));
+      socket.on("danmaku", (m: DanmakuItem) => {
+        setChat((prev) => [...prev.slice(-29), m]);
+      });
+      socket.on(
+        "gift",
+        (m: { fromName: string; giftName: string; count: number; giftId?: string }) => {
+          setChat((prev) => [
+            ...prev.slice(-29),
+            {
+              id: `gift_${Date.now()}`,
+              name: "礼物",
+              content: `${giftEmoji(m.giftId ?? "")} ${m.fromName} 送出 ${m.giftName} ×${m.count}`,
+              ts: Date.now(),
+            },
+          ]);
+        },
+      );
+      socket.on("presence", (p: { registeredCount?: number }) => {
+        if (typeof p?.registeredCount === "number") setViewers(p.registeredCount);
+      });
+      socket.on("mic.updated", () => micRefreshRef.current());
+      socket.on("pv.updated", () => pvRefreshRef.current());
+    })();
+
+    return () => {
+      cancelled = true;
+      socket?.emit("leave_room", { roomId });
+      socket?.disconnect();
+    };
+  }, [live, roomId]);
+
+  // 房主的观看心跳：不计费，只用来续期自己的播放凭据（不续期 90 秒后麦位 / 通话对方的画面就看不到了）
+  useEffect(() => {
+    if (!live || !roomId) return;
+    let stopped = false;
+    const beat = async () => {
+      try {
+        const hb = await watchHeartbeat(roomId, playSidRef.current);
+        if (!stopped && hb.code === 0 && hb.playSid) setPlaySid(hb.playSid);
+      } catch {
+        /* 网络抖动：下个周期重试 */
+      }
+    };
+    void beat();
+    const t = setInterval(() => void beat(), 10_000);
+    return () => {
+      stopped = true;
+      clearInterval(t);
+    };
+  }, [live, roomId]);
+
+  // 安卓返回键：直播中不响应（误触一下就把直播关了，要下播请点「结束直播」）；其余情况返回上一页
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (phaseRef.current === "live" || phaseRef.current === "connecting") return true;
+      onDoneRef.current?.();
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
+
   /** 加载「我的直播间」（/room/list?mine=true，本人视角含 streamKey） */
   const loadMyRooms = useCallback(async () => {
     setSetupLoading(true);
@@ -166,7 +317,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   }, [roomIdProp, loadMyRooms]);
 
   /** 选中已有房间准备开播 */
-  const selectRoom = useCallback((r: RoomListItem) => {
+  const selectRoom = useCallback((r: RoomDetail) => {
     setRoomId(r.id);
     setRoom(r);
     setError("");
@@ -202,18 +353,21 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       return;
     }
     setError("");
+    setChat([]);
+    setViewers(0);
     const sid = ++sessionRef.current;
     setPhase("connecting");
     setConnState("");
 
     let pc: RTCPeerConnection | null = null;
     try {
-      // 1. 拿 streamKey（仅房主可见）
+      // 1. 取推流凭据（仅房主 / 管理员可见）：WHIP 地址 + 推流令牌 + 自己的播放凭据
       const info = await roomApi.get(rid);
       if (sessionRef.current !== sid) return;
-      const streamKey = info.streamKey;
-      if (!streamKey) throw new Error("未拿到 streamKey（可能不是房主）");
+      const whipUrl = whipUrlFor(info);
+      if (!whipUrl) throw new Error("未拿到推流凭据（可能不是房主）");
       setRoom(info);
+      setPlaySid(info.playSid);
 
       // 2. 采集摄像头 + 麦克风
       const stream = (await mediaDevices.getUserMedia({
@@ -255,29 +409,8 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       };
       stream.getTracks().forEach((track) => pc!.addTrack(track, stream));
 
-      // 3.5 视频编码偏好 H264（MediaMTX 的 HLS muxer 对 VP8 不出视频变体，
-      //     H264 才能同时供 WHIP/WHEP 与 HLS 播放；模拟器上软编码兜底可用）
-      try {
-        // RTCRtpCodecCapability（含 _mimeType 私有字段）从包内直接引用会破坏类型，
-        // 这里取运行时真实类（require 绕过类型层），按其 constructor 形状构造
-        const RTCRtpCodecCapabilityImpl = require("react-native-webrtc/lib/module/RTCRtpCodecCapability.js")
-          .default as new (init: { mimeType: string }) => unknown;
-        const caps = RTCRtpSender.getCapabilities("video");
-        const h264 = (caps?.codecs ?? [])
-          .map((c) => c.mimeType)
-          .filter((m) => m.toLowerCase() === "video/h264")
-          .map((m) => new RTCRtpCodecCapabilityImpl({ mimeType: m }));
-        if (h264.length) {
-          pc.getTransceivers().forEach((t) => {
-            const kind = (t as unknown as { receiver?: { track?: { kind?: string } } })
-              .receiver?.track?.kind;
-            if (kind === "video") t.setCodecPreferences(h264 as never);
-          });
-        }
-      } catch (e) {
-        // 编码协商失败不阻断开播（最坏情况退回默认编码，仅影响 HLS）
-        console.warn("setCodecPreferences(H264) failed:", e);
-      }
+      // 3.5 视频编码偏好 H264（MediaMTX 的 HLS 分片对 VP8 不出视频轨，H264 才能同时供 WHIP/WHEP 与 HLS 播放）
+      preferH264(pc);
 
       // 4. 先 setLocal 再等 ICE 收集完成（非 trickle offer），最多等 2s
       const offer = await pc.createOffer();
@@ -295,13 +428,17 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       });
       if (sessionRef.current !== sid) return;
 
-      // 5. WHIP：POST offer SDP → 拿 answer SDP（地址经 normalizeWhep 兜底换 host）
-      const res = await fetch(normalizeWhep(whipUrlFor(streamKey))!, {
+      // 5. WHIP：POST offer SDP → 拿 answer SDP（地址已带推流令牌、已换成手机能访问的主机名）
+      const res = await fetch(whipUrl, {
         method: "POST",
         headers: { "Content-Type": "application/sdp" },
         body: pc.localDescription?.sdp ?? offer.sdp,
       });
-      if (!res.ok) throw new Error(`WHIP 推流失败(${res.status})`);
+      if (!res.ok) {
+        // 401 / 403 = 流服务器的鉴权钩子拒绝：推流令牌无效，不是「流服务器没起来」
+        if (res.status === 401 || res.status === 403) throw new Error("推流被拒绝（HTTP " + res.status + "）");
+        throw new Error(`WHIP 推流失败(${res.status})`);
+      }
       const answer = await res.text();
       if (sessionRef.current !== sid) return;
 
@@ -318,16 +455,16 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       streamRef.current = null;
       setPreviewUrl(null);
     }
-  }, [roomId, stop]);
+  }, [roomId, stop, beautySupported]);
 
   const end = useCallback(() => {
     stop();
     onDone?.();
   }, [stop, onDone]);
 
-  if (phase === "live" || phase === "connecting") {
+  if (live || phase === "connecting") {
     return (
-      <View style={styles.root}>
+      <View style={[styles.root, { paddingBottom: insets.bottom }]}>
         <View style={styles.previewWrap}>
           {previewUrl ? (
             <RTCView
@@ -352,8 +489,41 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
               <Text style={styles.liveBadgeText}>🔴 直播中</Text>
             </View>
           )}
-          {connState ? <Text style={styles.connState}>{connState}</Text> : null}
+          {live ? (
+            <View style={styles.viewerBadge}>
+              <Text style={styles.viewerText}>👥 {viewers} 人在看</Text>
+            </View>
+          ) : null}
+          {connState ? <Text style={styles.connState}>{CONN_LABEL[connState] ?? connState}</Text> : null}
         </View>
+
+        {/* 弹幕 / 礼物：最近几条，主播不用切回观看页也能看到观众在说什么 */}
+        <View style={styles.chatBox}>
+          {chat.length === 0 ? (
+            <Text style={styles.chatEmpty}>还没有弹幕，邀请观众聊两句吧</Text>
+          ) : (
+            chat.slice(-CHAT_LINES).map((m) => (
+              <Text key={m.id} style={styles.chatLine} numberOfLines={1}>
+                <Text style={styles.chatName}>{m.name}：</Text>
+                {m.content}
+              </Text>
+            ))
+          )}
+        </View>
+
+        <ScrollView style={styles.panel} contentContainerStyle={{ paddingBottom: 4 }}>
+          <PvBoard pv={pv} publishError={pvPubError} compact />
+          <MicBoard
+            mic={mic.info}
+            playSid={playSid}
+            busy={mic.busy}
+            error={mic.error}
+            role="owner"
+            onEnd={mic.end}
+            onApprove={(id) => mic.approve(id, true)}
+            onReject={(id) => mic.approve(id, false)}
+          />
+        </ScrollView>
 
         <BeautyPanel
           params={beautyParams}
@@ -504,10 +674,10 @@ const styles = StyleSheet.create({
   },
   btnDisabled: { opacity: 0.5 },
   btnText: { color: "#fff", fontSize: 15, fontWeight: "700" },
-  endBtn: { backgroundColor: "#334155", marginTop: 16, marginHorizontal: 16 },
+  endBtn: { backgroundColor: "#334155", marginTop: 12, marginHorizontal: 16 },
   endBtnText: { color: "#fecaca", fontSize: 15, fontWeight: "700" },
   error: { color: "#f87171", fontSize: 13, marginBottom: 12 },
-  previewWrap: { flex: 1, backgroundColor: "#000" },
+  previewWrap: { flex: 1.1, backgroundColor: "#000" },
   tip: { color: "#64748b", fontSize: 13, marginTop: 8 },
   overlay: {
     position: "absolute",
@@ -530,6 +700,16 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   liveBadgeText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  viewerBadge: {
+    position: "absolute",
+    left: 12,
+    top: 44,
+    backgroundColor: "rgba(0,0,0,.5)",
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  viewerText: { color: "#e5e7eb", fontSize: 12 },
   connState: {
     position: "absolute",
     right: 12,
@@ -541,6 +721,20 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: 4,
   },
+  /* 弹幕 / 礼物 */
+  chatBox: {
+    maxHeight: 132,
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    backgroundColor: "rgba(15,21,32,.9)",
+    borderTopWidth: 1,
+    borderTopColor: "#1e293b",
+  },
+  chatEmpty: { color: "#475569", fontSize: 12, paddingVertical: 8 },
+  chatLine: { color: "#cbd5e1", fontSize: 12, lineHeight: 16 },
+  chatName: { color: "#60a5fa" },
+  /* 连麦 / 私密通话面板（可滚动，避免把结束按钮挤出屏幕） */
+  panel: { flex: 1 },
   meta: { color: "#475569", fontSize: 12, textAlign: "center", paddingBottom: 12 },
   roomList: { marginBottom: 8 },
   roomCard: {

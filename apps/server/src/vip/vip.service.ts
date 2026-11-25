@@ -1,5 +1,5 @@
 import { HttpException, Injectable } from "@nestjs/common";
-import { ErrorCode, Keys, type VipStatus, type WatchHeartbeat } from "@starlive/shared";
+import { ErrorCode, Keys, type Room, type VipStatus, type WatchHeartbeat } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
@@ -8,6 +8,13 @@ import { q, q1, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
+import {
+  getPlaySession,
+  issueRoomPlaySession,
+  PLAY_SESSION_TTL_MS,
+  renewRoomPlaySession,
+  revokePlaySession,
+} from "../common/play-session";
 import { PLATFORM_USER_ID, getBalance, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
 
@@ -217,17 +224,15 @@ export class VipService {
     };
   }
 
-  /** 心跳身份判定：房主/admin/场控 → owner（不计费不试看） */
-  private async resolveRole(roomId: string, userId: string): Promise<"owner" | "viewer"> {
-    const room = await getRoom(roomId);
-    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+  /** 心跳身份判定：房主/admin/场控 → owner（不计费不试看）。room 由调用方查好传入（一次心跳只查一次房间） */
+  private async resolveRole(userId: string, room: Room): Promise<"owner" | "viewer"> {
     if (room.ownerId === userId) return "owner";
     const { resolveAdmin } = await import("../common/admin");
     const a = await resolveAdmin(userId);
     if (a.isSuperAdmin || a.permissions.includes("moderation.*") || a.permissions.includes("*")) {
       return "owner";
     }
-    const isMod = await redis().sismember(Keys.roomModerators(roomId), userId);
+    const isMod = await redis().sismember(Keys.roomModerators(room.id), userId);
     if (isMod) return "owner";
     return "viewer";
   }
@@ -282,7 +287,7 @@ export class VipService {
     // 先回退本 tick 的 10 秒：结算成功再减整周期，失败则下个心跳重试（不丢不重）
     await redis().incrby(key, -HEARTBEAT_SECONDS);
     try {
-      await transferCoins(userId, ownerId, pricePerMin, "room_fee", "room_fee", roomId);
+        await transferCoins(userId, ownerId, pricePerMin, "room_fee", "room_fee", roomId);
     } catch (e) {
       const code = (e as Error & { code?: string }).code;
       if (code === "INSUFFICIENT_BALANCE") {
@@ -340,50 +345,123 @@ export class VipService {
     return { roomId, isPaid: enabled, pricePerMinCoins: price };
   }
 
-  /** POST /watch/heartbeat */
-  async heartbeat(roomId: string, userId: string): Promise<WatchHeartbeat> {
-    const role = await this.resolveRole(roomId, userId);
-    if (role === "owner") {
-      return { ok: true, mode: "owner" };
-    }
-
+  /**
+   * POST /watch/heartbeat —— 每次心跳既是「计费 / 试看结算」，也是「播放凭据的续期」。
+   * 返回的 playSid 用于拉流鉴权（/hls 反代与 WHEP 都校验它）：服务端在这里拒绝谁，
+   * 谁的流就会在几秒内断掉——试看到期、余额不足不再只靠客户端自觉停播。
+   */
+  async heartbeat(roomId: string, userIdOrSubject: string, sid?: string): Promise<WatchHeartbeat> {
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在");
+    // 第二个参数既可以是用户 ID（u_ 开头等），也可以是直接给好的身份（g:<游客> / u:<用户>）
+    const isGuest = userIdOrSubject.startsWith("g:");
+    const userId = isGuest ? "" : userIdOrSubject.replace(/^u:/, "");
+    const subject = isGuest ? userIdOrSubject : `u:${userId}`;
+    // watch_trials 的键：登录用户一直是裸用户 ID（存量数据，不能改，否则升级后所有人白得一轮试看）；游客带 g: 前缀
+    const trialKey = isGuest ? subject : userId;
+
+    const exempt = async (): Promise<WatchHeartbeat> => ({
+      ok: true,
+      mode: "owner",
+      playSid: await this.playSessionFor(subject, roomId, sid, PLAY_SESSION_TTL_MS),
+    });
+    // 房主 / 房管 / 有巡查豁免权的管理员：不计费、不试看
+    // （付费房免票、免费房免试看——巡查不产生计费与试看记录）。游客不可能是这些身份。
+    if (!isGuest && (await this.resolveRole(userId, room)) === "owner") return exempt();
+
+    // 密码房：必须持有进房时（已验过密码）签发的播放会话才能续期——
+    // 否则知道 roomId 的人不发密码也能靠心跳白拿一个凭据
+    if (room.passwordHash) {
+      const s = sid ? await getPlaySession(sid) : null;
+      if (!s || s.subject !== subject || s.roomId !== roomId || s.callId) {
+        throw new BizException(ErrorCode.ROOM_PASSWORD_REQUIRED, "需要密码");
+      }
+    }
 
     // redirect 房（推拉流导入频道）参与全站试看计时：watch_trials 粘性累计，
     // 退出重进不重置；viewer 超时同样 402 trial_expired（必须充值/开通 VIP）。
-    // 房主/管理豁免在下方 resolveRole 统一处理，此处不再提前放行。
+    // 游客同样按签名身份累计（游客没有会员）：清缓存 / 重进 / 重启 App 都不会重新给试看时间。
+    const [s, vipActive] = await Promise.all([this.settings(), isGuest ? false : this.isVipActive(userId)]);
 
-    // admin 观看豁免：付费房免票、免费房免试看（巡查不产生计费与试看记录）
-    const { resolveAdmin } = await import("../common/admin");
-    const a = await resolveAdmin(userId);
-    if (a.isSuperAdmin || a.permissions.includes("rooms.*") || a.permissions.includes("*")) {
-      return { ok: true, mode: "owner" };
-    }
-
-    const [s, vipActive] = await Promise.all([this.settings(), this.isVipActive(userId)]);
-
-    // 付费房：VIP 不豁免，按分钟计费
+    // 付费房：VIP 不豁免，按分钟计费；游客没有钱包，付费房必须登录后才能看
     if (room.isPaid) {
       const price = room.pricePerMinCoins ?? 0;
-      if (price <= 0) return { ok: true, mode: "paid" }; // 无价格不扣费（toggle 已保证 1..1000）
-      return this.billPaidRoom(userId, roomId, room.ownerId, price);
+      if (isGuest && price > 0) {
+        if (sid) await revokePlaySession(sid);
+        paymentRequired("insufficient_balance");
+      }
+      if (price <= 0) {
+        // 无价格不扣费（toggle 已保证 1..1000）
+        return { ok: true, mode: "paid", playSid: await this.playSessionFor(subject, roomId, sid, PLAY_SESSION_TTL_MS) };
+      }
+      try {
+        const billed = await this.billPaidRoom(userId, roomId, room.ownerId, price);
+        return { ...billed, playSid: await this.playSessionFor(subject, roomId, sid, PLAY_SESSION_TTL_MS) };
+      } catch (e) {
+        // 扣费失败（余额不足）：凭据立即作废，流在缓存过期后（≤2 秒）断掉
+        if (sid) await revokePlaySession(sid);
+        throw e;
+      }
     }
 
     // 免费房 + 会员生效：免试看
     if (vipActive) {
-      return { ok: true, mode: "vip" };
+      return { ok: true, mode: "vip", playSid: await this.playSessionFor(subject, roomId, sid, PLAY_SESSION_TTL_MS) };
     }
 
-    // 免费房试看：watch_trials 粘性累计，跨重进/重登/Redis 重启
-    const t = await this.bumpTrial(userId, roomId);
+    // 免费房试看：watch_trials 粘性累计，跨重进/重登/Redis 重启（游客按签名身份，同一张表）
+    const t = await this.bumpTrial(trialKey, roomId);
     if (t.watchedSeconds >= s.freeTrialSeconds) {
+      // 试看到期：吊销凭据 → 即使客户端无视 402 继续拉流，也会在 2 秒内被拒
+      if (sid) await revokePlaySession(sid);
       paymentRequired("trial_expired");
     }
+    // 凭据寿命跟随试看剩余时间：到期后最多再活 15 秒（防止客户端停止上报心跳来拖时间）
+    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - t.watchedSeconds) * 1000 + 15_000);
     return {
       ok: true,
       mode: "trial",
       remainingSeconds: Math.max(s.freeTrialSeconds - t.watchedSeconds, 0),
+      playSid: await this.playSessionFor(subject, roomId, sid, ttl),
     };
+  }
+
+  /** 续期调用方手里的播放会话；没有可续的（首次心跳 / 页面刷新弄丢了）就新签一个 */
+  private async playSessionFor(subject: string, roomId: string, sid: string | undefined, ttlMs: number): Promise<string> {
+    if (sid && (await renewRoomPlaySession(sid, subject, roomId, ttlMs))) return sid;
+    return issueRoomPlaySession({ subject, roomId, ttlMs });
+  }
+
+  /** 该身份在这个房间已经看掉多少秒试看（watch_trials） */
+  private async watchedSecondsOf(subject: string, roomId: string): Promise<number> {
+    const row = await q1("SELECT watched_seconds FROM watch_trials WHERE user_id = ? AND room_id = ? LIMIT 1", [
+      subject,
+      roomId,
+    ]).catch(() => null);
+    return Number((row as { watched_seconds?: string | number } | null)?.watched_seconds ?? 0);
+  }
+
+  /**
+   * 游客进房时签发播放凭据（游客不发心跳的旧实现是「每次进房送一段固定时长的试看」，
+   * 于是刷新 / 重进就能无限白看）。现在与登录用户同一套记账：按签名游客身份在 watch_trials 里累计，
+   * 凭据寿命 = 试看剩余时间（之后由 /watch/heartbeat 续期，游客同样要发心跳）。
+   * - 付费房：游客没有钱包 → 不给凭据，回 insufficient_balance（登录并充值后才能看）
+   * - 免费房试看已用完 → 不给凭据，回 trial_expired（注册并开通会员后才能继续看）
+   */
+  async guestEntry(
+    guestSubject: string,
+    roomId: string,
+  ): Promise<{ playSid?: string; reason?: "trial_expired" | "insufficient_balance" }> {
+    const room = await getRoom(roomId);
+    if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
+    if (room.isPaid && (room.pricePerMinCoins ?? 0) > 0) return { reason: "insufficient_balance" };
+
+    const s = await this.settings();
+    const watched = await this.watchedSecondsOf(guestSubject, roomId);
+    if (watched >= s.freeTrialSeconds) return { reason: "trial_expired" };
+
+    // 与心跳同一个公式：凭据寿命跟随试看剩余时间，到期后最多再活 15 秒
+    const ttl = Math.min(PLAY_SESSION_TTL_MS, (s.freeTrialSeconds - watched) * 1000 + 15_000);
+    return { playSid: await issueRoomPlaySession({ subject: guestSubject, roomId, ttlMs: ttl }) };
   }
 }

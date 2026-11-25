@@ -1,9 +1,98 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { API_BASE } from "../config";
+import * as SecureStore from "expo-secure-store";
+import { apiBase, serverConfigured } from "../config";
 
 const TOKEN_KEY = "starlive.token";
 const USER_KEY = "starlive.user";
 
+/**
+ * 登录令牌的存储位置。
+ *
+ * 曾存在 AsyncStorage：在 Android 上就是 sqlite 里的明文——root 过的设备、
+ * 开启了 USB 调试的设备（adb backup / run-as）、或任何有存储权限的 App 都能直接读出来，
+ * 拿到就等于拿到了账号（7 天有效）。现在放系统加密存储（Android Keystore）。
+ * 迁移：首次启动时把旧位置里的令牌搬过去并删除明文。
+ */
+const TOKEN_SECURE_KEY = "starlive.token.v1";
+let tokenCache: string | null = null;
+
+/** 把旧位置（AsyncStorage 明文）里的令牌搬进加密存储；搬不动就留在原地，由调用方回退读取 */
+async function migrateLegacyToken(): Promise<string | null> {
+  try {
+    const legacy = await AsyncStorage.getItem(TOKEN_KEY);
+    if (!legacy) return null;
+    await SecureStore.setItemAsync(TOKEN_SECURE_KEY, legacy);
+    await AsyncStorage.removeItem(TOKEN_KEY);
+    return legacy;
+  } catch {
+    return null;
+  }
+}
+
+async function readLegacyToken(): Promise<string | null> {
+  try {
+    return await AsyncStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadToken(): Promise<string | null> {
+  if (tokenCache) return tokenCache;
+  let fromSecure: string | null = null;
+  try {
+    fromSecure = await SecureStore.getItemAsync(TOKEN_SECURE_KEY);
+  } catch {
+    // 极少数设备 Keystore 不可用：走下面的回退（能登录，只是没有加密保护）
+  }
+  if (fromSecure) {
+    tokenCache = fromSecure;
+    // 加密存储里已有令牌：旧位置的明文副本没有用了，清掉
+    await AsyncStorage.removeItem(TOKEN_KEY).catch(() => undefined);
+    return tokenCache;
+  }
+  tokenCache = (await migrateLegacyToken()) ?? (await readLegacyToken());
+  return tokenCache;
+}
+
+export async function saveToken(token: string | null): Promise<void> {
+  tokenCache = token;
+  let secureOk = false;
+  try {
+    if (token) await SecureStore.setItemAsync(TOKEN_SECURE_KEY, token);
+    else await SecureStore.deleteItemAsync(TOKEN_SECURE_KEY);
+    secureOk = true;
+  } catch {
+    /* Keystore 不可用 */
+  }
+  try {
+    if (!secureOk && token) {
+      // 回退：只能存明文（比每次启动都要重新登录好）
+      await AsyncStorage.setItem(TOKEN_KEY, token);
+      return;
+    }
+    await AsyncStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* 存不进去：下次启动需要重新登录 */
+  }
+}
+
+/**
+ * 登录态失效（服务端返回 401）时的全局处理：由 AuthContext 注册，
+ * 清掉本地令牌并回到登录页。否则会出现「界面显示已登录、每个请求都报错」的假登录状态
+ * （改密 / 封禁 / 令牌过期后都会这样）。
+ */
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+async function handleUnauthorized(): Promise<void> {
+  tokenCache = null;
+  await saveToken(null);
+  unauthorizedHandler?.();
+}
+
+/** 用户资料缓存（非敏感，仅用于冷启动先渲染） */
 export interface UserProfile {
   id: string;
   name: string;
@@ -27,20 +116,6 @@ export interface ApiEnvelope<T> {
   data: T;
 }
 
-let tokenCache: string | null = null;
-
-export async function loadToken(): Promise<string | null> {
-  if (tokenCache) return tokenCache;
-  tokenCache = await AsyncStorage.getItem(TOKEN_KEY);
-  return tokenCache;
-}
-
-export async function saveToken(token: string | null): Promise<void> {
-  tokenCache = token;
-  if (token) await AsyncStorage.setItem(TOKEN_KEY, token);
-  else await AsyncStorage.removeItem(TOKEN_KEY);
-}
-
 export async function saveUser(user: UserProfile | null): Promise<void> {
   if (user) await AsyncStorage.setItem(USER_KEY, JSON.stringify(user));
   else await AsyncStorage.removeItem(USER_KEY);
@@ -53,6 +128,26 @@ export async function loadUser(): Promise<UserProfile | null> {
     return JSON.parse(raw) as UserProfile;
   } catch {
     return null;
+  }
+}
+
+/** 请求超时：RN 的 fetch 没有默认超时，连不上的地址会让界面永远停在「加载中」 */
+const REQUEST_TIMEOUT_MS = 20_000;
+
+/** 没有服务器地址时的统一提示 */
+export const NO_SERVER_MESSAGE = "还没有设置服务器地址：请到「服务器设置」里填写";
+
+/** 发请求的公共部分：带超时；网络错误翻译成人话 */
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (ctrl.signal.aborted) throw new ApiError("连接超时：请检查网络，或确认服务器地址和端口");
+    throw new ApiError(`网络错误：连不上服务器（${(e as Error).message}）`);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -81,11 +176,15 @@ async function request<T>(
     if (token) headers.Authorization = `Bearer ${token}`;
   }
 
+  // 不知道服务器地址就不发：没有地址时默认的兜底主机在真机上根本不通，请求只会一直挂着
+  if (!serverConfigured()) throw new ApiError(NO_SERVER_MESSAGE, -2);
   let res: Response;
-  try {
-    res = await fetch(`${API_BASE}${path}`, { ...rest, headers });
-  } catch (e) {
-    throw new ApiError(`网络错误：${(e as Error).message}`);
+  res = await fetchWithTimeout(`${apiBase()}${path}`, { ...rest, headers });
+
+  // 登录态失效：清掉令牌并通知全局回登录页（只对需要登录的请求；登录 / 注册本身返回 401 是密码错，不触发）
+  if (auth && res.status === 401 && !path.startsWith("/auth/login")) {
+    await handleUnauthorized();
+    throw new ApiError("登录已失效，请重新登录", 401);
   }
 
   let body: ApiEnvelope<T> | null = null;
@@ -199,6 +298,22 @@ export interface RoomListItem {
   pricePerMinCoins?: number;
   /** 内容源观看房：仅观看（隐藏弹幕输入/礼物/连麦入口） */
   roomType?: "normal" | "redirect";
+  /**
+   * 播放凭据：进房时服务端签发，拉流地址带上 ?tok=<playSid> 才能看（流地址本身不鉴权，凭据才是钥匙）；
+   * 观看心跳每次续期，服务端拒绝续期（试看到期 / 余额不足）后流会随即中断。
+   */
+  playSid?: string;
+}
+
+/** 房间详情（房主 / 管理员额外拿到推流信息） */
+export interface RoomDetail extends RoomListItem {
+  streamKey?: string;
+  /** 推流令牌（仅房主 / 管理员）：推流地址必须带上，知道 streamKey 不等于能推流 */
+  publishToken?: string;
+  /** RTMP 推流串（OBS「串流密钥」填这个）：streamKey?tok=… */
+  rtmpStreamKey?: string;
+  /** 带推流令牌的 WHIP 推流地址（仅房主 / 管理员） */
+  whipUrl?: string;
 }
 
 /** 建房入参（对齐 Web /room/create，服务端仅需要 title；其余可选） */
@@ -221,7 +336,7 @@ export const roomApi = {
     const qs = sp.toString();
     return api.get<RoomListItem[]>(`/room/list${qs ? `?${qs}` : ""}`);
   },
-  get: (roomId: string) => api.get<RoomListItem & { streamKey?: string }>(`/room/get?roomId=${roomId}`),
+  get: (roomId: string) => api.get<RoomDetail>(`/room/get?roomId=${encodeURIComponent(roomId)}`),
   /** 创建直播间（需 broadcast 权限；一账号一房，重复建房 403） */
   create: (input: CreateRoomInput) => api.post<RoomListItem & { streamKey?: string }>("/room/create", input),
   heartbeat: (roomId: string) => api.post(`/room/${roomId}/heartbeat`, {}),
@@ -354,6 +469,9 @@ export interface MicSeat {
   priceCoins: number;
   status: "pending" | "active" | "ended" | "rejected";
   createdAt: number;
+  /** 在麦上时才有（不带凭据；观看要带房间的播放凭据） */
+  playbackUrl?: string;
+  whepUrl?: string;
 }
 
 export interface MicInfo {
@@ -361,6 +479,9 @@ export interface MicInfo {
   priceCoins: number;
   maxSeats: number;
   activeSeats: MicSeat[];
+  /** 排队名单：只有房主拿得到 */
+  pending?: MicSeat[];
+  pendingCount?: number;
   myApplication?: MicSeat;
   isOwner: boolean;
 }
@@ -369,6 +490,22 @@ export const micApi = {
   list: (roomId: string) => api.get<MicInfo>(`/mic/list?roomId=${roomId}`),
   apply: (roomId: string) => api.post<{ application: MicSeat; priceCoins: number }>("/mic/apply", { roomId }),
   end: (applicationId: string) => api.post("/mic/end", { applicationId }),
+  /** 房主同意上麦（开始计时计费） */
+  approve: (applicationId: string) => api.post("/mic/approve", { applicationId }),
+  /** 房主拒绝（全额退款） */
+  reject: (applicationId: string) => api.post("/mic/reject", { applicationId }),
+  /**
+   * 我的在麦信息 + 推流地址（已带申请人的推流令牌；不在麦上时 404「当前没有在麦上」）。
+   * 麦位路径名对全房间公开（就在麦位播放地址里），没有令牌谁都能往这个麦位推自己的画面。
+   */
+  publish: () =>
+    api.get<{
+      applicationId: string;
+      roomId: string;
+      seatNo: number;
+      streamKey: string;
+      whipUrl: string;
+    }>("/mic/publish"),
 };
 
 /* ---------------- 红包（对齐 Web RedpacketPanel：/redpacket/*） ---------------- */
@@ -550,15 +687,71 @@ export const vipApi = {
     api.post<{ expiresAt?: number | string; permanent?: boolean }>("/vip/purchase", { packageIndex }),
 };
 
+/** 房间通话视图（/pv/list）：服务端按身份裁剪，非当事人拿不到任何流地址 */
+export interface PvCallView {
+  pvEnabled: boolean;
+  /** 功能开启且房主有直播权限 */
+  pvAvailable?: boolean;
+  packages: { minutes: number; coins: number }[];
+  isOwner: boolean;
+  /** 发起者：pending 时只有自己的推流地址；接通后还有看主播那路流的地址（peer*，双向通话） */
+  myCall: ({
+    callId: string;
+    status: "pending" | "active" | "ended" | "rejected";
+    minutes: number;
+    expiresAt?: number;
+    whipUrl?: string;
+    playbackUrl?: string;
+    sid?: string;
+    peerWhepUrl?: string;
+    peerPlaybackUrl?: string;
+  }) | null;
+  /** 主播：接通后拿到看发起者这路流的地址 + 自己这路流的推流地址（owner*） */
+  ownerView: {
+    pending: { id: string; userName: string }[];
+    active: {
+      id: string;
+      userName: string;
+      sid: string;
+      whepUrl?: string;
+      playbackUrl?: string;
+      ownerWhipUrl?: string;
+      ownerPlaybackUrl?: string;
+    } | null;
+  } | null;
+  active: { callId: string; userId: string; userName: string; minutes: number; expiresAt?: number } | null;
+  pendingCount: number;
+}
+
+/** 发起者取流（/pv/publish）：pending 阶段只有自己这路的推流地址；接通后另有播放凭据 + 看主播那路流的地址 */
+export interface PvPublishInfo {
+  callId: string;
+  roomId: string;
+  minutes: number;
+  status: string;
+  whipUrl: string;
+  playbackUrl: string;
+  sid?: string;
+  peerWhepUrl?: string;
+  peerPlaybackUrl?: string;
+}
+
+/** 主播取流（/pv/active-stream、/pv/owner-publish）：看发起者那路流 + 自己这路流的推流地址 + 播放凭据 */
+export interface PvOwnerStream {
+  callId: string;
+  sid: string;
+  whepUrl?: string;
+  playbackUrl: string;
+  ownerWhipUrl: string;
+  ownerPlaybackUrl: string;
+}
+
 export const pvApi = {
-  config: () =>
-    api.get<{
-      pvEnabled: boolean;
-      packages: { minutes: number; coins: number }[];
-    }>("/pv/config"),
+  config: () => api.get<{ pvEnabled: boolean; packages: { minutes: number; coins: number }[] }>("/pv/config"),
   list: (roomId: string) => api.get<PvCallView>(`/pv/list?roomId=${encodeURIComponent(roomId)}`),
+  /** 发起（扣费，pending）：返回自己这路的推流地址（已带推流令牌） */
   apply: (roomId: string, packageIndex: number, userName?: string) =>
-    api.post<{ message: { callId: string; whipUrl: string; playbackUrl: string } }>("/pv/apply", {
+    api.post<{ message: { callId: string; status: string }; whipUrl: string; playbackUrl: string }>("/pv/apply", {
       roomId,
       packageIndex,
       userName,
@@ -566,35 +759,15 @@ export const pvApi = {
   approve: (callId: string) => api.post("/pv/approve", { callId }),
   reject: (callId: string) => api.post("/pv/reject", { callId }),
   end: (callId: string) => api.post("/pv/end", { callId }),
-  publish: () =>
-    api.get<{ callId: string; roomId: string; minutes: number; status: string; whipUrl: string; playbackUrl: string }>(
-      "/pv/publish",
-    ),
+  /** 发起者：自己进行中的通话 + 流地址（whipUrl 自己推；接通后 peer* 看主播） */
+  publish: () => api.get<PvPublishInfo>("/pv/publish"),
+  /** 主播：当前通话的流地址（whepUrl 看发起者；ownerWhipUrl 自己推） */
   activeStream: (roomId: string) =>
-    api.get<{ callId: string; whepUrl?: string }>(`/pv/active-stream?roomId=${encodeURIComponent(roomId)}`),
+    api.get<PvOwnerStream>(`/pv/active-stream?roomId=${encodeURIComponent(roomId)}`),
+  /** = activeStream（旧路径，服务端保留兼容） */
+  ownerPublish: (roomId: string) =>
+    api.get<PvOwnerStream>(`/pv/owner-publish?roomId=${encodeURIComponent(roomId)}`),
 };
-
-export interface PvCallView {
-  pvEnabled: boolean;
-  /** 功能开启且房主有直播权限 */
-  pvAvailable?: boolean;
-  packages: { minutes: number; coins: number }[];
-  isOwner: boolean;
-  myCall: {
-    callId: string;
-    status: "pending" | "active" | "ended" | "rejected";
-    minutes: number;
-    expiresAt?: number;
-    whipUrl: string;
-    playbackUrl: string;
-  } | null;
-  ownerView: {
-    pending: { id: string; userName: string }[];
-    active: { id: string; userName: string; whepUrl?: string } | null;
-  } | null;
-  active: { callId: string; userId: string; userName: string; minutes: number; expiresAt?: number } | null;
-  pendingCount: number;
-}
 
 /* ---------------- 影视点播（TVBox-lite 直连版；会员专享） ---------------- */
 
@@ -633,6 +806,11 @@ export interface WatchHeartbeatOk {
   remainingSeconds?: number;
   /** 已观看秒数（服务端持久化在 watch_trials，退出重进不重置） */
   watchedSeconds?: number;
+  /**
+   * 播放凭据（随心跳续期/轮换）。流地址现在要带 ?tok=<凭据> 才能播，
+   * 凭据与心跳绑定：不心跳 → 90 秒后流被拒；服务端换了新凭据 → 要用它重新拉流。
+   */
+  playSid?: string;
 }
 
 export interface WatchHeartbeatDenied {
@@ -648,14 +826,16 @@ type WatchHeartbeatBody = ApiEnvelope<{
   mode?: WatchMode;
   remainingSeconds?: number;
   watchedSeconds?: number;
+  playSid?: string;
   reason?: WatchDenyReason;
 }>;
 
 /**
  * 观看心跳（每 10 秒一次）。
  * 402（试看过期/余额不足）不抛错：返回结构化结果，由 UI 决定是否弹付费墙并暂停心跳。
+ * 带上当前播放凭据 sid（密码房只给「验过密码进来的那个会话」续期），返回里可能带轮换后的新凭据。
  */
-export async function watchHeartbeat(roomId: string): Promise<WatchHeartbeatResult> {
+export async function watchHeartbeat(roomId: string, sid?: string | null): Promise<WatchHeartbeatResult> {
   const token = await loadToken();
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -663,15 +843,17 @@ export async function watchHeartbeat(roomId: string): Promise<WatchHeartbeatResu
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}/watch/heartbeat`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ roomId }),
-    });
-  } catch (e) {
-    throw new ApiError(`网络错误：${(e as Error).message}`);
+  if (!serverConfigured()) throw new ApiError(NO_SERVER_MESSAGE, -2);
+  const res = await fetchWithTimeout(`${apiBase()}/watch/heartbeat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ roomId, sid: sid || undefined }),
+  });
+
+  // 登录态失效：与 request() 一致，清令牌 + 回登录页（改密 / 封禁 / 令牌过期）
+  if (res.status === 401) {
+    await handleUnauthorized();
+    throw new ApiError("登录已失效，请重新登录", 401);
   }
 
   let body: WatchHeartbeatBody | null = null;
@@ -694,5 +876,6 @@ export async function watchHeartbeat(roomId: string): Promise<WatchHeartbeatResu
     mode: d.mode ?? "trial",
     remainingSeconds: typeof d.remainingSeconds === "number" ? d.remainingSeconds : undefined,
     watchedSeconds: typeof d.watchedSeconds === "number" ? d.watchedSeconds : undefined,
+    playSid: typeof d.playSid === "string" ? d.playSid : undefined,
   };
 }

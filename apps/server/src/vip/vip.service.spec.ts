@@ -63,6 +63,21 @@ const wallet = vi.hoisted(() => ({
 
 vi.mock("../common/wallet-store", () => wallet);
 
+// 播放会话（流地址鉴权凭据）：这里只验证「观看心跳 ↔ 凭据」的交互，实现见 play-session.spec.ts
+const play = vi.hoisted(() => ({
+  issue: vi.fn(async () => "sid_new"),
+  renew: vi.fn(async () => false),
+  revoke: vi.fn(async () => undefined),
+  get: vi.fn(async () => null),
+}));
+vi.mock("../common/play-session", () => ({
+  issueRoomPlaySession: play.issue,
+  renewRoomPlaySession: play.renew,
+  revokePlaySession: play.revoke,
+  getPlaySession: play.get,
+  PLAY_SESSION_TTL_MS: 90_000,
+}));
+
 const roomStore = vi.hoisted(() => ({
   getRoom: vi.fn(async () => ({
     id: "room_1",
@@ -289,11 +304,17 @@ describe("VipService.paidToggle", () => {
 });
 
 describe("VipService.heartbeat", () => {
+  /** 放行时固定带一个播放凭据 sid_new（由 issue 桩签发） */
+  const WITH_SID = (mode: string, extra: Record<string, unknown> = {}) => ({ ok: true, mode, playSid: "sid_new", ...extra });
+
   beforeEach(() => {
     vi.clearAllMocks();
     db.q.mockResolvedValue([]);
     db.q1.mockResolvedValue(null);
     redisMock.incrby.mockResolvedValue(10);
+    play.issue.mockResolvedValue("sid_new");
+    play.renew.mockResolvedValue(false);
+    play.get.mockResolvedValue(null);
     roomStore.getRoom.mockResolvedValue({
       id: "room_1",
       ownerId: "u_owner",
@@ -316,7 +337,7 @@ describe("VipService.heartbeat", () => {
       pricePerMinCoins: 0,
     });
     const res = await svc().heartbeat("room_1", "u_1");
-    expect(res).toEqual({ ok: true, mode: "owner" });
+    expect(res).toEqual(WITH_SID("owner"));
     expect(wallet.transferCoins).not.toHaveBeenCalled();
     expect(db.q).not.toHaveBeenCalled();
   });
@@ -327,7 +348,7 @@ describe("VipService.heartbeat", () => {
       return null;
     });
     const res = await svc().heartbeat("room_1", "u_1");
-    expect(res).toEqual({ ok: true, mode: "vip" });
+    expect(res).toEqual(WITH_SID("vip"));
     expect(db.q).not.toHaveBeenCalled(); // 不碰 watch_trials
   });
 
@@ -337,7 +358,7 @@ describe("VipService.heartbeat", () => {
     for (let i = 1; i <= 3; i += 1) {
       last = await s.heartbeat("room_1", "u_1");
       // 10/20/30 → 剩余 170/160/150（配置 180）
-      expect(last).toEqual({ ok: true, mode: "trial", remainingSeconds: 180 - i * 10 });
+      expect(last).toEqual(WITH_SID("trial", { remainingSeconds: 180 - i * 10 }));
     }
     // UPSERT 在 tx 假连接上执行
     expect(db.conn.execute).toHaveBeenCalledTimes(3);
@@ -357,16 +378,13 @@ describe("VipService.heartbeat", () => {
     const s = svc();
     // 先累计到 160：下一次心跳到 170，还剩 10 秒
     db.trialRows.set("u_1:room_1", 160);
-    expect(await s.heartbeat("room_1", "u_1")).toEqual({
-      ok: true,
-      mode: "trial",
-      remainingSeconds: 10,
-    });
-    // 再一次：累计 180 ≥ 180 → 402 trial_expired
-    const e = await s.heartbeat("room_1", "u_1").catch((err) => err);
+    expect(await s.heartbeat("room_1", "u_1")).toEqual(WITH_SID("trial", { remainingSeconds: 10 }));
+    // 再一次：累计 180 ≥ 180 → 402 trial_expired；带在手里的凭据同时被吊销
+    const e = await s.heartbeat("room_1", "u_1", "sid_live").catch((err) => err);
     expect(e).toBeInstanceOf(HttpException);
     expect(e.getStatus()).toBe(402);
     expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "trial_expired" } });
+    expect(play.revoke).toHaveBeenCalledWith("sid_live");
     // 触发 402 的这次心跳：UPSERT 已提交（180），随后才判 402 —— 计数只增不减
     expect(db.trialRows.get("u_1:room_1")).toBe(180);
     const e2 = await s.heartbeat("room_1", "u_1").catch((err) => err);
@@ -385,7 +403,7 @@ describe("VipService.heartbeat", () => {
     redisMock.incrby.mockResolvedValueOnce(10); // 0+10 < 60
     const res = await svc().heartbeat("room_1", "u_1");
 
-    expect(res).toEqual({ ok: true, mode: "paid" });
+    expect(res).toEqual(WITH_SID("paid"));
     expect(wallet.transferCoins).not.toHaveBeenCalled();
     expect(redisMock.incrby).toHaveBeenCalledWith("paid:u_1:room_1", 10);
     expect(redisMock.expire).toHaveBeenCalledWith("paid:u_1:room_1", 7200);
@@ -401,7 +419,7 @@ describe("VipService.heartbeat", () => {
     redisMock.incrby.mockResolvedValueOnce(60); // 恰好满一分钟
     const res = await svc().heartbeat("room_1", "u_1");
 
-    expect(res).toEqual({ ok: true, mode: "paid" });
+    expect(res).toEqual(WITH_SID("paid"));
     expect(wallet.transferCoins).toHaveBeenCalledTimes(1);
     const [from, to, amount, fromType, toType, meta] = wallet.transferCoins.mock.calls[0];
     expect([from, to, amount, fromType, toType, meta]).toEqual([
@@ -430,10 +448,12 @@ describe("VipService.heartbeat", () => {
       Object.assign(new Error("insufficient_balance"), { code: "INSUFFICIENT_BALANCE" }),
     );
 
-    const e = await svc().heartbeat("room_1", "u_1").catch((err) => err);
+    const e = await svc().heartbeat("room_1", "u_1", "sid_paid").catch((err) => err);
     expect(e).toBeInstanceOf(HttpException);
     expect(e.getStatus()).toBe(402);
     expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "insufficient_balance" } });
+    // 余额不足：凭据被吊销，流随后中断
+    expect(play.revoke).toHaveBeenCalledWith("sid_paid");
     // 回退了本 tick（-10），但没有减整周期（-60）
     const incrCalls = redisMock.incrby.mock.calls;
     expect(incrCalls).toContainEqual(["paid:u_1:room_1", -10]);
@@ -451,8 +471,159 @@ describe("VipService.heartbeat", () => {
     redisMock.incrby.mockResolvedValueOnce(60);
 
     const res = await svc().heartbeat("room_1", "u_1");
-    expect(res).toEqual({ ok: true, mode: "paid" }); // 不是 vip
+    expect(res).toEqual(WITH_SID("paid")); // 不是 vip
     expect(wallet.transferCoins).toHaveBeenCalledTimes(1);
+  });
+
+  describe("播放凭据（playSid）：心跳就是凭据的续期", () => {
+    // 试看累计是粘性的（前面的用例已把 u_1 在 room_1 的试看耗尽），这里换一个全新的观众
+    const U = "u_fresh_viewer";
+
+    it("带着自己的会话来 → 原样续期并返回同一个 sid；没带 / 带了别人的 → 新签一个", async () => {
+      play.renew.mockResolvedValue(true);
+      const mine = await svc().heartbeat("room_1", U, "sid_mine");
+      expect(mine).toMatchObject({ ok: true, mode: "trial", playSid: "sid_mine" });
+      expect(play.renew).toHaveBeenCalledWith("sid_mine", `u:${U}`, "room_1", expect.any(Number));
+
+      play.renew.mockResolvedValue(false);
+      const fresh = await svc().heartbeat("room_1", U, "sid_not_mine");
+      expect(fresh.playSid).toBe("sid_new");
+    });
+
+    it("试看剩余时间越少，凭据寿命越短（到期后最多再活 15 秒，防止停发心跳来拖时间）", async () => {
+      const s = svc();
+      const U2 = "u_fresh_viewer_2"; // 试看累计粘性，换个没用过的观众
+      await s.heartbeat("room_1", U2); // 10 秒：剩余 170 秒 + 15 秒余量 > 固定周期 90 秒 → 取 90 秒
+      const firstTtl = play.issue.mock.calls[0][0].ttlMs;
+      expect(firstTtl).toBe(90_000);
+      for (let i = 0; i < 10; i += 1) await s.heartbeat("room_1", U2); // 累计到 110：剩 70 秒 → 凭据只活 85 秒
+      const laterTtl = play.issue.mock.calls.at(-1)![0].ttlMs;
+      expect(laterTtl).toBe((180 - 110) * 1000 + 15_000);
+      expect(laterTtl).toBeLessThan(firstTtl);
+    });
+
+    it("会员 / 房主 / 付费房的凭据按固定周期续期（不受试看影响）", async () => {
+      db.q1.mockImplementation(async (sql: string) => (String(sql).includes("COUNT(*)") ? { n: "1" } : null));
+      const vip = await svc().heartbeat("room_1", "u_vip_viewer");
+      expect(vip.mode).toBe("vip");
+      expect(play.issue.mock.calls[0][0].ttlMs).toBe(90_000);
+
+      play.issue.mockClear();
+      const owner = await svc().heartbeat("room_1", "u_owner");
+      expect(owner.mode).toBe("owner");
+      expect(play.issue.mock.calls[0][0].ttlMs).toBe(90_000);
+    });
+
+    it("密码房：必须带着进房时（已验密码）签发的自己的会话来续期，否则「需要密码」", async () => {
+      roomStore.getRoom.mockResolvedValue({
+        id: "room_1",
+        ownerId: "u_owner",
+        isPaid: false,
+        pricePerMinCoins: 0,
+        passwordHash: "hashed",
+      });
+      // BizException 的响应体就是消息字符串本身
+      const messageOf = (e: unknown) => {
+        const r = (e as HttpException).getResponse();
+        return typeof r === "string" ? r : (r as { message?: string }).message;
+      };
+      // 没带会话
+      expect(messageOf(await svc().heartbeat("room_1", U).catch((e) => e))).toBe("需要密码");
+      // 带了别人的 / 别的房间的 / 通话级的会话
+      for (const fake of [
+        { subject: "u:u_other", roomId: "room_1" },
+        { subject: `u:${U}`, roomId: "room_other" },
+        { subject: `u:${U}`, roomId: "room_1", callId: "pv_x" },
+      ]) {
+        play.get.mockResolvedValueOnce(fake);
+        expect(messageOf(await svc().heartbeat("room_1", U, "sid_fake").catch((e) => e))).toBe("需要密码");
+      }
+      expect(play.issue).not.toHaveBeenCalled();
+
+      // 带着自己的会话 → 正常续期
+      play.get.mockResolvedValueOnce({ subject: `u:${U}`, roomId: "room_1" });
+      play.renew.mockResolvedValueOnce(true);
+      expect(await svc().heartbeat("room_1", U, "sid_mine")).toMatchObject({ ok: true, mode: "trial", playSid: "sid_mine" });
+    });
+  });
+
+  describe("游客：试看按签名身份记账（此前每次进房都送一段新的试看，刷新即可无限白看）", () => {
+    const G = "g:g_guest_1";
+
+    beforeEach(() => {
+      // trialRows 是整个文件共享的：上一条用例把这个游客的试看用完了，这里清掉重来
+      db.trialRows.delete(`${G}:room_1`);
+      db.q1.mockImplementation(async (sql: string, params: unknown[] = []) =>
+        String(sql).includes("watched_seconds")
+          ? { watched_seconds: db.trialRows.get(`${params[0]}:${params[1]}`) ?? 0 }
+          : null,
+      );
+    });
+
+    it("进房签发凭据（guestEntry）：新游客拿到凭据；试看越少凭据寿命越短；用完了不给", async () => {
+      const s = svc();
+      // 一点都没看过：剩余 180 秒 + 15 秒余量 > 90 秒上限 → 取 90 秒
+      expect(await s.guestEntry(G, "room_1")).toEqual({ playSid: "sid_new" });
+      expect(play.issue.mock.calls[0][0]).toEqual({ subject: G, roomId: "room_1", ttlMs: 90_000 });
+
+      // 看过 120 秒：剩余 60 秒 → 凭据只活 75 秒
+      db.trialRows.set(`${G}:room_1`, 120);
+      await s.guestEntry(G, "room_1");
+      expect(play.issue.mock.calls.at(-1)![0].ttlMs).toBe(60_000 + 15_000);
+
+      // 用完了：不给凭据，告诉前端是试看到期（不是黑屏）
+      db.trialRows.set(`${G}:room_1`, 180);
+      play.issue.mockClear();
+      expect(await s.guestEntry(G, "room_1")).toEqual({ reason: "trial_expired" });
+      expect(play.issue).not.toHaveBeenCalled();
+    });
+
+    it("游客心跳：免费房按签名身份累计试看，不查会员、不可能是房主", async () => {
+      const s = svc();
+      const first = await s.heartbeat("room_1", G);
+      expect(first).toEqual(WITH_SID("trial", { remainingSeconds: 170 }));
+      expect(db.trialRows.get(`${G}:room_1`)).toBe(10);
+      // 累计键是带 g: 前缀的签名身份，不会和用户 ID 撞（用户 ID 前缀是 u:）
+      expect(db.conn.execute.mock.calls[0][1][0]).toBe(G);
+      // 会员查询（memberships）只对登录用户做
+      expect(db.q1).not.toHaveBeenCalled();
+    });
+
+    it("游客试看是粘性的：心跳到 402 之后，重进（guestEntry）也拿不到凭据", async () => {
+      const s = svc();
+      db.trialRows.set(`${G}:room_1`, 170);
+      const e = await s.heartbeat("room_1", G, "sid_guest").catch((err) => err);
+      expect(e.getStatus()).toBe(402);
+      expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "trial_expired" } });
+      expect(play.revoke).toHaveBeenCalledWith("sid_guest");
+      expect(await s.guestEntry(G, "room_1")).toEqual({ reason: "trial_expired" });
+    });
+
+    it("付费房：游客没有钱包 → 不给凭据 / 心跳 402 insufficient_balance，不产生扣费与试看累计", async () => {
+      roomStore.getRoom.mockResolvedValue({
+        id: "room_1",
+        ownerId: "u_owner",
+        isPaid: true,
+        pricePerMinCoins: 5,
+      });
+      expect(await svc().guestEntry(G, "room_1")).toEqual({ reason: "insufficient_balance" });
+      const e = await svc().heartbeat("room_1", G, "sid_guest").catch((err) => err);
+      expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "insufficient_balance" } });
+      expect(play.revoke).toHaveBeenCalledWith("sid_guest");
+      expect(wallet.transferCoins).not.toHaveBeenCalled();
+      expect(redisMock.incrby).not.toHaveBeenCalled();
+      expect(db.conn.execute).not.toHaveBeenCalled();
+    });
+
+    it("密码房：游客同样必须带着验过密码的那个会话来续期", async () => {
+      roomStore.getRoom.mockResolvedValue({ id: "room_1", ownerId: "u_owner", passwordHash: "hashed" });
+      play.get.mockResolvedValueOnce({ subject: "u:someone_else", roomId: "room_1" });
+      const e = await svc().heartbeat("room_1", G, "sid_fake").catch((err) => err);
+      expect((e as HttpException).getResponse()).toBe("需要密码");
+      play.get.mockResolvedValueOnce({ subject: G, roomId: "room_1" });
+      play.renew.mockResolvedValueOnce(true);
+      expect(await svc().heartbeat("room_1", G, "sid_mine")).toMatchObject({ mode: "trial", playSid: "sid_mine" });
+    });
   });
 });
 

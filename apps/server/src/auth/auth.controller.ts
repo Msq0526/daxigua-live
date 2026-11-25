@@ -10,6 +10,7 @@ import {
 } from "@nestjs/common";
 import type { Request, Response } from "express";
 import { config } from "../config/config";
+import { ensureGuestId } from "../common/guest-identity";
 import { resolveAdmin } from "../common/admin";
 import { BizException } from "../common/errors";
 import { ErrorCode } from "@starlive/shared";
@@ -133,17 +134,10 @@ export class AuthController {
     return { ok: true, token: r.token };
   }
 
+  /** 游客身份：签名 ID 写入 HttpOnly Cookie（已有有效身份则沿用；新签按 IP 限频——游客换身份只能走这里） */
   @Post("guest")
-  async guest(@Res({ passthrough: true }) res: Response) {
-    const { guestId } = await this.auth.guest();
-    res.cookie(config.viewerCookie, guestId, {
-      httpOnly: true,
-      maxAge: config.sessionTtl * 1000,
-      sameSite: config.cookieSameSite,
-      secure: config.cookieSecure || config.appBaseUrl.startsWith("https"),
-      path: "/",
-    });
-    return { guestId };
+  async guest(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    return { guestId: await ensureGuestId(req, res) };
   }
 
   @Get("oauth-status")

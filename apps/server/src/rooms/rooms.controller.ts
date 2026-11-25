@@ -12,6 +12,7 @@ import {
 } from "@nestjs/common";
 import type { Response } from "express";
 import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guards";
+import { ensureGuestId } from "../common/guest-identity";
 import { BizException } from "../common/errors";
 import { ErrorCode } from "@starlive/shared";
 import { RoomsService } from "./rooms.service";
@@ -98,12 +99,19 @@ export class RoomsController {
 
   @Get("get")
   @UseGuards(OptionalAuthGuard)
-  get(
+  async get(
     @Req() req: AuthedRequest,
+    @Res({ passthrough: true }) res: Response,
     @Query("roomId") roomId: string,
     @Query("password") password?: string,
   ) {
-    return this.rooms.get(roomId, { userId: req.user?.sub }, password);
+    // 游客身份以服务端签发的签名 Cookie 为准（请求体 / 本地存储里的 guestId 不采信）。
+    // 签发被限频（禁了 Cookie 的浏览器每个请求都会被当成新游客）时不让进房失败：
+    // 房间照常返回，只是没有播放凭据（前端弹付费墙引导登录）。
+    const guestId = req.user?.sub
+      ? undefined
+      : await ensureGuestId(req, res).catch(() => undefined);
+    return this.rooms.get(roomId, { userId: req.user?.sub, guestId }, password);
   }
 
   @Get("list")
@@ -190,15 +198,14 @@ export class RoomsController {
 
   @Post(":roomId/heartbeat")
   @UseGuards(OptionalAuthGuard)
-  heartbeat(
+  async heartbeat(
     @Req() req: AuthedRequest,
     @Param("roomId") roomId: string,
-    @Body() body: { guestId?: string },
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.rooms.heartbeat(roomId, {
-      userId: req.user?.sub,
-      guestId: body.guestId,
-    });
+    // 在线心跳的游客身份同样只认签名 Cookie（房管按这个身份禁言游客）
+    const guestId = req.user?.sub ? undefined : await ensureGuestId(req, res);
+    return this.rooms.heartbeat(roomId, { userId: req.user?.sub, guestId });
   }
 
   @Get("viewers")

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  BackHandler,
   FlatList,
   Image,
   KeyboardAvoidingView,
@@ -29,14 +30,20 @@ import {
   type GiftDef,
   type LotteryInfo,
   type LotteryStatus,
-  type MicInfo,
   type RedpacketItem,
+  type RoomDetail,
   type RoomEntryMessage,
-  type RoomListItem,
   type VipStatus,
   type WatchDenyReason,
 } from "../api/client";
-import { absoluteUrl, normalizeMediaUrl, normalizeWhep, SOCKET_BASE } from "../config";
+import {
+  absoluteUrl,
+  normalizeMediaUrl,
+  normalizeStreamUrl,
+  normalizeWhep,
+  socketBase,
+  withPlayToken,
+} from "../config";
 import { useAuth } from "../auth/AuthContext";
 import {
   Animated,
@@ -46,12 +53,14 @@ import {
   ViewStyle,
 } from "react-native";
 import WhepPlayer from "../components/WhepPlayer";
-import { startWhipPublish, type WhipPublisherHandle } from "../webrtc/whip-publish";
+import MicBoard from "../components/MicBoard";
+import PvBoard from "../components/PvBoard";
+import { useWhipPublish } from "../hooks/useWhipPublish";
+import { useMic, usePvCall } from "../hooks/useRoomInteractions";
 import GiftFxOverlay, { type GiftFxItem } from "../components/GiftFxOverlay";
 import { giftEmoji, giftTier } from "../lib/gift-emoji";
 import PaywallOverlay from "../components/PaywallOverlay";
 import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../utils/watch-access";
-import { pvApi, type PvCallView } from "../api/client";
 
 interface Props {
   roomId: string;
@@ -94,19 +103,19 @@ function entryStyles(tier: EntryEffectTier | undefined): {
 export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const { user } = useAuth();
   const isSuperAdmin = !!user?.isSuperAdmin;
-  const [room, setRoom] = useState<RoomListItem | null>(null);
+  const [room, setRoom] = useState<RoomDetail | null>(null);
   const [giftFx, setGiftFx] = useState<GiftFxItem | null>(null);
-  // ── 1v1 私密视频通话状态 ──
-  const [pvView, setPvView] = useState<PvCallView | null>(null);
-  const [pvPickerOpen, setPvPickerOpen] = useState(false);
-  const [pvBusy, setPvBusy] = useState(false);
-  const [pvErr, setPvErr] = useState("");
-  const pvPubRef = useRef<WhipPublisherHandle | null>(null);
+  /**
+   * 播放凭据：进房时服务端签发（room.playSid），观看心跳每次续期；
+   * 心跳返回了不同的凭据（旧会话失效后新签的）时以心跳的为准。拉流地址不带它会被流服务器拒绝。
+   */
+  const [heartSid, setHeartSid] = useState<string | undefined>();
+  const playSid = heartSid ?? room?.playSid;
+  const playSidRef = useRef<string | undefined>(undefined);
+  playSidRef.current = playSid;
   const [messages, setMessages] = useState<DanmakuItem[]>([]);
   const [gifts, setGifts] = useState<GiftDef[]>([]);
   const [coins, setCoins] = useState<number | null>(null);
-  const [mic, setMic] = useState<MicInfo | null>(null);
-  const [micBusy, setMicBusy] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [transport, setTransport] = useState<"webrtc" | "hls" | "">("");
@@ -165,19 +174,18 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
 
   const load = useCallback(async () => {
     try {
-      const [r, history, g, w, m, v] = await Promise.all([
+      const [r, history, g, w, v] = await Promise.all([
         roomApi.get(roomId),
         danmakuApi.recent(roomId).catch(() => []),
         giftApi.list().catch(() => []),
         walletApi.balance().catch(() => null),
-        micApi.list(roomId).catch(() => null),
         vipApi.status().catch(() => null), // VIP 接口未就绪时容错不崩
       ]);
       setRoom(r);
+      setHeartSid(undefined);
       setMessages(history);
       setGifts(g);
       if (w) setCoins(w.coins);
-      setMic(m);
       if (v) setVip(v);
     } catch (e) {
       setError((e as Error).message);
@@ -191,102 +199,45 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     void load();
 
   }, [load]);
-  // ── 1v1 私密通话：视图轮询（进房/变化时刷新；normal 房才拉） ──
+  // ── 连麦 / 1v1 私密通话：只在平台开播房里有（推拉流导入的观看房仅可观看） ──
   const isNormalRoom = room?.roomType !== "redirect";
+  const mic = useMic(roomId, isNormalRoom);
+  const pv = usePvCall(roomId, isNormalRoom);
+
+  /**
+   * 连麦申请被同意后，把自己的摄像头推到麦位。推流地址带申请人的推流令牌（mic/publish 下发）——
+   * 麦位路径名对全房间公开，没有令牌谁都能往这个麦位推自己的画面。
+   */
+  const micActiveId = mic.info?.myApplication?.status === "active" ? mic.info.myApplication.id : undefined;
+  const [micWhip, setMicWhip] = useState<string | undefined>();
   useEffect(() => {
-    if (!isNormalRoom) { setPvView(null); return; }
+    setMicWhip(undefined);
+    if (!micActiveId) return;
     let cancelled = false;
-    const pull = () => {
-      void pvApi
-        .list(roomId)
-        .then((r) => {
-          if (!cancelled) setPvView(r);
-        })
-        .catch(() => undefined);
-    };
-    pull();
-    const t = setInterval(pull, 5000);
+    micApi
+      .publish()
+      .then((p) => {
+        if (!cancelled) setMicWhip(normalizeStreamUrl(p.whipUrl));
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
-      clearInterval(t);
     };
-  }, [isNormalRoom, roomId]);
+  }, [micActiveId]);
+  const micPubError = useWhipPublish(micWhip);
 
-  const pvStop = () => {
-    pvPubRef.current?.stop();
-    pvPubRef.current = null;
-  };
-
-  const pvEnd = async () => {
-    const callId = pvView?.myCall?.callId ?? pvView?.ownerView?.active?.id;
-    if (!callId) return;
-    setPvBusy(true);
-    try {
-      await pvApi.end(callId);
-      pvStop();
-      await load();
-    } catch (e) {
-      setPvErr((e as Error).message);
-    } finally {
-      setPvBusy(false);
-    }
-  };
-
-  const pvApprove = async (callId: string, ok: boolean) => {
-    setPvBusy(true);
-    try {
-      await pvApi[ok ? "approve" : "reject"](callId);
-      await load();
-    } catch (e) {
-      setPvErr((e as Error).message);
-    } finally {
-      setPvBusy(false);
-    }
-  };
-
-  const pvApply = async (packageIndex: number) => {
-    setPvBusy(true);
-    setPvErr("");
-    try {
-      await pvApi.apply(roomId, packageIndex, user?.username ?? user?.id);
-      // 申请成功：刷新通话视图（myCall 出现为 pending）。此处【不】推流——
-      // 服务端鉴权钩子只放行 active 通话的推流，pending 阶段推流必被拒；
-      // 主播接通后 status 变 active，由下方 effect 自动启动摄像头推流。
-      await pvApi.list(roomId).then(setPvView);
-    } catch (e) {
-      setPvErr((e as Error).message);
-    } finally {
-      setPvBusy(false);
-      setPvPickerOpen(false);
-    }
-  };
-
-  // 发起者摄像头推流：仅在本人通话 active 期间启动；挂断/到期/被拒/离开页面即停止并释放
-  const pvMyId = pvView?.myCall?.callId;
-  const pvMyStatus = pvView?.myCall?.status;
-  useEffect(() => {
-    if (pvMyStatus !== "active") {
-      pvStop();
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const pub = await pvApi.publish();
-        if (cancelled) return;
-        // WHIP 地址是 8889 端口（WebRTC），模拟器/局域网用 normalizeWhep 同款映射
-        pvPubRef.current = await startWhipPublish(normalizeWhep(pub.whipUrl) ?? pub.whipUrl);
-      } catch (e) {
-        if (!cancelled) setPvErr((e as Error).message);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      pvStop();
-    };
-    // pvStop 只读写 ref，引用稳定，无需进依赖
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pvMyId, pvMyStatus]);
+  /**
+   * 私密通话里我这一路的推流：发起者推 pv_<id>，主播推 pvo_<id>（双向通话，对方看这一路）。
+   * 地址在接通后才下发，已带推流令牌；挂断 / 离开页面即停。
+   */
+  const pvMyWhip = pv.view?.isOwner
+    ? pv.view.ownerView?.active
+      ? normalizeStreamUrl(pv.view.ownerView.active.ownerWhipUrl)
+      : undefined
+    : pv.view?.myCall?.status === "active"
+      ? normalizeStreamUrl(pv.view.myCall.whipUrl)
+      : undefined;
+  const pvPubError = useWhipPublish(pvMyWhip);
 
   // ── 按需转推（redirect 房的 flv/直链源）：App 播放器只支持 HLS，
   // 打开房间时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
@@ -314,6 +265,23 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       cancelled = true;
     };
   }, [room?.id, room?.roomType, isFlvRoom, roomId]);
+
+  // socket 事件回调里要调「最新的」刷新函数：放 ref，避免把处理函数绑进重连 effect 的依赖
+  const micRefreshRef = useRef(mic.refresh);
+  micRefreshRef.current = mic.refresh;
+  const pvRefreshRef = useRef(pv.refresh);
+  pvRefreshRef.current = pv.refresh;
+
+  // 安卓返回键：退出直播间（否则按返回键直接退出整个 App）
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      onBackRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
 
   /** 红包列表刷新（web 同款：初始拉一次 + redpacket.created/claimed ws 事件驱动） */
   const loadRedpackets = useCallback(() => {
@@ -378,7 +346,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       if (stopped || inFlight || paywallRef.current) return;
       inFlight = true;
       try {
-        const hb = await watchHeartbeat(roomId);
+        // 带上当前凭据：服务端据此续期（同一 sid 原样返回）；密码房只给验过密码的那个会话续期
+        const hb = await watchHeartbeat(roomId, playSidRef.current);
         if (stopped) return;
         if (hb.code === 402) {
           paywallRef.current = hb.reason;
@@ -392,6 +361,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         }
         paywallRef.current = null;
         setPaywall(null);
+        // 服务端给了新的播放凭据（旧会话已失效）：换上，播放地址随之更新
+        if (hb.playSid && hb.playSid !== playSidRef.current) setHeartSid(hb.playSid);
         if (hb.mode === "owner") {
           setTrialLeft(null);
           return;
@@ -433,7 +404,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     (async () => {
       const token = await loadToken();
       if (cancelled) return;
-      socket = io(SOCKET_BASE, {
+      socket = io(socketBase(), {
         auth: token ? { token } : {},
         transports: ["websocket"],
         reconnection: true,
@@ -487,16 +458,12 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           }, dur);
         },
       );
-      socket.on("mic.updated", () => {
-        void micApi.list(roomId).then(setMic).catch(() => undefined);
+      // 麦位 / 通话有变化：立即重拉（经 ref 调「最新的」刷新函数，不把处理函数绑进重连 effect 的依赖）
+      socket.on("mic.updated", (m: { roomId?: string }) => {
+        if (!m?.roomId || m.roomId === roomId) micRefreshRef.current();
       });
-      socket.on("pv.updated", () => {
-        if (room?.roomType !== "redirect") {
-          void pvApi
-            .list(roomId)
-            .then(setPvView)
-            .catch(() => undefined);
-        }
+      socket.on("pv.updated", (m: { roomId?: string }) => {
+        if (!m?.roomId || m.roomId === roomId) pvRefreshRef.current();
       });
       // 红包/抽奖事件驱动刷新（与 Web Room.tsx 同一套事件）
       socket.on("redpacket.created", (p: { roomId?: string }) => {
@@ -598,39 +565,6 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     } catch (e) {
       setError((e as Error).message);
       setText(content);
-    }
-  };
-
-  const micApply = async () => {
-    setMicBusy(true);
-    setError("");
-    try {
-      await micApi.apply(roomId);
-      const m = await micApi.list(roomId).catch(() => null);
-      setMic(m);
-      const w = await walletApi.balance().catch(() => null);
-      if (w) setCoins(w.coins);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setMicBusy(false);
-    }
-  };
-
-  const micEnd = async (applicationId: string) => {
-    setMicBusy(true);
-    try {
-      await micApi.end(applicationId);
-      const [m, w] = await Promise.all([
-        micApi.list(roomId).catch(() => null),
-        walletApi.balance().catch(() => null),
-      ]);
-      setMic(m);
-      if (w) setCoins(w.coins);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setMicBusy(false);
     }
   };
 
@@ -858,11 +792,19 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
               // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS：
               // 外部转码源 WHEP 冷路径首次必失败（白等 1.5s+ 试错）才回落，与 Web 端一致直接 HLS 起播
               // flv 房：走按需转推的平台 HLS 输出（odUrl）；HLS 源直接透传
-              whepUrl={room.roomType === "redirect" ? undefined : normalizeWhep(room.whepUrl)}
-              hlsUrl={
-                isFlvRoom && odUrl ? normalizeMediaUrl(odUrl) : normalizeMediaUrl(room.playbackUrl)
+              // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙）；第三方直链原样
+              whepUrl={
+                room.roomType === "redirect"
+                  ? undefined
+                  : withPlayToken(normalizeWhep(room.whepUrl), playSid)
               }
+              hlsUrl={withPlayToken(
+                normalizeMediaUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl),
+                playSid,
+              )}
               live={room.status === "active"}
+              // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙
+              blocked={paywall !== null}
               onTransport={setTransport}
             />
           )}
@@ -953,6 +895,15 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
                   </View>
                 );
               }
+              if (m.entry) {
+                // 普通进场（无特效档位）：灰字「昵称 进入直播间」。此前落到普通弹幕分支，显示成「昵称：」后面空着
+                return (
+                  <Text key={m.id} style={styles.msgEntry} numberOfLines={1}>
+                    {m.levelBadge ? `${m.levelBadge} ` : ""}
+                    {m.name} 进入直播间
+                  </Text>
+                );
+              }
               return (
                 <Text key={m.id} style={styles.msg}>
                   <Text style={styles.msgName}>{m.name}：</Text>
@@ -963,116 +914,27 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           )}
         </View>
 
-        {/* 付费连麦：麦位 + 申请/下麦（观看房隐藏） */}
-        {!viewOnly && mic?.enabled ? (
-          <View style={styles.micCard}>
-            <Text style={styles.micTitle}>🎙️ 连麦 · {mic.priceCoins} 币 / 次</Text>
-            <View style={styles.micSeats}>
-              {Array.from({ length: mic.maxSeats }, (_, i) => i + 1).map((n) => {
-                const seat = mic.activeSeats.find((x) => x.seatNo === n);
-                const mine = seat && mic.myApplication && seat.id === mic.myApplication.id;
-                return (
-                  <View
-                    key={n}
-                    style={[
-                      styles.micSeat,
-                      seat ? (mine ? styles.micSeatMine : styles.micSeatTaken) : null,
-                    ]}
-                  >
-                    <Text style={{ fontSize: 16 }}>{seat ? "🎤" : "＋"}</Text>
-                    <Text style={styles.micSeatName} numberOfLines={1}>
-                      {seat ? seat.userName : `麦位 ${n}`}
-                    </Text>
-                  </View>
-                );
-              })}
-            </View>
-
-            {mic.myApplication ? (
-              <View style={styles.micRow}>
-                <Text style={styles.micStatus}>
-                  {mic.myApplication.status === "pending"
-                    ? `已付 ${mic.myApplication.priceCoins} 币，等待房主同意…`
-                    : `你正在 ${mic.myApplication.seatNo} 号麦位`}
-                </Text>
-                <Pressable
-                  style={styles.micBtnGhost}
-                  disabled={micBusy}
-                  onPress={() => void micEnd(mic.myApplication!.id)}
-                >
-                  <Text style={styles.micBtnGhostText}>
-                    {mic.myApplication.status === "pending" ? "取消退款" : "下麦"}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : mic.isOwner ? (
-              <Text style={styles.micStatus}>你是主播，麦位由观众付费申请</Text>
-            ) : (
-              <Pressable style={styles.micBtn} disabled={micBusy} onPress={() => void micApply()}>
-                <Text style={styles.micBtnText}>
-                  {micBusy ? "处理中…" : `申请连麦（${mic.priceCoins} 币）`}
-                </Text>
-              </Pressable>
-            )}
-          </View>
+        {/* 连麦：麦位画面 + 申请/下麦（房主：审批）；观看房没有 */}
+        {!viewOnly ? (
+          <MicBoard
+            mic={mic.info}
+            playSid={playSid}
+            showVideo={paywall === null}
+            busy={mic.busy}
+            error={mic.error}
+            publishError={micPubError}
+            role={isOwner ? "owner" : "viewer"}
+            onApply={mic.apply}
+            onEnd={mic.end}
+            onApprove={(id) => mic.approve(id, true)}
+            onReject={(id) => mic.approve(id, false)}
+          />
         ) : null}
 
-        {/* ── 1v1 私密视频通话（normal 房；仅发起者与主播有 UI） ── */}
-        {isNormalRoom && (pvView?.pvAvailable || pvView?.myCall) ? (
-          <View style={{ backgroundColor: "rgba(127,127,127,0.08)", borderRadius: 12, padding: 12, marginBottom: 12 }}>
-            <Text style={{ color: "#fff", fontWeight: "700", marginBottom: 6 }}>📞 私密视频通话（仅你和对方可见）</Text>
-            {pvErr ? <Text style={{ color: "#ff6b6b", marginBottom: 6 }}>{pvErr}</Text> : null}
-
-            {/* 主播：审批队列 + 私密画面 */}
-            {pvView.isOwner ? (
-              <View>
-                {pvView.ownerView?.pending.map((p) => (
-                  <View key={p.id} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                    <Text style={{ color: "#ddd" }}>{p.userName} 申请私密通话</Text>
-                    <View style={{ flexDirection: "row", gap: 8 }}>
-                      <Pressable style={[styles.micBtn, { paddingVertical: 4, paddingHorizontal: 12, opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvApprove(p.id, true)}>
-                        <Text style={styles.micBtnText}>接通</Text>
-                      </Pressable>
-                      <Pressable style={[styles.micBtn, { paddingVertical: 4, paddingHorizontal: 12, backgroundColor: "#ef4444", opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvApprove(p.id, false)}>
-                        <Text style={styles.micBtnText}>拒绝</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ))}
-                {pvView.ownerView?.active?.whepUrl ? (
-                  <View>
-                    <Text style={{ color: "#ddd", marginBottom: 4 }}>与 {pvView.ownerView!.active!.userName} 私密通话中（仅双方可见）</Text>
-                    <WhepPlayer whepUrl={pvView.ownerView!.active!.whepUrl} hlsUrl="" live />
-                  </View>
-                ) : (
-                  pvView.ownerView!.pending.length === 0 ? (
-                    <Text style={{ color: "#888" }}>暂无私密通话申请</Text>
-                  ) : null
-                )}
-              </View>
-            ) : (
-              /* 发起者视角 */
-              <View>
-                {pvView.myCall ? (
-                  <View>
-                    <Text style={{ color: "#ddd", marginBottom: 8 }}>
-                      {pvView.myCall.status === "active"
-                        ? `通话中（${pvView.myCall.minutes} 分钟档）· 到期自动挂断`
-                        : "等待主播接通…（取消全额退款）"}
-                    </Text>
-                    <Pressable style={[styles.micBtn, { opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => void pvEnd()}>
-                      <Text style={styles.micBtnText}>{pvView.myCall.status === "active" ? "挂断" : "取消申请"}</Text>
-                    </Pressable>
-                  </View>
-                ) : (
-                  <Pressable style={[styles.micBtn, { opacity: pvBusy ? 0.6 : 1 }]} disabled={pvBusy} onPress={() => setPvPickerOpen(true)}>
-                    <Text style={styles.micBtnText}>发起私密视频通话</Text>
-                  </Pressable>
-                )}
-              </View>
-            )}
-          </View>
-        ) : null}
+        {/* 1v1 私密视频通话（双向：双方都推自己这一路、都看对方那一路；仅当事人有界面）。
+            通话是单独付费的服务、凭据也是通话级的，不受房间试看 / 付费墙影响——
+            此前房间试看到期时会把它一起藏掉，付了钱的发起方反而看不到对方（真机实测） */}
+        {isNormalRoom ? <PvBoard pv={pv} publishError={pvPubError} /> : null}
 
         {/* 礼物区（redirect 观看房开放礼物打赏；admin 不送礼物） */}
         {!isSuperAdmin && gifts.length > 0 ? (
@@ -1257,27 +1119,6 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
             <Text style={[styles.rpToastText, !rpToast.ok && styles.rpToastErr]}>{rpToast.text}</Text>
           </View>
         ) : null}
-        {/* 1v1 私密通话：档位选择弹窗 */}
-        {pvPickerOpen ? (
-          <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.6)", alignItems: "center", justifyContent: "center", zIndex: 999 }}>
-            <View style={{ backgroundColor: "#1c1c1e", borderRadius: 16, padding: 18, width: "82%" }}>
-              <Text style={{ color: "#fff", fontWeight: "800", fontSize: 15, marginBottom: 12 }}>选择私密通话时长</Text>
-              {(pvView?.packages ?? []).map((p, i) => (
-                <Pressable
-                  key={i}
-                  onPress={() => void pvApply(i)}
-                  disabled={pvBusy}
-                  style={{ flexDirection: "row", justifyContent: "space-between", padding: 12, borderRadius: 10, borderWidth: 1, borderColor: "rgba(127,127,127,0.35)", marginBottom: 8 }}>
-                  <Text style={{ color: "#fff", fontWeight: "700" }}>{p.minutes} 分钟</Text>
-                  <Text style={{ color: "#3b82f6", fontWeight: "800" }}>{p.coins} 币</Text>
-                </Pressable>
-              ))}
-              <Pressable onPress={() => setPvPickerOpen(false)} style={{ alignItems: "center", padding: 8 }}>
-                <Text style={{ color: "#888" }}>取消</Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
       </ScrollView>
 
       {/* tier3 进场横幅：顶部 slide-down，3s 后移除 */}
@@ -1340,6 +1181,7 @@ const styles = StyleSheet.create({
   empty: { color: "#475569", fontSize: 12 },
   msg: { color: "#cbd5e1", fontSize: 13, marginBottom: 4 },
   msgName: { color: "#60a5fa" },
+  msgEntry: { color: "#64748b", fontSize: 12, marginBottom: 4 },
   /* 进场特效：字幕条（tier1 银 / tier2·3 金） */
   entryBar: {
     alignSelf: "flex-start",

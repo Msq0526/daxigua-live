@@ -6,8 +6,10 @@ import {
   saveLastAccount,
   saveToken,
   saveUser,
+  setUnauthorizedHandler,
   type UserProfile,
 } from "../api/client";
+import { loadServerUrl, serverConfigured } from "../config";
 
 interface AuthState {
   ready: boolean;
@@ -17,6 +19,10 @@ interface AuthState {
    * 开播入口用 user + permReady 双重判断，避免冷启动瞬间放行无权限用户。
    */
   permReady: boolean;
+  /** 是否已经知道服务器地址；false 时首屏是「服务器设置」（没地址任何请求都不该发） */
+  serverReady: boolean;
+  /** 「服务器设置」保存后调用：重新判断地址，并按新服务器重新校验登录态 */
+  recheckServer: () => Promise<void>;
   login: (account: string, password: string) => Promise<void>;
   register: (
     username: string,
@@ -32,32 +38,52 @@ const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
+  const [serverReady, setServerReady] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   // 冷启动：缓存 user 先渲染，但权限未向服务端核实前不放行开播入口
   const [permReady, setPermReady] = useState(false);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const [token, cached] = await Promise.all([loadToken(), loadUser()]);
-        if (token) {
-          setUser(cached);
-          // 后台校验一次 token 是否还有效（顺带拉取 permissions）
-          try {
-            const r = await authApi.me();
-            setUser(r.user);
-            await saveUser(r.user);
-          } catch {
-            await saveToken(null);
+  /** 读服务器地址 + 校验本地登录态；启动时与「服务器设置」保存后各跑一次 */
+  const bootstrap = useCallback(async () => {
+    try {
+      // 先读「服务器设置」里保存的地址：后面的请求都要打到那里，而不是打包时的默认地址
+      await loadServerUrl();
+      setServerReady(serverConfigured());
+      const [token, cached] = await Promise.all([loadToken(), loadUser()]);
+      if (token) {
+        setUser(cached);
+        // 后台校验一次 token 是否还有效（顺带拉取 permissions）
+        try {
+          const r = await authApi.me();
+          setUser(r.user);
+          await saveUser(r.user);
+        } catch {
+          // 令牌失效（401）已由接口层的全局处理清掉令牌 → 回登录页；
+          // 网络错误 / 超时不清令牌、保留缓存资料——不能因为启动时断一下网就把人登出
+          if (!(await loadToken())) {
             await saveUser(null);
             setUser(null);
           }
         }
-      } finally {
-        setPermReady(true);
-        setReady(true);
       }
-    })();
+    } finally {
+      setPermReady(true);
+      setReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // 运行中任意请求返回 401（改密 / 被封禁 / 令牌过期）：接口层已清掉令牌，这里同步界面状态
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      void saveUser(null);
+      setPermReady(true);
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   const login = useCallback(async (account: string, password: string) => {
@@ -114,8 +140,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ ready, user, permReady, login, register, logout, refresh }),
-    [ready, user, permReady, login, register, logout, refresh],
+    () => ({ ready, user, permReady, serverReady, recheckServer: bootstrap, login, register, logout, refresh }),
+    [ready, user, permReady, serverReady, bootstrap, login, register, logout, refresh],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -181,6 +181,13 @@ export interface WatchHeartbeat {
   mode: "owner" | "vip" | "trial" | "paid";
   /** 仅 trial：本次心跳后的剩余试看秒数 */
   remainingSeconds?: number;
+  /** 已累计观看秒数（试看计时持久化在服务端，退出重进不重置） */
+  watchedSeconds?: number;
+  /**
+   * 播放凭据（播放会话 ID）：拉流地址带上 ?tok=<playSid> 才能看。
+   * 每次心跳续期；试看到期 / 余额不足时服务端直接吊销（不再下发），流随即中断。
+   */
+  playSid?: string;
 }
 
 export interface SystemFeatures {

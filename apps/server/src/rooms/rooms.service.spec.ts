@@ -103,7 +103,7 @@ describe("RoomsService.followingList（MySQL：批量取用户 + 每主播最近
     db.state.follows = {};
     db.state.users = [];
     db.state.rooms = [];
-    svc = new RoomsService({} as StreamService);
+    svc = new RoomsService({} as StreamService, {} as never, {} as never);
   });
 
   it("无关注时返回空，且不查用户/房间", async () => {

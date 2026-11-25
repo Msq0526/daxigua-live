@@ -5,6 +5,8 @@ import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
 import { q1 } from "../common/mysql";
+import { callPlaySession, revokeCallPlaySession, withPlayToken } from "../common/play-session";
+import { pvPublishToken, withPublishToken } from "../common/publish-token";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
@@ -19,7 +21,7 @@ import {
   setPrivateCallStatus,
   type PrivateCall,
 } from "./pv-store";
-import { buildPvWhipUrl, buildPvWhepUrl, pvStreamKey } from "./pv-stream";
+import { buildPvPlaybackUrl, buildPvWhepUrl, buildPvWhipUrl, pvOwnerStreamKey, pvStreamKey } from "./pv-stream";
 
 /** 通话档位（后台可改可增删；minutes=通话分钟数，coins=整档价格） */
 export interface PvPackage {
@@ -27,33 +29,60 @@ export interface PvPackage {
   coins: number;
 }
 
-/** 通话地址（仅下发给双方与管理后台；不进任何房间广播） */
-export interface PvStreamUrls {
-  streamKey: string;
-  whipUrl?: string;
-  whepUrl?: string;
-  playbackUrl: string;
-}
-
-/** pending 申请最长等待：超时自动取消 + 全额退款（防主播长期不审批导致资金挂起） */
+/** pending 申请最长等待：超时自动取消 + 全额退回（防主播长期不审批导致资金挂起） */
 const PENDING_TTL_MS = 15 * 60_000;
-//（该常量在下方使用）
+
+/**
+ * 通话进行中，房间停播 / 被封禁 / 被删除持续超过这个时长才自动挂断并结算：
+ * 主播App关播、OBS 断线都会让房间离线——留出重连时间，不让推流抖一下就掐断一通付费通话。
+ */
+const ROOM_OFFLINE_GRACE_MS = 60_000;
 
 /** 下发给客户端的通话对象：不含资金托管的内部字段（escrowed / ownerId） */
 type PrivateCallView = Omit<PrivateCall, "escrowed" | "ownerId">;
 
-function withUrls(c: PrivateCall): PrivateCallView & PvStreamUrls & { callId: string } {
-  const sk = pvStreamKey(c.id);
-  const { escrowed: _escrowed, ownerId: _ownerId, ...rest } = c;
+/**
+ * 一路流的地址：
+ * - whepUrl / playbackUrl：看这路流（带播放凭据 ?tok=<通话级播放会话>，通话结束即作废）
+ * - whipUrl：往这路流推（带推流令牌 ?tok=<publish token>，只有该推流的一方拿得到）
+ */
+interface PvStreamUrls {
+  streamKey: string;
+  whipUrl: string;
+  whepUrl?: string;
+  playbackUrl: string;
+}
+
+function withTok(url: string | undefined, tok: string): string | undefined {
+  return url ? withPlayToken(url, tok) : undefined;
+}
+
+/** 发起者这一侧的流（pv_<callId>）：发起者推、主播看 */
+function callerStream(call: PrivateCall, tok: string): PvStreamUrls {
+  const sk = pvStreamKey(call.id);
   return {
-    ...rest,
-    // callId 别名：双端发起者侧按 callId 取值（挂断/取消），与 id 等价
-    callId: c.id,
     streamKey: sk,
-    whipUrl: buildPvWhipUrl(sk),
-    whepUrl: buildPvWhepUrl(sk),
-    playbackUrl: `/hls/${sk}/index.m3u8`,
+    whipUrl: withPublishToken(buildPvWhipUrl(sk), pvPublishToken(sk)),
+    whepUrl: withTok(buildPvWhepUrl(sk), tok),
+    playbackUrl: withTok(buildPvPlaybackUrl(sk), tok) ?? buildPvPlaybackUrl(sk),
   };
+}
+
+/** 主播这一侧的流（pvo_<callId>）：主播推、发起者看 */
+function ownerStream(call: PrivateCall, tok: string): PvStreamUrls {
+  const sk = pvOwnerStreamKey(call.id);
+  return {
+    streamKey: sk,
+    whipUrl: withPublishToken(buildPvWhipUrl(sk), pvPublishToken(sk)),
+    whepUrl: withTok(buildPvWhepUrl(sk), tok),
+    playbackUrl: withTok(buildPvPlaybackUrl(sk), tok) ?? buildPvPlaybackUrl(sk),
+  };
+}
+
+function baseView(c: PrivateCall): PrivateCallView & { callId: string } {
+  const { escrowed: _escrowed, ownerId: _ownerId, ...rest } = c;
+  // callId 别名：双端发起者侧按 callId 取值（挂断/取消），与 id 等价
+  return { ...rest, callId: c.id };
 }
 
 function pvMessage(call: PrivateCall): PrivateCallMessage {
@@ -67,6 +96,15 @@ function pvMessage(call: PrivateCall): PrivateCallMessage {
     expiresAt: call.expiresAt,
     ts: Date.now(),
   };
+}
+
+/** 通话级播放凭据：双方共用，只允许看这路通话的两条流；寿命跟随通话剩余时间 */
+async function playTokenOf(call: PrivateCall): Promise<string> {
+  const ttl =
+    call.status === "active" && call.expiresAt
+      ? Math.max(call.expiresAt - Date.now(), 30_000) + 60_000
+      : PENDING_TTL_MS;
+  return callPlaySession(call.id, ttl);
 }
 
 /** 资金操作失败统一转成业务错误：通话 / 申请状态未变，可重试；底层原因记日志便于排查 */
@@ -138,10 +176,28 @@ async function settleOrThrow(call: PrivateCall): Promise<void> {
   }
 }
 
+async function requireCall(callId: string): Promise<PrivateCall> {
+  const call = await getPrivateCall(callId);
+  if (!call) throw new BizException(ErrorCode.NOT_FOUND, "通话不存在", 404);
+  return call;
+}
+
+/** 审批权限：房间主播 或 admin（resolveAdmin 60s 缓存） */
+async function assertRoomOwner(call: PrivateCall, userId: string): Promise<void> {
+  const { resolveAdmin } = await import("../common/admin");
+  const a = await resolveAdmin(userId).catch(() => null);
+  if (a?.isSuperAdmin) return;
+  const room = await getRoom(call.roomId);
+  if (room?.ownerId === userId) return;
+  throw new BizException(ErrorCode.FORBIDDEN, "仅主播可操作", 403);
+}
+
 @Injectable()
 export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrivateCallService.name);
   private sweepTimer: NodeJS.Timeout | null = null;
+  /** 通话 ID → 第一次发现其房间离线的时刻（只在内存里：进程重启后重新计时，多等一分钟无伤大雅） */
+  private roomOfflineSince = new Map<string, number>();
 
   constructor(private readonly system: SystemService) {}
 
@@ -154,29 +210,24 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   async config(): Promise<{ pvEnabled: boolean; packages: PvPackage[] }> {
     const cfg = await this.system.getConfig();
     const pvEnabled = cfg.pv_enabled === "true";
-    let packages: PvPackage[] = [
+    const defaults: PvPackage[] = [
       { minutes: 30, coins: 500 },
       { minutes: 60, coins: 900 },
       { minutes: 90, coins: 1500 },
     ];
+    let packages = defaults;
     const raw = cfg.pv_packages;
     if (raw) {
       try {
         const arr = JSON.parse(raw) as { minutes?: unknown; coins?: unknown }[];
         if (Array.isArray(arr) && arr.length > 0) {
-          packages = arr
+          const parsed = arr
             .map((p) => ({
               minutes: Math.max(1, Math.floor(Number(p.minutes) || 0)),
               coins: Math.max(1, Math.floor(Number(p.coins) || 0)),
             }))
             .filter((p) => p.minutes > 0 && p.coins > 0);
-          if (packages.length === 0) {
-            packages = [
-              { minutes: 30, coins: 500 },
-              { minutes: 60, coins: 900 },
-              { minutes: 90, coins: 1500 },
-            ];
-          }
+          if (parsed.length > 0) packages = parsed;
         }
       } catch {
         /* 解析失败用默认档位 */
@@ -187,9 +238,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * 房间通话视图（按身份裁剪）：
-   * - 发起者：myCall（含 WHIP/播放地址）
-   * - 主播：pending 队列 + active 对方画面地址（WHEP）
-   * - 其他观众：active 的最小元数据（无任何流地址）——前端对非双方不渲染
+   * - 发起者：myCall（自己这路的推流地址；接通后还有看主播这路流的地址 + 播放凭据）
+   * - 主播：pending 队列；接通后拿到看发起者这路流的地址、自己这路流的推流地址 + 播放凭据
+   * - 其他观众：什么都不给——流地址本身不鉴权（MediaMTX 只认路径名），凭据就是钥匙，
+   *   绝不能出现在非当事人的视图里；callId / userName 也不给。
    */
   async roomView(roomId: string, userId: string) {
     const cfg = await this.config();
@@ -206,14 +258,22 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     const ownerHasBroadcast = await hasPerm(room.ownerId, "broadcast").catch(() => false);
     const pvAvailable = cfg.pvEnabled && ownerHasBroadcast;
 
-    const myCall = mine ? withUrls(mine) : null;
-    const ownerView = isOwner
-      ? { pending, active: active ? withUrls(active) : null }
-      : null;
-
-    // 隐私边界：非当事人（既非发起者也非房主）拿不到任何通话信息——
-    // callId 可拼出流地址（/hls/pv_<callId>/…），userName 也不该让同房观众知道谁在私密通话
     const isParticipant = isOwner || !!mine;
+    // 播放凭据只在「已接通」时签发；pending 阶段还没有流可看
+    const tok = active && isParticipant ? await playTokenOf(active) : null;
+
+    const myCall =
+      mine && tok && active?.id === mine.id
+        ? { ...baseView(mine), ...this.callerSide(active, tok) }
+        : mine && isParticipant
+          ? { ...baseView(mine), whipUrl: callerStream(mine, "").whipUrl }
+          : null;
+    const ownerView = isOwner
+      ? {
+          pending: pending.map(baseView),
+          active: active && tok ? { ...baseView(active), ...this.ownerSide(active, tok) } : null,
+        }
+      : null;
 
     return {
       pvEnabled: cfg.pvEnabled,
@@ -233,6 +293,34 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
             }
           : null,
       pendingCount: isParticipant ? pending.length : 0,
+    };
+  }
+
+  /** 发起者侧（接通后）：自己这路（推）+ 主播那路（看） */
+  private callerSide(call: PrivateCall, tok: string) {
+    const mine = callerStream(call, tok);
+    const theirs = ownerStream(call, tok);
+    return {
+      sid: tok,
+      whipUrl: mine.whipUrl,
+      playbackUrl: mine.playbackUrl,
+      // 看主播这路流（双向通话；此前只有观众→主播单向，主播的回话只能走公开房间流）
+      peerWhepUrl: theirs.whepUrl,
+      peerPlaybackUrl: theirs.playbackUrl,
+    };
+  }
+
+  /** 主播侧（接通后）：看发起者这路 + 自己这路（推） */
+  private ownerSide(call: PrivateCall, tok: string) {
+    const theirs = callerStream(call, tok);
+    const mine = ownerStream(call, tok);
+    return {
+      sid: tok,
+      whepUrl: theirs.whepUrl,
+      playbackUrl: theirs.playbackUrl,
+      // 主播自己往这路流推（发起者看这一路）
+      ownerWhipUrl: mine.whipUrl,
+      ownerPlaybackUrl: mine.playbackUrl,
     };
   }
 
@@ -310,9 +398,10 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         throw e;
       }
 
-      const urls = withUrls(call);
+      // 申请阶段不签发播放凭据（还没有流可看），只给发起者自己的推流地址
+      const urls = callerStream(call, "");
       publishEvent(EVT.PV_UPDATED, pvMessage(call));
-      return { message: pvMessage(call), whipUrl: urls.whipUrl!, playbackUrl: urls.playbackUrl };
+      return { message: pvMessage(call), whipUrl: urls.whipUrl, playbackUrl: urls.playbackUrl };
     } finally {
       await release();
     }
@@ -351,11 +440,11 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       const call = await requireCall(callId);
       await assertRoomOwner(call, userId);
       if (call.status !== "pending") throw new BizException(ErrorCode.INVALID_AMOUNT, "该申请不在待审批状态");
-      // 先退款、后落状态：退款失败（如主播已把这笔钱花掉/提现）时状态仍是 pending，
-      // 可由主播重试或 15 分钟超时 sweep 兜底；反过来先落 rejected 则退款失败后无人补偿
+      // 先退款、后落状态：退款失败时状态仍是 pending，可由主播重试或 15 分钟超时 sweep 兜底
       await refundOrThrow(call);
       await setPrivateCallStatus(callId, "rejected", { endedBy: userId });
       publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "rejected" }));
+      await revokeCallPlaySession(call.id).catch(() => undefined);
     } finally {
       await release();
     }
@@ -377,14 +466,14 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         await refundOrThrow(call); // 先退款后落状态（同 reject）
         await setPrivateCallStatus(callId, "rejected", { endedBy: userId });
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "rejected" }));
-        return;
-      }
-      if (call.status === "active") {
+      } else if (call.status === "active") {
         // 先结算、后落状态：结算失败时通话仍是 active，可重试，钱不会卡在托管里
         await settleOrThrow(call);
         await setPrivateCallStatus(callId, "ended", { endedBy: userId });
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "ended" }));
       }
+      // 通话结束：播放凭据立即作废（流在 2 秒内被拒）
+      await revokeCallPlaySession(call.id).catch(() => undefined);
     } finally {
       await release();
     }
@@ -393,14 +482,28 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   /**
    * sweep（30s 周期，callId 锁逐条防并发）：
    * 1) active 过 expires_at → 自动挂断并把托管费用结算给主播
-   * 2) pending 超 15 分钟未审批 → 自动取消 + 全额退回（防资金长期挂起）
+   * 2) active 但房间停播 / 被封禁 / 被删除持续超过宽限期 → 挂断并结算
+   *    （主播关播走人后，发起者的钱不能一直冻着占到期；发起者也省得对着黑屏等挂断）
+   * 3) pending 超 15 分钟未审批 → 自动取消 + 全额退回（防资金长期挂起）
    * 单条失败不影响同轮其余通话；资金操作失败的保持原状态，下轮继续重试。
    */
   async sweepExpired(): Promise<void> {
     const all = await listActivePrivateCalls();
     const now = Date.now();
+    // 已经不在进行中的通话不再需要离线计时
+    for (const id of this.roomOfflineSince.keys()) {
+      if (!all.some((c) => c.id === id)) this.roomOfflineSince.delete(id);
+    }
     for (const c of all) {
-      const release = await acquireLock(`pv:${c.id}`, 15000);
+      const room = await getRoom(c.roomId).catch(() => null);
+      const roomLive = !!room && room.status === "active" && !room.banned;
+      if (roomLive) {
+        this.roomOfflineSince.delete(c.id);
+      } else if (c.status === "active") {
+        this.roomOfflineSince.set(c.id, this.roomOfflineSince.get(c.id) ?? now);
+      }
+
+      const release = await acquireLock(`pv:${c.id}`, 15_000);
       if (!release) continue;
       try {
         const fresh = await getPrivateCall(c.id);
@@ -408,8 +511,21 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         if (fresh.status === "active" && fresh.expiresAt && now > fresh.expiresAt) {
           await settleToOwner(fresh);
           await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:expired" });
+          await revokeCallPlaySession(fresh.id).catch(() => undefined);
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
           this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档），费用已结算给主播`);
+        } else if (
+          fresh.status === "active" &&
+          !roomLive &&
+          now - (this.roomOfflineSince.get(fresh.id) ?? now) >= ROOM_OFFLINE_GRACE_MS
+        ) {
+          const latest = await getRoom(fresh.roomId).catch(() => null);
+          if (latest && latest.status === "active" && !latest.banned) continue; // 锁内复查：刚恢复开播就不挂
+          await settleToOwner(fresh);
+          await setPrivateCallStatus(fresh.id, "ended", { endedBy: "system:room_offline" });
+          await revokeCallPlaySession(fresh.id).catch(() => undefined);
+          publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
+          this.logger.warn(`[pv:${fresh.id}] 房间已停播超过 1 分钟，自动挂断并把费用结算给主播`);
         } else if (fresh.status === "pending" && now - fresh.createdAt > PENDING_TTL_MS) {
           // 先退款后落状态：退款失败则保持 pending，下一轮继续重试（不会出现「已取消但没退钱」）
           await refundToUser(fresh);
@@ -426,31 +542,62 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** 发起者推流端点（WHIP）与播放地址——仅发起者本人可取 */
+  /** 发起者端：自己这路的推流地址；接通后另有播放凭据与看主播那路流的地址——仅发起者本人可取 */
   async myPublish(
     userId: string,
-  ): Promise<{ callId: string; roomId: string; minutes: number; status: string; whipUrl: string; playbackUrl: string } | null> {
+  ): Promise<{
+    callId: string;
+    roomId: string;
+    minutes: number;
+    status: string;
+    whipUrl: string;
+    playbackUrl: string;
+    sid?: string;
+    peerWhepUrl?: string;
+    peerPlaybackUrl?: string;
+  } | null> {
     const open = await findOpenCallOfUser(userId);
     if (!open) return null;
-    const urls = withUrls(open);
-    return {
+    const mine = callerStream(open, "");
+    const base = {
       callId: open.id,
       roomId: open.roomId,
       minutes: open.minutes,
       status: open.status,
-      whipUrl: urls.whipUrl ?? "",
-      playbackUrl: urls.playbackUrl,
+      whipUrl: mine.whipUrl,
+      playbackUrl: mine.playbackUrl,
     };
+    if (open.status !== "active") return base;
+    const tok = await playTokenOf(open);
+    return { ...base, ...this.callerSide(open, tok) };
   }
 
-  /** 主播当前 active 对方画面地址（WHEP）——仅房主可取 */
-  async roomActiveStream(roomId: string, userId: string): Promise<{ callId: string; whepUrl?: string } | null> {
+  /**
+   * 主播端：接通后拿到看发起者这路流的地址、自己这路流的推流地址、播放凭据——仅房主可取。
+   * （/pv/publish 是发起者用的；/pv/active-stream 与本方法等价，保留旧路径兼容已发布的客户端）
+   */
+  async ownerPublish(
+    roomId: string,
+    userId: string,
+  ): Promise<{
+    callId: string;
+    sid: string;
+    whepUrl?: string;
+    playbackUrl: string;
+    ownerWhipUrl: string;
+    ownerPlaybackUrl: string;
+  } | null> {
     const room = await getRoom(roomId).catch(() => null);
     if (!room || room.ownerId !== userId) return null;
     const active = await findActiveCallOfRoom(roomId);
     if (!active) return null;
-    const sk = pvStreamKey(active.id);
-    return { callId: active.id, whepUrl: buildPvWhepUrl(sk) };
+    const tok = await playTokenOf(active);
+    return { callId: active.id, ...this.ownerSide(active, tok) };
+  }
+
+  /** 房主拉当前通话的双方画面地址——仅房主可取（= ownerPublish） */
+  async roomActiveStream(roomId: string, userId: string): Promise<Record<string, unknown> | null> {
+    return this.ownerPublish(roomId, userId);
   }
 
   /** 管理后台监看：先 sweep 过期/超时再返回进行中的通话 */
@@ -471,20 +618,4 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
   onModuleDestroy(): void {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
   }
-}
-
-async function requireCall(callId: string): Promise<PrivateCall> {
-  const call = await getPrivateCall(callId);
-  if (!call) throw new BizException(ErrorCode.NOT_FOUND, "通话不存在", 404);
-  return call;
-}
-
-/** 审批权限：房间主播 或 admin（resolveAdmin 60s 缓存） */
-async function assertRoomOwner(call: PrivateCall, userId: string): Promise<void> {
-  const { resolveAdmin } = await import("../common/admin");
-  const a = await resolveAdmin(userId).catch(() => null);
-  if (a?.isSuperAdmin) return;
-  const room = await getRoom(call.roomId);
-  if (room?.ownerId === userId) return;
-  throw new BizException(ErrorCode.FORBIDDEN, "仅主播可操作", 403);
 }

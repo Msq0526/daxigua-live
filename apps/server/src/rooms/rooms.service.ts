@@ -4,6 +4,8 @@ import { ErrorCode, type Room } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { cached, invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
+import { issueRoomPlaySession, PLAY_SESSION_TTL_MS } from "../common/play-session";
+import { roomPublishToken, withPublishToken } from "../common/publish-token";
 import {
   bindStreamKey,
   countNormalRoomsByOwner,
@@ -32,6 +34,7 @@ import { config } from "../config/config";
 import { MixService } from "../mix/mix.service";
 import { mixPlaybackUrl, mixStreamKey } from "../mix/mix.service";
 import { StreamService } from "../stream/stream.service";
+import { VipService } from "../vip/vip.service";
 
 /** 生成 WHEP 播放地址（WebRTC 低延迟）；未配置前缀则返回 undefined（自动回落 HLS） */
 function buildWhepUrl(path: string | undefined): string | undefined {
@@ -47,6 +50,7 @@ function buildWhipUrl(path: string | undefined): string | undefined {
   return base ? `${base}/${path}/whip` : undefined;
 }
 
+/** 游客播放会话的固定有效期 = 免费试看时长（到点必须登录 / 开会员才能继续看） */
 function slugify(s: string): string {
   return s
     .toLowerCase()
@@ -65,6 +69,7 @@ export class RoomsService {
   constructor(
     private readonly stream: StreamService,
     private readonly mix: MixService,
+    private readonly vip: VipService,
   ) {}
 
   async create(
@@ -142,7 +147,7 @@ export class RoomsService {
     return rest;
   }
 
-  async get(roomId: string, viewer: { userId?: string }, password?: string) {
+  async get(roomId: string, viewer: { userId?: string; guestId?: string }, password?: string) {
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
 
@@ -151,7 +156,7 @@ export class RoomsService {
     // 管理员判定 / 在线人数 / 推流状态相互独立，并发执行（远程 Redis 下省 2 轮往返）
     const [isAdmin, counts, status] = await Promise.all([
       viewer.userId && !isOwner ? this.isAdmin(viewer.userId) : Promise.resolve(false),
-      // 3s 内存缓存：多人同时进房只打一次 Redis
+      // 3s 内存缓存：多人同时进房只拉一次在线名单
       cached(`viewers:${roomId}`, 3000, () => countViewers(roomId)),
       (async () => {
         // 实时同步推流状态（按房间创建时的 Provider 轮询，带缓存降级）
@@ -180,17 +185,38 @@ export class RoomsService {
       }
     }
 
+    // 播放会话：能走到这里说明已通过封禁 / 密码检查，签发看这个房间所有流（主画面、混流、麦位）的凭据。
+    // - 房主：免票
+    // - 登录观众：滑动续期（靠观看心跳），计费 / 试看由心跳裁决
+    // - 游客：没有钱包也没有会员——付费房不给凭据；免费房按签名身份记试看（watch_trials），
+    //   用完了不给凭据。此前游客是「每次进房送一段固定试看」，刷新 / 重进即可无限白看。
+    let playSid: string | undefined;
+    let deny: "trial_expired" | "insufficient_balance" | undefined;
+    if (isOwner) {
+      playSid = await issueRoomPlaySession({ subject: `u:${viewer.userId}`, roomId, ttlMs: PLAY_SESSION_TTL_MS });
+    } else if (viewer.userId) {
+      playSid = await issueRoomPlaySession({ subject: `u:${viewer.userId}`, roomId, ttlMs: PLAY_SESSION_TTL_MS });
+    } else if (viewer.guestId) {
+      const g = await this.vip.guestEntry(`g:${viewer.guestId}`, roomId);
+      playSid = g.playSid;
+      deny = g.reason;
+    } else {
+      // 没有游客身份（签发被限频 / 禁了 Cookie）：无法记试看，也就不能给凭据
+      deny = "trial_expired";
+    }
+
     const result: Record<string, unknown> = {
       ...room,
       status,
       ...counts,
+      playSid,
+      // 游客被拒的原因：前端据此直接弹付费墙（登录 / 开通会员），而不是让播放器对着 403 黑屏
+      ...(deny ? { watchDenied: deny } : {}),
       // redirect 房（外部拉流源）：ffmpeg 转码 RTMP 入流的 WHEP 会话不稳定且冷路径必 404，
       // 前端先试 WHEP 失败再回落 HLS 白等 1.5s+ → 直接不给 whepUrl，前端走纯 HLS 起播更快。
       ...(room.roomType === "redirect"
         ? {}
         : { whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey) }),
-      // WHIP 推流地址仅房主/管理员可见（streamKey 对外人隐藏时同样删除）
-      whipUrl: buildWhipUrl(room.playbackId ?? room.streamKey),
     };
     // 活跃混流：观众播放地址无缝切到 mix_<roomId>（MicTile 仍用原始 per-seat 流不受影响）
     if (status === "active" && this.mix.hasActiveMix(roomId)) {
@@ -198,7 +224,16 @@ export class RoomsService {
       result.whepUrl = buildWhepUrl(mixStreamKey(roomId));
       result.mixActive = true;
     }
-    if (!isOwner && !isAdmin) {
+    if (isOwner || isAdmin) {
+      // 推流信息只给房主 / 管理员。推流地址带推流令牌：streamKey 对观众不是秘密（就在播放地址里），
+      // 没有「知道路径就能推流」这回事——顶替主播的流需要令牌。
+      const publishToken = roomPublishToken(roomId);
+      const whip = buildWhipUrl(room.playbackId ?? room.streamKey);
+      result.whipUrl = whip ? withPublishToken(whip, publishToken) : undefined;
+      result.publishToken = publishToken;
+      // OBS / FFmpeg 等 RTMP 推流：rtmp://<服务器>:1935/<这一串>
+      result.rtmpStreamKey = room.streamKey ? `${room.streamKey}?tok=${publishToken}` : undefined;
+    } else {
       delete result.streamKey;
       delete result.whipUrl;
       delete result.streamId;

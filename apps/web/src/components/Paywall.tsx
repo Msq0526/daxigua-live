@@ -11,6 +11,9 @@ export type PaywallScenario = "paid_room" | "site_trial";
  * - trial_expired：付费房试看结束 → 引导开通会员（VIP 不豁免付费房）
  * - insufficient_balance：付费房按分钟扣费但余额不足 → 引导去充值
  * - site_trial_expired：全站直播试看 180 秒到期（含 redirect 源房）→ 开通会员畅看全部直播
+ *
+ * guest（未登录）：游客没有钱包也不能开会员，三种场景的主按钮统一是「登录 / 注册」——
+ * 否则点「开通会员」只会得到一个 401。
  */
 export default function Paywall({
   reason,
@@ -18,8 +21,13 @@ export default function Paywall({
   vipDurationHours = 24,
   pricePerMinCoins,
   onBuyVip,
+  guest = false,
+  onLogin,
 }: {
   reason: PaywallReason;
+  /** 当前未登录：主按钮换成登录 */
+  guest?: boolean;
+  onLogin?: () => void;
   /** VIP 价格（币/24小时），来自 /vip/status 或 /system/config；未就绪时按钮不展示价格 */
   vipPriceCoins?: number;
   vipDurationHours?: number;
@@ -30,6 +38,47 @@ export default function Paywall({
   const navigate = useNavigate();
   const insufficient = reason === "insufficient_balance";
   const siteTrial = reason === "site_trial_expired";
+
+  if (guest) {
+    return (
+      <div style={{ position: "absolute", inset: 0, zIndex: 40, background: "rgba(0, 0, 0, 0.85)" }}>
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 14,
+            padding: 24,
+            textAlign: "center",
+          }}
+        >
+          <div style={{ fontSize: 44 }}>{insufficient ? "🔒" : "🎬"}</div>
+          <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#fff" }}>
+            {insufficient
+              ? "这是付费直播间，登录并充值后即可观看"
+              : siteTrial
+                ? "免费试看已结束，登录并开通会员畅看全部直播"
+                : "本直播间免费试看已结束，登录并开通会员继续观看"}
+          </p>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button className="btn btn-primary" onClick={onLogin}>
+              登录 / 注册
+            </button>
+            <button
+              className="btn btn-ghost"
+              style={{ color: "rgba(255,255,255,.8)" }}
+              onClick={() => navigate("/live-list")}
+            >
+              离开
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -194,7 +194,7 @@ describe("标签过滤：vod list ?tag=", () => {
 });
 
 describe("标签过滤：plaza wonderful ?tag=", () => {
-  const svc = new RoomsService({} as never, { hasActiveMix: () => false } as never);
+  const svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never);
 
   it("标签命中房间 id 集合下推 listRooms（ids 参数），死链/分页口径不变", async () => {
     // 直接造映射（getTagById 走 q1 内存表，tag_movie 是预置标签）

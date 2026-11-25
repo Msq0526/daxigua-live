@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE, del, get, post } from "../../lib/api";
+import Player from "../../components/Player";
 
 interface Features {
   maintenanceEnabled: boolean;
@@ -410,8 +411,16 @@ export default function AdminSettings() {
   const [pvForm, setPvForm] = useState<Record<string, string>>({});
   const [pvMsg, setPvMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [pvSaving, setPvSaving] = useState(false);
-  // 进行中的私密通话（监看）
-  const [pvActive, setPvActive] = useState<{ callId: string; roomId: string; userName: string; status: string; minutes: number; whepUrl?: string }[]>([]);
+  // 进行中的私密通话（监看）。地址由服务端带 60 秒有效的监看凭据；过期后点「刷新」重新获取
+  const [pvActive, setPvActive] = useState<{
+    callId: string;
+    roomId: string;
+    userName: string;
+    status: string;
+    minutes: number;
+    callerPlaybackUrl?: string;
+    ownerPlaybackUrl?: string;
+  }[]>([]);
   // PV 时长档位编辑行（从 pvForm.pv_packages JSON 解析同步）
   const [pvPkgRows, setPvPkgRows] = useState<PvPkgRowMinutes[]>([]);
   const [micMsg, setMicMsg] = useState<{ text: string; ok: boolean } | null>(null);
@@ -550,8 +559,9 @@ export default function AdminSettings() {
     fetchPvConfig()
       .then(setPvForm)
       .catch(() => undefined);
-    get<{ items: { callId: string; roomId: string; userName: string; status: string; minutes: number; whepUrl?: string }[] }>("/admin/pv/active")
-      .then((r) => setPvActive(r.items ?? []))
+    // 接口直接返回数组（此前按 {items} 解析，列表恒为空）
+    get<typeof pvActive>("/admin/pv/active")
+      .then((r) => setPvActive(Array.isArray(r) ? r : []))
       .catch(() => setPvActive([]));
   };
 
@@ -1322,20 +1332,38 @@ export default function AdminSettings() {
           </button>
 
           <div style={{ marginTop: 14 }}>
-            <p className="muted small" style={{ margin: "0 0 6px" }}>
-              进行中的通话（监看地址仅后台可见）：
-            </p>
+            <div className="flex between" style={{ marginBottom: 6 }}>
+              <p className="muted small" style={{ margin: 0 }}>
+                进行中的通话（监看仅后台可见；监看凭据 60 秒有效，画面中断点右侧刷新）：
+              </p>
+              <button className="btn btn-sm btn-ghost" onClick={() => void loadPvConfig()}>
+                ↻ 刷新
+              </button>
+            </div>
             {pvActive.length === 0 ? (
               <p className="muted small" style={{ margin: 0 }}>暂无</p>
             ) : (
-              <div style={{ display: "grid", gap: 6 }}>
+              <div style={{ display: "grid", gap: 10 }}>
                 {pvActive.map((c) => (
-                  <div key={c.callId} className="flex between" style={{ fontSize: 12, gap: 8, flexWrap: "wrap" }}>
-                    <span>
-                      房间 {c.roomId} · {c.userName} · {c.minutes} 分钟档 ·{" "}
+                  <div key={c.callId} style={{ fontSize: 12 }}>
+                    <div>
+                      房间 {c.roomId} · {c.userName}（发起者）· {c.minutes} 分钟档 ·{" "}
                       {c.status === "active" ? "通话中" : "待审批"}
-                    </span>
-                    <span className="muted">{c.whepUrl ?? ""}</span>
+                    </div>
+                    {c.status === "active" && c.callerPlaybackUrl ? (
+                      <div className="flex" style={{ gap: 8, marginTop: 6 }}>
+                        <div style={{ flex: 1, minWidth: 0, maxWidth: 340 }}>
+                          <div className="muted">发起者摄像头</div>
+                          <Player src={c.callerPlaybackUrl} />
+                        </div>
+                        {c.ownerPlaybackUrl ? (
+                          <div style={{ flex: 1, minWidth: 0, maxWidth: 340 }}>
+                            <div className="muted">主播摄像头</div>
+                            <Player src={c.ownerPlaybackUrl} />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
                 ))}
               </div>

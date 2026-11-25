@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import type { DanmakuMessage, GiftDefinition, GiftMessage, RoomEntryMessage } from "@starlive/shared";
 import type { EntryDanmaku } from "../components/EntryMessage";
 import ChatPanel from "../components/ChatPanel";
@@ -24,6 +24,7 @@ import { API_BASE, ApiError, get, post } from "../lib/api";
 import { giftEmoji } from "../lib/gift-emoji";
 import { getGuestId } from "../lib/guest";
 import { getSocket } from "../lib/socket";
+import { platformStreamUrl, whepUrlFor, withPlayToken } from "../lib/play-token";
 import { SITE_TRIAL_SECONDS, needsSiteTrial } from "../lib/watch-access";
 
 const REPORT_REASONS = ["违法违规", "色情低俗", "辱骂骚扰", "垃圾广告", "血腥暴力", "其他"];
@@ -37,8 +38,15 @@ interface RoomData {
   status: string;
   playbackUrl?: string;
   whepUrl?: string;
+  /** 房主 / 管理员可见：带推流令牌的 WHIP 推流地址 */
   whipUrl?: string;
   streamKey?: string;
+  /** 房主 / 管理员可见：RTMP 推流串（OBS「串流密钥」填这个，形如 <streamKey>?tok=<令牌>） */
+  rtmpStreamKey?: string;
+  /** 播放凭据：拉流地址带 ?tok=<playSid> 才能看；观看心跳每次续期 */
+  playSid?: string;
+  /** 进房时就被拒（游客试看已用完 / 游客进付费房 / 拿不到游客身份）：没有播放凭据，前端直接弹付费墙 */
+  watchDenied?: PaywallReason;
   provider?: string;
   viewerCount: number;
   registeredCount: number;
@@ -101,6 +109,16 @@ export default function Room() {
   const [resetMsg, setResetMsg] = useState("");
   const [danmakuOn, setDanmakuOn] = useState(true);
   const [showKey, setShowKey] = useState(false);
+  /* 播放凭据：进房时服务端签发（room.playSid），观看心跳每次续期；
+     心跳返回了不同的凭据（旧会话失效后新签的）时以心跳的为准 */
+  const [heartSid, setHeartSid] = useState<string | undefined>();
+  const playSid = heartSid ?? room?.playSid;
+  const playSidRef = useRef<string | undefined>();
+  playSidRef.current = playSid;
+  useEffect(() => {
+    // 换房间：丢弃上一间房的凭据
+    setHeartSid(undefined);
+  }, [roomId]);
   const messagesRef = useRef<DanmakuMessage[]>([]);
   /* tier3 进场横幅：顶部滑入 3s 后自动消失（timer ref 防连发横幅互相覆盖残留） */
   const [banner, setBanner] = useState<RoomEntryMessage | null>(null);
@@ -135,6 +153,22 @@ export default function Room() {
   }, []);
 
   const isOwner = user?.id === room?.ownerId;
+  /**
+   * 付费墙（盖在播放器上）：三种原因的文案在 Paywall 里；
+   * 未登录时主按钮是「登录 / 注册」（游客没有钱包、也开不了会员），登录后回到本房间。
+   */
+  const navigate = useNavigate();
+  const paywallEl = (reason: PaywallReason) => (
+    <Paywall
+      reason={reason}
+      guest={!user}
+      onLogin={() => navigate(`/login?redirect=${encodeURIComponent(`/room/${roomId}`)}`)}
+      vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
+      vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
+      pricePerMinCoins={room?.pricePerMinCoins}
+      onBuyVip={() => setVipOpen(true)}
+    />
+  );
   const canModerate = isOwner || (!!user && moderatorIds.includes(user.id));
   /** 内容源观看房：仅观看，隐藏弹幕输入/礼物/连麦等互动入口 */
   const viewOnly = room?.roomType === "redirect";
@@ -202,6 +236,12 @@ export default function Room() {
         setRoom(r);
         setViewers(r.viewerCount ?? 0);
         setNeedPassword(false);
+        // 进房时服务端就拒绝了（游客试看已用完 / 游客进付费房）：直接弹付费墙，
+        // 而不是让播放器对着 403 黑屏、还要等本地 180 秒计时走完
+        if (r.watchDenied) {
+          heartbeatPausedRef.current = true;
+          setPaywall(r.watchDenied);
+        }
         if (pwd) {
           sessionStorage.setItem(`room_pwd_${roomId}`, pwd);
           // 私密房间：REST 校验通过后携带密码重新加入 WS 房间
@@ -268,13 +308,14 @@ export default function Room() {
       if (heartbeatPausedRef.current) return;
       // 房主看自己房不校验，不发心跳
       if (user?.id && room?.ownerId && user.id === room.ownerId) return;
-      if (!user) return;
+      // 游客也要发：试看按签名游客身份在服务端累计，播放凭据靠心跳续期（不发 90 秒内断流）
       try {
+        // 带上当前凭据：服务端据此续期（同一 sid 原样返回），而不是每次新签
         const res = await fetch(`${API_BASE}/api/watch/heartbeat`, {
           method: "POST",
           credentials: "include",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ roomId }),
+          body: JSON.stringify({ roomId, sid: playSidRef.current }),
         });
         if (res.status === 402) {
           // 试看计时持久化在 watch_trials 表：trial_expired 粘性，购买 VIP 是唯一恢复方式
@@ -292,10 +333,14 @@ export default function Room() {
         if (!res.ok) return;
         const body = (await res.json()) as {
           code?: number;
-          data?: { mode?: string; remainingSeconds?: number; watchedSeconds?: number };
+          data?: { mode?: string; remainingSeconds?: number; watchedSeconds?: number; playSid?: string };
         };
         const d = body?.data;
         if (!d || body.code !== 0) return;
+        // 服务端给了新的播放凭据（旧会话已失效）：换上，播放地址随之更新
+        if (typeof d.playSid === "string" && d.playSid !== playSidRef.current) {
+          setHeartSid(d.playSid);
+        }
         if (d.mode === "owner" || d.mode === "vip") {
           setTrialLeft(null);
           heartbeatPausedRef.current = false;
@@ -701,13 +746,10 @@ export default function Room() {
         "/room/stream-reset",
         { roomId },
       );
-      setRoom({
-        ...room,
-        streamKey: r.streamKey,
-        playbackUrl: r.playbackUrl || undefined,
-        provider: r.provider,
-        status: "idle",
-      });
+      // 重新拉房间详情：推流地址（whipUrl / rtmpStreamKey）要跟着新的 streamKey 走，
+      // 只在本地替换 streamKey 会让推流地址仍指向旧路径
+      await loadRoom(password);
+      setRoom((r) => (r ? { ...r, provider: r.provider, status: "idle" } : r));
       setResetMsg(`✅ 已迁移到 ${r.provider === "mux" ? "Mux" : "自建 MediaMTX"}，请用下方新密钥重新配置 OBS`);
     } catch (e) {
       setResetMsg((e as Error).message);
@@ -891,8 +933,7 @@ export default function Room() {
         <div>
           {isOwner && room.whipUrl && (
             <Publisher
-              streamKey={room.streamKey}
-              whipBaseUrl={room.whipUrl?.replace(/\/[^/]+\/whip$/, "") || undefined}
+              whipUrl={room.whipUrl}
               onLive={() => setRoom((r) => (r ? { ...r, status: "active", playbackUrl: `/hls/${r.streamKey}/index.m3u8` } : r))}
               onEnd={() => setRoom((r) => (r ? { ...r, status: "idle", playbackUrl: undefined } : r))}
             />
@@ -900,35 +941,25 @@ export default function Room() {
           {room.playbackUrl ? (
             <Player
               // flv 频道：转推就绪后播平台 HLS（odUrl）；转推失败回落原直链（mpegts 直拉）
-              src={isFlvRoom && odUrl ? odUrl : room.playbackUrl}
-              whepUrl={room.whepUrl}
+              // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙），并按当前页面的同源路径请求
+              // （服务端按后台「站点地址」拼出的主机名未必是用户实际访问用的那个）；
+              // 推拉流导入房的原直链可能是第三方的：不带凭据、不改写。按需转推的输出（odUrl）一定是平台的。
+              src={
+                room.roomType === "redirect" && !(isFlvRoom && odUrl)
+                  ? withPlayToken(room.playbackUrl, playSid) ?? room.playbackUrl
+                  : platformStreamUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl, playSid) ?? room.playbackUrl
+              }
+              whepUrl={whepUrlFor(room.whepUrl, playSid)}
+              // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙
+              blocked={paywall !== null}
               danmakuOn={danmakuOn}
               onToggleDanmaku={() => setDanmakuOn((v) => !v)}
             >
               <DanmakuLayer messages={messages} visible={danmakuOn && !paywall} />
               <GiftEffectLayer effects={giftFx} />
-              {paywall === "site_trial_expired" && (
-                <Paywall
-                  reason="site_trial_expired"
-                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
-                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
-                  onBuyVip={() => setVipOpen(true)}
-                />
-              )}
-              {paywall === "trial_expired" && (
-                <Paywall
-                  reason="trial_expired"
-                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
-                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
-                  onBuyVip={() => setVipOpen(true)}
-                />
-              )}
-              {paywall === "insufficient_balance" && (
-                <Paywall
-                  reason="insufficient_balance"
-                  pricePerMinCoins={room.pricePerMinCoins}
-                />
-              )}
+              {paywall === "site_trial_expired" && paywallEl("site_trial_expired")}
+              {paywall === "trial_expired" && paywallEl("trial_expired")}
+              {paywall === "insufficient_balance" && paywallEl("insufficient_balance")}
               {trialLeft != null && !paywall && (
                 <div
                   style={{
@@ -1029,28 +1060,9 @@ export default function Room() {
           ) : (
             <div className="player-wrap" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
               <GiftEffectLayer effects={giftFx} />
-              {paywall === "site_trial_expired" && (
-                <Paywall
-                  reason="site_trial_expired"
-                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
-                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
-                  onBuyVip={() => setVipOpen(true)}
-                />
-              )}
-              {paywall === "trial_expired" && (
-                <Paywall
-                  reason="trial_expired"
-                  vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
-                  vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
-                  onBuyVip={() => setVipOpen(true)}
-                />
-              )}
-              {paywall === "insufficient_balance" && (
-                <Paywall
-                  reason="insufficient_balance"
-                  pricePerMinCoins={room.pricePerMinCoins}
-                />
-              )}
+              {paywall === "site_trial_expired" && paywallEl("site_trial_expired")}
+              {paywall === "trial_expired" && paywallEl("trial_expired")}
+              {paywall === "insufficient_balance" && paywallEl("insufficient_balance")}
               <LiveEvents
                 redpackets={redpackets}
                 lottery={lottery}
@@ -1085,7 +1097,8 @@ export default function Room() {
                   <button
                     className="btn btn-sm btn-ghost"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(room.streamKey ?? "");
+                      // OBS 的「串流密钥」要填带推流令牌的整串：只知道 streamKey 推不了流
+                      void navigator.clipboard?.writeText(room.rtmpStreamKey ?? room.streamKey ?? "");
                       setCopied(true);
                       setTimeout(() => setCopied(false), 1500);
                     }}
@@ -1107,7 +1120,11 @@ export default function Room() {
               </p>
               <p style={{ margin: "4px 0" }}>
                 串流密钥：
-                <code>{showKey ? room.streamKey : "•".repeat(Math.min(room.streamKey.length, 24))}</code>
+                <code>
+                  {showKey
+                    ? room.rtmpStreamKey ?? room.streamKey
+                    : "•".repeat(Math.min((room.rtmpStreamKey ?? room.streamKey).length, 24))}
+                </code>
                 <button
                   className="btn btn-sm btn-ghost"
                   style={{ marginLeft: 8, padding: "2px 8px" }}
@@ -1125,14 +1142,15 @@ export default function Room() {
             </div>
           )}
 
-          {/* 连麦多画面：主画面旁最多展示 3 个在麦观众的画中画 */}
-          {mic?.enabled && mic.activeSeats.length > 0 && (
+          {/* 连麦多画面：主画面旁最多展示 3 个在麦观众的画中画（被拦停时一并断流） */}
+          {mic?.enabled && mic.activeSeats.length > 0 && !paywall && (
             <div className="mic-tiles">
               {mic.activeSeats.map((s) => (
                 <MicTile
                   key={s.id}
-                  whepUrl={s.whepUrl}
-                  playbackUrl={s.playbackUrl}
+                  // 麦位的流属于这个房间：房间的播放凭据就能看
+                  whepUrl={whepUrlFor(s.whepUrl, playSid)}
+                  playbackUrl={platformStreamUrl(s.playbackUrl, playSid)}
                   streamKey={s.streamKey}
                   userName={s.userName}
                 />

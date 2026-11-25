@@ -1,9 +1,19 @@
-# MediaMTX 配置（StarLive）
+# MediaMTX 配置（大西瓜直播 / StarLive）
 # 详细文档：https://github.com/bluenviron/mediamtx/blob/main/mediamtx.yml
+#
+# 端口与用途：
+#   19997  控制 API（仅后端使用；9997 落在 Windows 保留端口段里，所以改用 19997）
+#   1935   RTMP 推流（OBS / FFmpeg）          —— 需对公网开放
+#   8889   WebRTC 信令（WHIP 推流 / WHEP 拉流）—— 需对公网开放；ICE 媒体走 UDP 8189，也要放行
+#   8888   HLS                              —— 只绑本机：观众一律经 Node 的 /hls 反代取流（反代做播放鉴权）
+#
+# 所有推流 / 拉流都要过后端的鉴权回调（authHTTPAddress）：
+#   推流要带推流令牌（?tok=…，只下发给有权推流的人），拉流要带播放凭据（?tok=…，观众进房 / 心跳时签发）。
+# 回调本身的鉴权见下。
 
 logLevel: info
 
-# P0 修复：后端用 MEDIAMTX_API(:9997) 查房间状态，原来这里是 no，导致房间状态永远查不到
+# 后端用控制 API 查房间状态；关闭会导致房间状态永远查不到
 api: yes
 apiAddress: :19997
 
@@ -11,19 +21,30 @@ rtmp: yes
 rtmpAddress: :1935
 
 hls: yes
-hlsAddress: :8888
+# 只监听本机：流地址本身是公开路径名，鉴权在 Node 的 /hls 反代上做。
+# 直接把 8888 暴露出去等于把「带不带凭据都能看」的决定权交给了这一层的回调——虽然回调同样会拒，
+# 但没必要多开一个入口。（部署时 Node 与 MediaMTX 必须在同一台主机上。）
+hlsAddress: 127.0.0.1:8888
 hlsAllowOrigin: "*"
 
 webrtc: yes
 webrtcAddress: :8889
-# 浏览器从 3000 端口跨域请求 8889 的 WHEP，需要放行来源
+# 浏览器 / App 从站点域名跨端口直连 8889 做 WHIP / WHEP，需要放行来源
 webrtcAllowOrigin: "*"
+# ICE 候选里追加本机回环（同机调试）；公网地址由 webrtcIPsFromInterfaces 自动收集
 webrtcAdditionalHosts: ["127.0.0.1"]
 
-# 动态路径由后端通过外部鉴权钩子控制
-# P0 修复：不声明 all_others 时，MediaMTX 会拒绝所有未预定义的推流路径
-#           报错原文：path 'xxx' is not configured
-# P1：接入鉴权钩子 —— 推流时由后端校验并把房间状态置为 active
+# ── 鉴权回调 ──────────────────────────────────────────────────────────────────
+# 推流 / 拉流前，MediaMTX 都会 POST 到这个地址，只看响应码：20x 放行，其它一律拒绝。
+# 后端只接受「来自 MediaMTX」的调用，两种配置方式（二选一）：
+#
+#   方式 A（推荐，部署脚本默认）：共享密钥。把密钥写进地址的「用户:密码@」位置，
+#     MediaMTX 会把它作为标准 Basic 认证头转发（实测）；后端读环境变量 STREAM_HOOK_KEY 比对密码部分。
+#       authHTTPAddress: http://mtx:<与 .env 的 STREAM_HOOK_KEY 相同>@127.0.0.1:3000/api/stream/hook
+#     经过 nginx 等反向代理也有效，适合 MediaMTX 与后端不在同一网络命名空间 / 前面有代理的部署。
+#
+#   方式 B（本文件 / 本地开发）：不带密钥。后端只接受「本机回环地址 + 未经过任何反向代理」的请求
+#     （经 nginx 进来的请求必带 X-Forwarded-For，直连公网端口的请求源地址不是回环，都会被拒）。
 authMethod: http
 authHTTPAddress: http://127.0.0.1:3000/api/stream/hook
 authHTTPExclude:

@@ -19,6 +19,7 @@ import {
 } from "../common/mic-store";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
+import { micPublishToken, withPublishToken } from "../common/publish-token";
 import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
 import {
@@ -390,7 +391,9 @@ export class MicService implements OnModuleInit, OnModuleDestroy {
       roomId: app.roomId,
       seatNo: app.seatNo,
       streamKey,
-      whipUrl: buildMicWhipUrl(streamKey),
+      // 推流地址带申请人的推流令牌：麦位路径名对全房间观众是公开的（就在麦位播放地址里），
+      // 没有令牌谁都能往这个麦位推自己的画面
+      whipUrl: withPublishToken(buildMicWhipUrl(streamKey), micPublishToken(app.id)),
       whepUrl: buildMicWhepUrl(streamKey),
       playbackUrl: buildMicPlaybackUrl(streamKey),
     };

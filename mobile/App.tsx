@@ -9,6 +9,7 @@ import BroadcastScreen from "./src/screens/BroadcastScreen";
 import ListScreen from "./src/screens/ListScreen";
 import LoginScreen from "./src/screens/LoginScreen";
 import MeScreen from "./src/screens/MeScreen";
+import ServerScreen from "./src/screens/ServerScreen";
 import RankScreen from "./src/screens/RankScreen";
 import RoomScreen from "./src/screens/RoomScreen";
 import VodScreen from "./src/screens/VodScreen";
@@ -16,7 +17,7 @@ import VodScreen from "./src/screens/VodScreen";
 type Tab = "list" | "rank" | "vod" | "me";
 
 function Shell() {
-  const { ready, user, permReady } = useAuth();
+  const { ready, user, permReady, serverReady, recheckServer } = useAuth();
   const [tab, setTab] = useState<Tab>("list");
   const [roomId, setRoomId] = useState<string | null>(null);
   const [broadcasting, setBroadcasting] = useState(false);
@@ -41,6 +42,21 @@ function Shell() {
     return (
       <View style={[styles.root, styles.center]}>
         <Text style={styles.loading}>加载中…</Text>
+      </View>
+    );
+  }
+
+  // 还不知道服务器地址（全新安装、且打包时没写死地址）：首屏就是「服务器设置」，填完才能继续
+  if (!serverReady) {
+    return (
+      <View style={styles.root}>
+        <StatusBar barStyle="light-content" />
+        <ServerScreen
+          visible
+          closable={false}
+          onClose={() => undefined}
+          onSaved={() => void recheckServer()}
+        />
       </View>
     );
   }

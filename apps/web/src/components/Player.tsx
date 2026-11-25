@@ -44,6 +44,8 @@ interface PlayerProps {
   src: string;
   /** WebRTC (WHEP) 低延迟地址；为空或失败时自动回落 HLS */
   whepUrl?: string;
+  /** 被拦停（试看到期 / 余额不足 / 账号受限）：断开全部拉流连接，不再重试 */
+  blocked?: boolean;
   /** 弹幕/礼物特效等覆盖层，渲染在播放器内部（全屏时可见） */
   children?: ReactNode;
   danmakuOn?: boolean;
@@ -60,6 +62,7 @@ interface PlayerProps {
 export default function Player({
   src,
   whepUrl,
+  blocked = false,
   children,
   danmakuOn,
   onToggleDanmaku,
@@ -146,7 +149,9 @@ export default function Player({
 
   const start = useCallback(() => {
     const video = videoRef.current;
-    if (!video || !src) return;
+    // 被拦停：什么都不拉。HLS 每个请求服务端都会拒；WebRTC 连接一旦建立服务端没法主动掐断，
+    // 所以这里必须由客户端主动断开（不能只盖一层付费墙让声音继续播）
+    if (!video || !src || blocked) return;
     const sid = ++sessionRef.current;
     clearTimeout(retryRef.current);
     setStatus("connecting");
@@ -268,7 +273,7 @@ export default function Player({
     } else {
       useHls();
     }
-  }, [src, whepUrl]);
+  }, [src, whepUrl, blocked]);
 
   useEffect(() => {
     return () => {
@@ -299,6 +304,11 @@ export default function Player({
       video.removeEventListener("playing", onPlaying);
       video.removeEventListener("waiting", onWaiting);
       video.removeEventListener("pause", onPause);
+      // 换源 / 拦停 / 卸载：把上一路的所有连接彻底断掉（WebRTC、HLS、FLV）
+      pcRef.current?.close();
+      pcRef.current = null;
+      video.srcObject = null;
+      destroyMpegts();
       hlsRef.current?.destroy();
       hlsRef.current = null;
       setLevels([]);

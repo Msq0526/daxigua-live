@@ -107,6 +107,15 @@ vi.mock("../common/jwt", () => ({
   verifyJwt: vi.fn(async (token: string) => (token === "admin_token" ? { sub: "u_admin" } : token === "user_token" ? { sub: "u_plain" } : null)),
 }));
 
+// 播放会话：这里只关心豁免逻辑，凭据签发一律桩掉（实现见 play-session.spec.ts）
+vi.mock("../common/play-session", () => ({
+  issueRoomPlaySession: vi.fn(async () => "sid_x"),
+  renewRoomPlaySession: vi.fn(async () => false),
+  revokePlaySession: vi.fn(async () => undefined),
+  getPlaySession: vi.fn(async () => null),
+  PLAY_SESSION_TTL_MS: 90_000,
+}));
+
 import { createHash } from "crypto";
 import { VipService } from "../vip/vip.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
@@ -133,7 +142,7 @@ describe("admin 观看权限短路", () => {
 
     const res = await svc().heartbeat("room_paid", "u_admin");
 
-    expect(res).toEqual({ ok: true, mode: "owner" });
+    expect(res).toEqual({ ok: true, mode: "owner", playSid: "sid_x" });
     expect(redisMock.incrby).not.toHaveBeenCalled();
     expect(db.tx).not.toHaveBeenCalled();
     // transferCoins 来自 wallet-store mock：未发生任何结算
@@ -142,7 +151,7 @@ describe("admin 观看权限短路", () => {
 
   it("admin 进免费房：免试看，不写 watch_trials", async () => {
     const res = await svc().heartbeat("room_1", "u_admin");
-    expect(res).toEqual({ ok: true, mode: "owner" });
+    expect(res).toEqual({ ok: true, mode: "owner", playSid: "sid_x" });
     expect(db.conn.execute).not.toHaveBeenCalled();
   });
 

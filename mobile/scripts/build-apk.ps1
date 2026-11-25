@@ -102,6 +102,11 @@ if ($gp -notmatch "installations.paths") {
   Add-Content $gradleProps "org.gradle.java.installations.auto-download=false"
 }
 
+# 地址拼接检查：服务器地址带端口时流地址曾被拼成非法地址（真机才暴露），构建前先拦一道
+Set-Location $MobileDir
+node scripts/check-config-urls.js
+if ($LASTEXITCODE -ne 0) { Write-Host "!! config-urls 检查未通过（见上方 FAIL 行），中止构建" -ForegroundColor Red; exit 1 }
+Set-Location $ProjectDir
 Write-Host "== 6. gradle assembleRelease ==" -ForegroundColor Cyan
 Push-Location (Join-Path $MobileDir "android")
 $env:GRADLE_OPTS = if ($ProxyHost) { "-Dhttp.proxyHost=$ProxyHost -Dhttp.proxyPort=$ProxyPort -Dhttps.proxyHost=$ProxyHost -Dhttps.proxyPort=$ProxyPort" } else { "" }

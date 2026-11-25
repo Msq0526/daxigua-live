@@ -64,7 +64,8 @@ export class TvboxController {
       return;
     }
     tvboxHeaders(res);
-    const channels = await this.tvbox.listChannels();
+    // 流地址带播放凭据：订阅 token 本身就是凭据（会员有效期内可看）
+    const channels = await this.tvbox.listChannels(token ? `sub:${token}` : undefined);
 
     if (format === "config") {
       // TVBox 拉取 config 后并不会透传 ?token 到子地址，因此直播源地址也带上 token

@@ -1,66 +1,176 @@
-import { NativeModules, Platform } from "react-native";
+import { NativeModules } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 
 /**
- * 手动指定后端/MediaMTX 主机（真机 + 打包生产环境）：
- * 留空 '' 走自动探测。真机联调时把这里改成电脑局域网 IP，例如：
- *   const MANUAL_HOST = "192.168.1.100";
- * 生产环境改成域名，例如 "live.example.com"（需自行把 3000/8889 反代到公网）。
+ * 构建期默认主机（服务器部署脚本会把这一行替换成站点域名；留空 = 自动探测）。
+ * 真机联调时不必改这里重新打包：App 内「服务器设置」可以在运行时改（见下方 serverUrl）。
  */
 const MANUAL_HOST = "";
 
 /**
- * 自动探测宿主机地址（同步，模块加载时执行一次）：
- * - 开发模式：Metro bundle 的 scriptURL 里带宿主机地址。
- *   真机（expo run:android 走 LAN 模式）→ 电脑局域网 IP，无需改配置即可联调；
- *   模拟器 → localhost 或 10.0.2.2，被排除后落回下方平台默认值。
- * - 打包含 JS 的 release 包：scriptURL 无 http host，落回平台默认（真机请用 MANUAL_HOST）。
+ * 运行时服务器地址（「服务器设置」页保存，优先级最高）。
+ * 形如 http://192.168.1.104:3000 或 https://live.example.com。
+ * 同一个 APK 可以连任何一台部署了这个项目的服务器——谁拉取代码自己部署，
+ * App 不需要跟着重新打包。启动时由 loadServerUrl() 从本地存储读出（AuthProvider 负责调用）。
+ */
+const SERVER_KEY = "starlive.serverUrl";
+let serverUrl: string | null = null;
+
+export async function loadServerUrl(): Promise<string | null> {
+  try {
+    serverUrl = (await AsyncStorage.getItem(SERVER_KEY)) || null;
+  } catch {
+    serverUrl = null;
+  }
+  return serverUrl;
+}
+
+/** 保存（null = 恢复为打包时的默认地址）并立即生效 */
+export async function setServerUrl(url: string | null): Promise<void> {
+  serverUrl = url;
+  try {
+    if (url) await AsyncStorage.setItem(SERVER_KEY, url);
+    else await AsyncStorage.removeItem(SERVER_KEY);
+  } catch {
+    /* 存储失败：本次运行内仍然生效 */
+  }
+}
+
+/** 校验并规范化用户输入的服务器地址；不合法返回 null */
+export function normalizeServerUrl(input: string): string | null {
+  let s = input.trim();
+  if (!s) return null;
+  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (!u.hostname || u.hostname === "localhost" || u.hostname === "127.0.0.1") return null;
+    // 只保留 协议 + 主机 + 端口（去掉路径、查询串、账号信息）
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+export function serverBaseUrl(): string | null {
+  return serverUrl ? serverUrl.replace(/\/+$/, "") : null;
+}
+
+/**
+ * 已知的宿主机地址：打包时写死的 → 开发模式下 Metro 所在的宿主机（scriptURL 里带着，
+ * expo run:android 走局域网联调时不用改配置）；都不知道返回空串。
+ *
+ * 这里以前在不知道时落回 10.0.2.2 / localhost——那是模拟器里才通的地址，真机上请求会一直挂着，
+ * App 卡在「加载中」。现在不知道就是不知道：由 serverConfigured() 让首屏先进「服务器设置」。
  */
 function detectHost(): string {
   if (MANUAL_HOST) return MANUAL_HOST;
   try {
     const scriptURL: string | undefined =
       (NativeModules as { SourceCode?: { scriptURL?: string } })?.SourceCode?.scriptURL;
-    if (scriptURL) {
-      const m = scriptURL.match(/^https?:\/\/([^:/]+)/);
-      const host = m?.[1];
-      if (host && !/^(localhost|127\.0\.0\.1|10\.0\.2\.2)$/i.test(host)) {
-        return host;
-      }
-    }
+    const host = scriptURL?.match(/^https?:\/\/([^:/]+)/)?.[1];
+    if (host && !/^(localhost|127\.0\.0\.1|10\.0\.2\.2)$/i.test(host)) return host;
   } catch {
-    /* 取不到则落回默认 */
+    /* 取不到 */
   }
-  return Platform.OS === "android" ? "10.0.2.2" : "localhost";
+  return "";
 }
 
-const HOST = detectHost();
+/**
+ * 是否已经知道服务器地址（运行时设置 / 打包时写死 / 开发模式的宿主机）。
+ * loadServerUrl() 读完之后再判断；为 false 时任何请求都不该发，首屏进「服务器设置」。
+ */
+export function serverConfigured(): boolean {
+  return !!(serverBaseUrl() || detectHost());
+}
 
-export const API_BASE = `http://${HOST}:3000/api`;
-/** WebRTC(WHEP) 直连 MediaMTX 的地址前缀，后端返回的 whepUrl 若为本机地址会自动替换 */
-export const MEDIA_HOST = HOST;
+/** 站点源（协议 + 主机 + 端口）：「服务器设置」里的地址；没配置时按开发宿主机 + 默认端口拼 */
+function siteOrigin(): string {
+  return serverBaseUrl() ?? `http://${detectHost()}:3000`;
+}
+
+/** API 根地址：<站点源>/api（随运行时服务器设置变化，所以是函数不是常量） */
+export function apiBase(): string {
+  return `${siteOrigin()}/api`;
+}
 
 /** Socket.IO 与 API 同源（不带 /api 前缀） */
-export const SOCKET_BASE = `http://${HOST}:3000`;
-
-/** 把后端返回的 http://localhost:8889/... 换成本机能访问的地址（模拟器/真机） */
-export function normalizeWhep(url?: string): string | undefined {
-  if (!url) return undefined;
-  return url.replace(/\/(localhost|127\.0\.0\.1)(:8889)/, `//${MEDIA_HOST}$2`);
+export function socketBase(): string {
+  return siteOrigin();
 }
 
-/** HLS 等播放地址：后端默认返回 http://127.0.0.1:3000/xxx，模拟器/真机要换成本机可访问的主机 */
+/**
+ * 服务器主机名，不带端口。流服务器（WebRTC 信令在 8889）与站点同机但不同端口，调用方要自己拼端口。
+ * 曾有 bug：这里返回的是带端口的 192.168.1.104:3000，再拼 :8889 成了非法地址（真机实测推不了流）。
+ */
+export function mediaHost(): string {
+  return siteOrigin().replace(/^[a-z]+:\/\//i, "").replace(/:\d+$/, "");
+}
+
+/** 流媒体是否走 HTTPS（决定 WHEP / WHIP 用 https 还是 http） */
+export function mediaSecure(): boolean {
+  return (serverBaseUrl() ?? "").startsWith("https://");
+}
+
+/**
+ * 把后端返回的 http://localhost:8889/...（服务端配置的默认值）换成 App 能访问的流服务器地址。
+ * 站点用 HTTPS 时浏览器不允许混合内容，WebRTC 信令跟着走 https（需自行把 8889 反代到公网）。
+ */
+export function normalizeWhep(url?: string): string | undefined {
+  if (!url) return undefined;
+  const scheme = mediaSecure() ? "https" : "http";
+  return url.replace(/^http:\/\/(localhost|127\.0\.0\.1)(:8889)/, `${scheme}://${mediaHost()}$2`);
+}
+
+/** HLS 播放地址：后端默认返回 http://127.0.0.1:3000/xxx，模拟器/真机要换成能访问的主机 */
 export function normalizeMediaUrl(url?: string): string | undefined {
   if (!url) return undefined;
   if (/^https?:\/\//i.test(url)) {
-    return url.replace(/\/(localhost|127\.0\.0\.1)(?=[:/])/g, `//${MEDIA_HOST}`);
+    // 后端配置里的 localhost / 127.0.0.1 是「服务器自己」：换成 App 能访问到的服务器地址。
+    // 原地址带端口的保留端口（流服务器 8889），不带的用站点源。
+    return url.replace(
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i,
+      (_m, _host, port) => (port ? `http://${mediaHost()}${port}` : siteOrigin()),
+    );
   }
-  // 相对路径（如 /hls/ext_xxx/index.m3u8）：补全 host（NestJS 3000 反代 MediaMTX HLS），否则 RN 无法播放
-  return `http://${MEDIA_HOST}:3000${url.startsWith("/") ? url : `/${url}`}`;
+  // 相对路径（如 /hls/ext_xxx/index.m3u8）：补全 host（走站点源反代 MediaMTX HLS），否则 RN 无法播放
+  return `${siteOrigin()}${url.startsWith("/") ? "" : "/"}${url}`;
+}
+
+/**
+ * 服务端已经带好凭据的流地址（推流地址、私密通话的播放地址）：只修正主机名，不动查询串。
+ * 后端配置里的 localhost / 127.0.0.1 是「服务器自己」的地址，手机上要换成能访问到的服务器地址。
+ */
+export function normalizeStreamUrl(url?: string): string | undefined {
+  return url ? normalizeMediaUrl(normalizeWhep(url)) : undefined;
 }
 
 /** 静态资源（/assets/xxx）也要指向后端 */
 export function absoluteUrl(path?: string): string | undefined {
   if (!path) return undefined;
   if (/^https?:\/\//.test(path)) return path;
-  return `http://${HOST}:3000${path.startsWith("/") ? path : `/${path}`}`;
+  return `${siteOrigin()}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+/**
+ * 给平台自己的流地址带播放凭据（?tok=<playSid>）；第三方直链原样（凭据不外泄，它们也不认）；
+ * 已带凭据的地址（推流地址带推流令牌）不重复追加。
+ */
+export function withPlayToken(url: string | undefined, sid: string | undefined | null): string | undefined {
+  if (!url || !sid) return url;
+  if (/[?&]tok=/.test(url)) return url;
+  // 只有平台流（相对 /hls/…、同源 /hls/…、流服务器的 /<key>/whep）才带
+  const isPlatform =
+    url.startsWith("/hls/") ||
+    (() => {
+      try {
+        const u = new URL(url);
+        if (u.pathname.startsWith("/hls/")) return true;
+        return /^\/[^/]+\/whep$/.test(u.pathname);
+      } catch {
+        return false;
+      }
+    })();
+  if (!isPlatform) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}tok=${encodeURIComponent(sid)}`;
 }
