@@ -20,7 +20,7 @@ StarLive 是一个**可自部署的独立后端直播互动平台**，业务上�
 | 主数据库 | Upstash Redis | 自托管 Redis（可继续用 Upstash） |
 | 虚拟货币 | LDC | 星币（StarCoin，SC） |
 | 支付 | 仅 EPay/LPay | 多网关兼容（易支付/支付宝/微信/Stripe/mock） |
-| 部署 | Netlify | Docker 镜像 + docker compose 一键部署 |
+| 部署 | Netlify | 自有服务器一键部署脚本（Nginx + HTTPS + 多域名），见 [部署指南](部署指南.md) |
 
 ---
 
@@ -80,7 +80,7 @@ StarLive/
 ├── packages/
 │   └── shared/                 # 共享 TS 类型/DTO/WS事件/Redis key/错误码
 ├── infra/
-│   ├── docker-compose.yml
+│   ├── （部署由根目录 deploy.sh 完成，见 docs/部署指南.md）
 │   └── mediamtx.yml
 └── docs/
 ```
@@ -218,8 +218,7 @@ interface PaymentProvider {
 
 ## 12. 部署
 
-- 一键启动：`docker compose up -d`
-- 录播 Worker：`docker compose --profile recording up -d`
+- 一键部署：`sudo bash deploy.sh --domain 你的域名 --email 你的邮箱`（见 [部署指南](部署指南.md)）
 - 对外仅暴露 `web(80/443)`，`/api`、`/ws`、HLS 经 nginx 代理
 - 环境变量通过 `.env` 注入，凭据不提交仓库
 

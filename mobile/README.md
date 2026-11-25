@@ -102,4 +102,4 @@ const HOST = Platform.OS === "android" ? "10.0.2.2" : "localhost";
 | 下单 ¥3.00 | ✅ 生成订单 `ord_mwg26bjied838bb4`，300 币，备注码 4H7S3K |
 | 点「我已转账」 | ✅ 订单转 `pending_review`，列表显示“待核对” |
 
-截图见 `docs/shots/mobile-*.png`。
+（界面截图不随仓库分发。）
