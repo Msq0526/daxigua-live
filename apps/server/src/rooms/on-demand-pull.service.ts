@@ -1,27 +1,31 @@
 /**
- * 按需转推（on-demand pull）：观众打开「直链透传」频道房（redirect 房，源为
- * flv/m3u8 直链）时，服务端即时起一个 ffmpeg 把源流转推进 MediaMTX，
- * 观众改为播放平台自己的 HLS 输出（/hls/od_<roomId>/index.m3u8）。
+ * 导入频道转推（redirect 房：源为第三方 flv/m3u8 直链）。
  *
- * 为什么要转推：
- * 1) 协议统一——App 端播放器（expo-video）只支持 HLS，flv 直链在 App 上无法播放；
- * 2) 签名/时效——聚合站直链带短时效签名，直链透传过期即黑屏；转推在启动时
- *    使用当下签名，流固化到 MediaMTX 后观众侧与签名无关；
- * 3) CORS/跨域——服务端拉流不受浏览器跨域限制。
+ * 为什么要有转推：
+ * 1) 协议统一——App 播放器（expo-video）只支持 HLS，flv 直链播不了；
+ * 2) 签名/时效——聚合站直链带短时效签名，直链透传过期即黑屏；转推用启动时的签名，
+ *    流固化到 MediaMTX 后观众侧与签名无关；
+ * 3) CORS/跨域——服务端拉流不受浏览器限制。
  *
- * 生命周期：观众打开房间 → ensurePull（有进程复用，无则 spawn）；
- * 清理由 sweep 定时器负责：MediaMTX 上该路径 readersCount==0 持续超过
- * OD_IDLE_KILL_MINUTES（默认 5 分钟）即 kill 进程，不占常驻资源。
+ * 生命周期（2026-11-25 起默认「常驻」）：
+ * - 房间在播（status=active）就一直推，跟有没有观众无关：服务启动时自动拉起全部在播频道，
+ *   之后每 20 秒对账一次——在播缺进程就补、进程挂了就按退避重试、房间下播/被封才停。
+ * - 「下播」的唯一判据是房间状态：巡检（RoomHealthService）探测源不可达会把房间置 idle，
+ *   管理员停用/删除房间、主播下播同理；这时才 kill 转推。
+ * - 源地址被同步机器人刷新（新签名）时，对账检测到 URL 变了会自动用新地址重启。
+ * - `OD_ALWAYS_ON=0` 可退回旧的「按需」模式：观众打开房间才拉，无观众 OD_IDLE_KILL_MINUTES
+ *   分钟后回收。
  *
  * 路径命名 od_<roomId>，鉴权钩子（stream.controller hook）对 od_ 前缀放行
  * （校验 roomId 对应 redirect 房存在）。
  */
-import { Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
+import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { spawn, type ChildProcessByStdio } from "child_process";
 import type { Readable } from "stream";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
 import { getRoom } from "../common/room-store";
+import { q } from "../common/mysql";
 import { config } from "../config/config";
 
 const UA =
@@ -30,22 +34,61 @@ const UA =
 /** stdout 忽略（flv 无尽输出防内存积压），stderr 保留供 DTS 检测 */
 type PullProc = ChildProcessByStdio<null, null, Readable>;
 
+interface PullRec {
+  proc: PullProc;
+  startedAt: number;
+  transcode: boolean;
+  /** 启动时使用的源地址：源被刷新后与房间当前地址不一致 → 需要用新地址重启 */
+  src: string;
+  /** 连续失败次数（成功跑稳后清零），用于退避 */
+  retries: number;
+  /** 下一次允许尝试的时间（失败退避） */
+  nextAttemptAt: number;
+}
+
+/** 失败退避：3s 起，每次翻倍，最长 60s（源站抖动时快速恢复，源真没了也不会疯狂重试） */
+export function retryDelayMs(retries: number): number {
+  return Math.min(60_000, 3_000 * 2 ** Math.max(0, Math.min(retries, 5)));
+}
+
 @Injectable()
-export class OnDemandPullService implements OnModuleDestroy {
+export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OnDemandPullService.name);
   /** roomId → 转推进程 */
-  private readonly procs = new Map<string, { proc: PullProc; startedAt: number; transcode: boolean }>();
-  /** roomId → 最后一次观众触发时间（ensurePull 刷新） */
+  private readonly procs = new Map<string, PullRec>();
+  /** roomId → 最后一次观众触发时间（仅按需模式使用） */
   private readonly lastActive = new Map<string, number>();
   /** roomId → 是否已自动升级转码（直拷 DTS 报错后升级一次，防循环升级） */
   private readonly upgraded = new Set<string>();
+  /** 运行超过这个时长视为「跑稳了」，失败计数清零 */
+  private readonly stableMs = 60_000;
   private sweepTimer: NodeJS.Timeout | null = null;
-  private readonly maxPulls = Number(process.env.OD_MAX_PULLS ?? config.maxTotalPulls ?? 8);
+  private bootTimer: NodeJS.Timeout | null = null;
+  /** 常驻模式：房间在播就一直推（默认开）；设 OD_ALWAYS_ON=0 退回按需 */
+  private readonly alwaysOn = (process.env.OD_ALWAYS_ON ?? "1") !== "0";
+  /**
+   * 并发上限：常驻模式默认不设上限（要求是「在播就必须推」）；
+   * 机器带宽/内存吃紧时用 OD_MAX_PULLS 显式限制（超出的频道会排队，等有槽位再拉）。
+   */
+  private readonly maxPulls = Number(
+    process.env.OD_MAX_PULLS ?? (this.alwaysOn ? 0 : (config.maxTotalPulls ?? 8)),
+  );
   private readonly idleKillMs = Number(process.env.OD_IDLE_KILL_MINUTES ?? 5) * 60_000;
+  /** 上限打满时别每分钟刷日志 */
+  private lastCapLogAt = 0;
+
+  onModuleInit(): void {
+    if (!this.alwaysOn) return;
+    // 等数据库 / MediaMTX 就绪再拉起；之后每 20 秒对账（补拉、重启、停掉已下播的）
+    this.bootTimer = setTimeout(() => void this.sweep(), 5_000);
+    this.bootTimer.unref?.();
+    this.startSweep(20_000);
+  }
 
   onModuleDestroy(): void {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
-    for (const [id, v] of this.procs) {
+    if (this.bootTimer) clearTimeout(this.bootTimer);
+    for (const [, v] of this.procs) {
       try {
         v.proc.kill("SIGKILL");
       } catch {
@@ -65,52 +108,25 @@ export class OnDemandPullService implements OnModuleDestroy {
     this.lastActive.set(roomId, Date.now());
 
     const playUrl = `/hls/od_${roomId}/index.m3u8`;
-    if (this.procs.has(roomId)) return { playUrl, reused: true };
-
-    if (this.procs.size >= this.maxPulls) {
-      throw new BizException(ErrorCode.RATE_LIMITED, "当前转推路数已满，请稍后再试", 429);
+    const running = this.procs.get(roomId);
+    if (running) {
+      // 常驻模式下源地址可能已被同步机器人刷新：观众触发时顺便校正
+      if (this.alwaysOn && running.src !== room.playbackUrl) {
+        this.logger.log(`[od:${roomId}] 源地址已更新，用新地址重启转推`);
+        this.stopPull(roomId);
+      } else {
+        return { playUrl, reused: true };
+      }
     }
 
-    const src = /^https?:\/\//i.test(room.playbackUrl)
-      ? room.playbackUrl
-      : `${(config.appBaseUrl ?? "http://127.0.0.1:3000").replace(/\/+$/, "")}${room.playbackUrl}`;
-    const target = `rtmp://127.0.0.1:1935/od_${roomId}`;
-    const transcode = this.upgraded.has(roomId);
-
-    const proc = this.spawnPull(src, target, transcode);
-    this.procs.set(roomId, { proc, startedAt: Date.now(), transcode });
-    logProc(this.logger, roomId, proc.pid, src, transcode);
-
-    // stderr：DTS 错误（B帧流直拷必报）→ kill 并标记升级转码，观众重试时用转码拉起
-    proc.stderr.on("data", (c: Buffer) => {
-      const errText = String(c);
-      if (errText.trim()) this.logger.warn(`[od:${roomId}] ffmpeg: ${errText.slice(0, 300)}`);
-      if (!transcode && /Non-monotonous DTS|Invalid DTS/i.test(errText)) {
-        if (!this.upgraded.has(roomId)) {
-          this.upgraded.add(roomId);
-          this.logger.warn(`[od:${roomId}] 直拷 DTS 报错，标记升级转码后由本次/下次观众触发重拉`);
-          this.stopPull(roomId);
-        }
-      }
-    });
-
-    // 退出：源断流/签名过期/被 sweep 清理 → 登记移除（观众下次打开会重新 ensurePull）
-    proc.on("close", (code) => {
-      if (this.procs.get(roomId)?.proc === proc) {
-        this.procs.delete(roomId);
-        this.logger.log(`[od:${roomId}] 转推进程退出 code=${code}`);
-      }
-    });
-    proc.on("error", (e) => {
-      this.logger.warn(`[od:${roomId}] ffmpeg 错误: ${e.message}`);
-      if (this.procs.get(roomId)?.proc === proc) this.procs.delete(roomId);
-    });
-
-    this.startSweep();
+    if (this.capReached()) {
+      throw new BizException(ErrorCode.RATE_LIMITED, "当前转推路数已满，请稍后再试", 429);
+    }
+    await this.startPull(roomId, room.playbackUrl);
     return { playUrl, reused: false };
   }
 
-  /** 手动停止某个房间的转推（可选运维） */
+  /** 手动停止某个房间的转推（管理员停用 / 删除房间时调用） */
   stopPull(roomId: string): void {
     const v = this.procs.get(roomId);
     if (!v) return;
@@ -121,6 +137,173 @@ export class OnDemandPullService implements OnModuleDestroy {
       /* 忽略 */
     }
     this.logger.log(`[od:${roomId}] 转推已停止`);
+  }
+
+  /** 启动一路转推（调用方负责容量与状态判断） */
+  private async startPull(roomId: string, playbackUrl: string): Promise<void> {
+    if (this.procs.has(roomId)) return;
+    const src = /^https?:\/\//i.test(playbackUrl)
+      ? playbackUrl
+      : `${(config.appBaseUrl ?? "http://127.0.0.1:3000").replace(/\/+$/, "")}${playbackUrl}`;
+    const target = `rtmp://127.0.0.1:1935/od_${roomId}`;
+    const transcode = this.upgraded.has(roomId);
+
+    const proc = this.spawnPull(src, target, transcode);
+    const rec: PullRec = { proc, startedAt: Date.now(), transcode, src, retries: 0, nextAttemptAt: 0 };
+    this.procs.set(roomId, rec);
+    this.logger.log(
+      `[od:${roomId}] 转推启动 pid=${proc.pid ?? "?"} ← ${src.slice(0, 60)}… (${transcode ? "转码" : "直拷"})`,
+    );
+
+    // stderr：DTS 错误（B帧流直拷必报）→ kill 并标记升级转码，对账时用转码重新拉起
+    proc.stderr.on("data", (c: Buffer) => {
+      const errText = String(c);
+      if (errText.trim()) this.logger.warn(`[od:${roomId}] ffmpeg: ${errText.slice(0, 300)}`);
+      if (!transcode && /Non-monotonous DTS|Invalid DTS/i.test(errText)) {
+        if (!this.upgraded.has(roomId)) {
+          this.upgraded.add(roomId);
+          this.logger.warn(`[od:${roomId}] 直拷 DTS 报错，改为转码重新拉起`);
+          this.stopPull(roomId);
+        }
+      }
+    });
+
+    // 退出：源断流 / 签名过期 / 房间下播停推。常驻模式下由对账按退避自动重拉。
+    proc.on("close", (code) => {
+      const cur = this.procs.get(roomId);
+      if (cur?.proc !== proc) return; // 已被替换/手动停止
+      this.procs.delete(roomId);
+      const ranMs = Date.now() - rec.startedAt;
+      const retries = ranMs >= this.stableMs ? 0 : rec.retries + 1;
+      if (this.alwaysOn) {
+        this.logger.warn(
+          `[od:${roomId}] 转推进程退出 code=${code}（跑了 ${Math.round(ranMs / 1000)}s），` +
+            `${Math.round(retryDelayMs(retries) / 1000)}s 后重试`,
+        );
+        // 记录退避时间，对账循环据此决定何时重拉（房间已下播则不会再拉）
+        this.pendingRetry.set(roomId, { at: Date.now() + retryDelayMs(retries), retries });
+      } else {
+        this.logger.log(`[od:${roomId}] 转推进程退出 code=${code}`);
+      }
+    });
+    proc.on("error", (e) => {
+      this.logger.warn(`[od:${roomId}] ffmpeg 错误: ${e.message}`);
+      if (this.procs.get(roomId)?.proc === proc) this.procs.delete(roomId);
+    });
+  }
+
+  /** roomId → 失败退避信息（进程已退出、等待重拉） */
+  private readonly pendingRetry = new Map<string, { at: number; retries: number }>();
+
+  private capReached(): boolean {
+    if (this.maxPulls <= 0) return false; // 0 = 不限制
+    if (this.procs.size < this.maxPulls) return false;
+    if (Date.now() - this.lastCapLogAt > 60_000) {
+      this.lastCapLogAt = Date.now();
+      this.logger.warn(`转推路数已达上限 ${this.maxPulls}（OD_MAX_PULLS），其余频道等待槽位`);
+    }
+    return true;
+  }
+
+  private startSweep(intervalMs = 60_000): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => void this.sweep(), intervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  /**
+   * 对账（常驻模式每 20 秒）：
+   * 1) 已下播 / 被封 / 被删的房间 → 停推；
+   * 2) 在播房间的源地址变了（同步机器人换了新签名）→ 用新地址重启；
+   * 3) 在播但没进程（服务刚启动 / 进程挂了 / 之前被上限挡住）→ 补拉（带退避）；
+   * 4) 按需模式额外做旧的「无观众回收」。
+   */
+  private async sweep(): Promise<void> {
+    if (!this.alwaysOn) {
+      await this.sweepOnDemand();
+      return;
+    }
+
+    let active: Map<string, string> | null = null;
+    try {
+      const rows = await q<{ id: string; playback_url: string | null }>(
+        `SELECT id, playback_url FROM rooms
+          WHERE room_type = 'redirect' AND status = 'active' AND banned = 0
+            AND playback_url IS NOT NULL AND playback_url <> ''`,
+      );
+      active = new Map(rows.map((r) => [r.id, r.playback_url ?? ""]));
+    } catch (e) {
+      // 数据库暂时不可用：不要误停任何转推，下一轮再对账
+      this.logger.warn(`转推对账读房间失败（本轮跳过）: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+
+    // 1/2) 停掉不该在推的；源地址变了的用新地址重启
+    for (const roomId of [...this.procs.keys()]) {
+      const url = active.get(roomId);
+      if (url === undefined) {
+        this.logger.log(`[od:${roomId}] 房间已下播/被封/被删，停止转推`);
+        this.stopPull(roomId);
+        this.pendingRetry.delete(roomId);
+        continue;
+      }
+      const rec = this.procs.get(roomId);
+      if (rec && rec.src !== url) {
+        this.logger.log(`[od:${roomId}] 源地址已更新，用新地址重启转推`);
+        this.stopPull(roomId);
+      }
+    }
+
+    // 3) 在播但没进程 → 补拉（退避期内跳过）
+    const now = Date.now();
+    for (const [roomId, url] of active) {
+      if (this.procs.has(roomId)) continue;
+      const wait = this.pendingRetry.get(roomId);
+      if (wait && now < wait.at) continue;
+      if (this.capReached()) break; // 上限打满：保留退避信息，下一轮继续
+      try {
+        await this.startPull(roomId, url);
+        this.pendingRetry.delete(roomId);
+      } catch (e) {
+        const retries = (wait?.retries ?? 0) + 1;
+        this.pendingRetry.set(roomId, { at: now + retryDelayMs(retries), retries });
+        this.logger.warn(
+          `[od:${roomId}] 拉起失败: ${e instanceof Error ? e.message : String(e)}（${Math.round(
+            retryDelayMs(retries) / 1000,
+          )}s 后重试）`,
+        );
+      }
+    }
+  }
+
+  /** 旧行为（OD_ALWAYS_ON=0）：无观众超时回收 */
+  private async sweepOnDemand(): Promise<void> {
+    if (this.procs.size === 0) return;
+    let readers: Map<string, number> | null = null;
+    try {
+      const api = (config.mediamtxApi ?? "").replace(/\/+$/, "");
+      if (api) {
+        const resp = await fetch(`${api}/v3/paths/list`, { signal: AbortSignal.timeout(4000) });
+        const body = (await resp.json()) as { items?: { name: string; readersCount?: number }[] };
+        readers = new Map((body.items ?? []).map((it) => [it.name, it.readersCount ?? 0]));
+      }
+    } catch {
+      /* MediaMTX 不可达时跳过本轮 readers 判定，仅按时间兜底 */
+    }
+    const now = Date.now();
+    for (const [roomId, v] of [...this.procs]) {
+      const rc = readers?.get(`od_${roomId}`);
+      const idleFor = now - Math.max(this.lastActive.get(roomId) ?? v.startedAt, v.startedAt);
+      const hasReader = readers === null ? true : (rc ?? 0) > 0;
+      if (hasReader) {
+        this.lastActive.set(roomId, now);
+        continue;
+      }
+      if (idleFor >= this.idleKillMs || now - v.startedAt > 30 * 60_000) {
+        this.logger.log(`[od:${roomId}] 无观众超过 ${Math.round(idleFor / 60_000)} 分钟，回收转推`);
+        this.stopPull(roomId);
+      }
+    }
   }
 
   /** spawn ffmpeg：直拷优先（参数与 external 管道一致），升级转码时用 libx264 */
@@ -175,53 +358,4 @@ export class OnDemandPullService implements OnModuleDestroy {
       ),
     });
   }
-
-  /** sweep：无人观看的转推自动回收（MediaMTX readers==0 持续超时限 → kill） */
-  private startSweep(): void {
-    if (this.sweepTimer) return;
-    this.sweepTimer = setInterval(() => void this.sweep(), 60_000);
-    this.sweepTimer.unref?.();
-  }
-
-  private async sweep(): Promise<void> {
-    if (this.procs.size === 0) return;
-    let readers: Map<string, number> | null = null;
-    try {
-      const api = (config.mediamtxApi ?? "").replace(/\/+$/, "");
-      if (api) {
-        const resp = await fetch(`${api}/v3/paths/list`, { signal: AbortSignal.timeout(4000) });
-        const body = (await resp.json()) as { items?: { name: string; readersCount?: number }[] };
-        readers = new Map((body.items ?? []).map((it) => [it.name, it.readersCount ?? 0]));
-      }
-    } catch {
-      /* MediaMTX 不可达时跳过本轮 readers 判定，仅按时间兜底 */
-    }
-    const now = Date.now();
-    for (const [roomId, v] of [...this.procs]) {
-      const rc = readers?.get(`od_${roomId}`);
-      const idleFor = now - Math.max(this.lastActive.get(roomId) ?? v.startedAt, v.startedAt);
-      // 有观众 → 刷新活跃；无观众且(运行超过 idle 时限 或 观众 30 分钟未活动) → 回收
-      const hasReader = readers === null ? true : (rc ?? 0) > 0;
-      if (hasReader) {
-        this.lastActive.set(roomId, now);
-        continue;
-      }
-      if (idleFor >= this.idleKillMs || now - v.startedAt > 30 * 60_000) {
-        this.logger.log(`[od:${roomId}] 无观众超过 ${Math.round(idleFor / 60_000)} 分钟，回收转推`);
-        this.stopPull(roomId);
-      }
-    }
-  }
-}
-
-function logProc(
-  logger: Logger,
-  roomId: string,
-  pid: number | undefined,
-  src: string,
-  transcode: boolean,
-): void {
-  logger.log(
-    `[od:${roomId}] 按需转推启动 pid=${pid ?? "?"} ← ${src.slice(0, 60)}… (${transcode ? "转码" : "直拷"})`,
-  );
 }
