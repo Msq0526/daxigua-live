@@ -4,7 +4,7 @@
 //
 // 适合国内服务器 / 本机 Docker Desktop：services.gradle.org、plugins.gradle.org 直连经常超时或被掐断。
 // 只改写仓库地址（顺序、过滤规则都不变），仓库里没有的组件照样回不到官方源——镜像站缺某个新版本时
-// 去掉这个脚本重新构建即可。
+// 去掉这个脚本重新构建即可。例外见文件末尾：改写不到的那一段仓库保持「官方源优先、镜像兜底」。
 //
 // Gradle 发行包本身（gradle-x.y-bin.zip）不归这里管：那个在 gradle-wrapper.properties 里，
 // 由 build-apk.sh 的 GRADLE_DIST_MIRROR 改写。
@@ -44,4 +44,26 @@ settingsEvaluated { settings ->
 allprojects {
   buildscript.repositories.configureEach(rewrite)
   repositories.configureEach(rewrite)
+}
+
+// React Native 的构建插件是以「includeBuild」带进来的，它的 settings.gradle 里自己声明了一段 buildscript
+// （声明在 settings 文件里，上面几种 hook 都覆盖不到它）。这一段不改写它声明的仓库——官方源照旧排第一；
+// 只在后面追加国内镜像兜底：官方源连不上（plugins.gradle.org 被掐断）时，Gradle 会自动换下一个仓库找。
+beforeSettings { settings ->
+  try {
+    Closure isMirror = { repo ->
+      repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://maven.aliyun.com/")
+    }
+    def repos = settings.buildscript.repositories
+    repos.maven { url = new URI("https://maven.aliyun.com/repository/public") }
+    repos.maven { url = new URI("https://maven.aliyun.com/repository/gradle-plugin") }
+    // 脚本之后声明的仓库挪到镜像前面（挪完再触发本回调时它已经在最前，不会循环）
+    repos.whenObjectAdded { repo ->
+      if (isMirror(repo) || repos.first() == repo) return
+      repos.remove(repo)
+      repos.addFirst(repo)
+    }
+  } catch (Throwable ignored) {
+    // 老版本 Gradle 没有 beforeSettings / 这些 API：忽略
+  }
 }
