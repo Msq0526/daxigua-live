@@ -12,6 +12,9 @@
  *   之后每 20 秒对账一次——在播缺进程就补、进程挂了就按退避重试、房间下播/被封才停。
  * - 「下播」的唯一判据是房间状态：巡检（RoomHealthService）探测源不可达会把房间置 idle，
  *   管理员停用/删除房间、主播下播同理；这时才 kill 转推。
+ * - 宽限期：刚导入的频道要等巡检确认才是 active，这会儿观众打开由 ensurePull 立即拉起；
+ *   转推起不满 idleGraceMs（90 秒）时，对账不会因为房间不在播就掐它（给巡检留出确认源的时间），
+ *   超过宽限期仍不在播才停。被封 / 被删 / 播放源换了不受宽限期保护，照旧立即停。
  * - 源地址被同步机器人刷新（新签名）时，对账检测到 URL 变了会自动用新地址重启。
  * - `OD_ALWAYS_ON=0` 可退回旧的「按需」模式：观众打开房间才拉，无观众 OD_IDLE_KILL_MINUTES
  *   分钟后回收。
@@ -71,6 +74,11 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly upgraded = new Set<string>();
   /** 运行超过这个时长视为「跑稳了」，失败计数清零 */
   private readonly stableMs = 60_000;
+  /**
+   * 刚拉起的转推至少观察这么久：巡检 45 秒一轮，给观众刚打开、巡检还没确认源的频道留出被确认的时间。
+   * 对账补拉的转推在宽限期内被巡检改判 idle 也同样先留着——只是最多晚停 90 秒，极少发生。
+   */
+  private readonly idleGraceMs = 90_000;
   private sweepTimer: NodeJS.Timeout | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
   /** 常驻模式：房间在播就一直推（默认开）；设 OD_ALWAYS_ON=0 退回按需 */
@@ -222,7 +230,8 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * 对账（常驻模式每 20 秒）：
-   * 1) 已下播 / 被封 / 被删的房间 → 停推；
+   * 1) 被封 / 被删 / 播放源不再是第三方直链 → 立即停推；房间还在、只是不在播（status≠active）的，
+   *    转推起不满 idleGraceMs 的先留着等巡检确认，超过宽限期才停；
    * 2) 在播房间的源地址变了（同步机器人换了新签名）→ 用新地址重启；
    * 3) 在播但没进程（服务刚启动 / 进程挂了 / 之前被上限挡住）→ 补拉（带退避）；
    * 4) 按需模式额外做旧的「无观众回收」。
@@ -233,41 +242,64 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    // roomId → 源地址：在播且没被封（该推的）
     let active: Map<string, string> | null = null;
+    // roomId → 源地址：没被封、源还是直链，但 status 不是 active（不主动拉，只用来判断要不要停）
+    const notActive = new Map<string, string>();
     try {
-      const rows = await q<{ id: string; playback_url: string | null }>(
-        `SELECT id, playback_url FROM rooms
-          WHERE room_type = 'redirect' AND status = 'active' AND banned = 0
-            AND playback_url IS NOT NULL AND playback_url <> ''`,
+      // 不按 status 过滤：要能看见 idle 房，才分得清「房间没了」和「只是巡检还没确认」
+      const rows = await q<{ id: string; playback_url: string | null; status: string; banned: number }>(
+        `SELECT id, playback_url, status, banned FROM rooms
+          WHERE room_type = 'redirect' AND playback_url IS NOT NULL AND playback_url <> ''`,
       );
       // 常驻转推只针对第三方直链。后台「外部直播源」建的房间 playback_url 是平台自己转推出来的
       // /hls/ext_…（要带播放凭据才能取），不是源地址：拿它当源只会 403 后无限重试，
       // 那类房间的拉流由 ExternalService 负责，这里不碰。
-      active = new Map(rows.filter((r) => isDirectSourceUrl(r.playback_url)).map((r) => [r.id, r.playback_url ?? ""]));
+      active = new Map<string, string>();
+      for (const r of rows) {
+        // 被封的也不进任何一张表：对账时查不到 → 立即停，不享受宽限期
+        if (r.banned || !isDirectSourceUrl(r.playback_url)) continue;
+        (r.status === "active" ? active : notActive).set(r.id, r.playback_url);
+      }
     } catch (e) {
       // 数据库暂时不可用：不要误停任何转推，下一轮再对账
       this.logger.warn(`转推对账读房间失败（本轮跳过）: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
 
+    const now = Date.now();
     // 1/2) 停掉不该在推的；源地址变了的用新地址重启
     for (const roomId of [...this.procs.keys()]) {
+      const rec = this.procs.get(roomId);
+      if (!rec) continue;
       const url = active.get(roomId);
       if (url === undefined) {
-        this.logger.log(`[od:${roomId}] 房间已下播/被封/被删，停止转推`);
-        this.stopPull(roomId);
-        this.pendingRetry.delete(roomId);
+        if (!notActive.has(roomId)) {
+          // 查不到 = 被删 / 被封 / 播放源不再是第三方直链
+          this.logger.log(`[od:${roomId}] 房间已删除/被封/播放源已变更，停止转推`);
+          this.stopPull(roomId);
+          this.pendingRetry.delete(roomId);
+          continue;
+        }
+        // 房间在、没被封，只是不在播（巡检还没确认，或已判死）。刚起的转推先留着等巡检确认，
+        // 不能把观众正在看的流掐掉；宽限期内不刷日志（20 秒一轮会重复刷）。
+        // 源地址变了也先不重启：重启会重置 startedAt、变相延长宽限，等房间在播后再用新地址重启。
+        if (now - rec.startedAt >= this.idleGraceMs) {
+          this.logger.log(
+            `[od:${roomId}] 房间不在播已超过宽限期 ${Math.round(this.idleGraceMs / 1000)}s，停止转推`,
+          );
+          this.stopPull(roomId);
+          this.pendingRetry.delete(roomId);
+        }
         continue;
       }
-      const rec = this.procs.get(roomId);
-      if (rec && rec.src !== url) {
+      if (rec.src !== url) {
         this.logger.log(`[od:${roomId}] 源地址已更新，用新地址重启转推`);
         this.stopPull(roomId);
       }
     }
 
     // 3) 在播但没进程 → 补拉（退避期内跳过）
-    const now = Date.now();
     for (const [roomId, url] of active) {
       if (this.procs.has(roomId)) continue;
       const wait = this.pendingRetry.get(roomId);
