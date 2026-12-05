@@ -11,6 +11,7 @@ import { AppModule } from "./app.module";
 import { AllExceptionsFilter } from "./common/filters";
 import { TransformInterceptor } from "./common/interceptor";
 import { maintenanceGuard } from "./common/maintenance";
+import { navPageGuard } from "./common/nav-page";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
 import { authorizeStreamPath, streamPathOf } from "./common/play-session";
@@ -252,6 +253,9 @@ async function bootstrap(): Promise<void> {
         !req.path.startsWith("/hls") && compression.filter(req, res),
     }),
   );
+
+  // ── 域名导航页：导航域名（NAV_DOMAIN）的首页返回「首用 / 备用 / 收藏域名」，其余请求不受影响 ──
+  app.use(navPageGuard());
 
   // 收款码图片目录：后台上传的支付二维码（/qr/current 302 到这里）
   const qrDir = path.resolve(process.cwd(), "apps/server/uploads/qr");

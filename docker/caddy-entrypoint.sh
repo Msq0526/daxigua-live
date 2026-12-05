@@ -2,6 +2,7 @@
 # HTTPS / 反向代理容器入口：按环境变量生成 Caddyfile 后启动 Caddy。
 #
 #   DOMAINS=live.example.com,backup.example.com   → HTTPS，一张证书覆盖全部域名，80 自动跳 HTTPS
+#   NAV_DOMAIN=nav.example.com                    （可选）域名导航页的域名：一并签证书、一并反代
 #   HTTPS_PORT=8443                               （可选）443 映射到的对外端口：跳转地址里要带上它
 #   LETSENCRYPT_EMAIL=you@example.com             （可选）证书到期提醒 / Let's Encrypt 注册邮箱
 #   不配 DOMAINS                                  → 纯 HTTP（:80）
@@ -15,6 +16,7 @@ set -e
 
 CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
 DOMAINS="${DOMAINS:-}"
+NAV_DOMAIN="${NAV_DOMAIN:-}"
 EMAIL="${LETSENCRYPT_EMAIL:-}"
 HTTPS_PORT="${HTTPS_PORT:-443}"
 
@@ -25,10 +27,15 @@ GLOBAL_OPTS=""
 REDIRECT_BLOCK=""
 if [ -n "$DOMAINS" ]; then
   SITE=""
-  # 逗号 / 中文逗号 / 空格分隔；去掉协议与路径
-  for raw in $(printf '%s' "$DOMAINS" | tr ',，' '   '); do
-    d="$(printf '%s' "$raw" | sed -e 's#^https\?://##' -e 's#/.*$##')"
-    [ -n "$d" ] && SITE="${SITE} https://${d},"
+  # 逗号 / 中文逗号 / 空格分隔；去掉协议 / 路径 / 端口（容器里固定监听 443，对外端口由 HTTPS_PORT 映射）。
+  # 导航域名（NAV_DOMAIN）也在列表里：同一张证书、同一份反代；两个变量里重复列了同一个域名的只算一次
+  SEEN=" "
+  for raw in $(printf '%s' "${DOMAINS},${NAV_DOMAIN}" | tr ',，' '   '); do
+    d="$(printf '%s' "$raw" | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's#:.*$##')"
+    [ -n "$d" ] || continue
+    case "$SEEN" in *" $d "*) continue ;; esac
+    SEEN="${SEEN}${d} "
+    SITE="${SITE} https://${d},"
   done
   SITE="${SITE%,}"
   if [ -z "$SITE" ]; then
@@ -54,6 +61,9 @@ if [ -n "$DOMAINS" ]; then
   fi
 else
   echo "[caddy] 纯 HTTP（未配置 DOMAINS）"
+  if [ -n "$NAV_DOMAIN" ]; then
+    echo "[caddy] 配了导航域名（${NAV_DOMAIN}）但没配 DOMAINS：没有 HTTPS，导航页只在用这个域名按 HTTP 访问时生效"
+  fi
 fi
 
 {

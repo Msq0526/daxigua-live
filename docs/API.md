@@ -738,12 +738,12 @@ TVBox/OK影视/影视仓等壳 App 的直播源接口（**会员专享，token �
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/vod/list` | 登录 | 影视卡片列表（按 `sort` 升序）。**只回 `id/name/cover/category/sort`，绝不返回 url** |
-| GET | `/api/vod/:id/play` | 登录 + **会员** | 播放地址下发 `{playUrl}`；非会员 `403 {"code":403,"message":"开通会员后可观看"}` |
-| GET | `/api/admin/vod/list` | 管理员 | 全量列表（含 url） |
-| POST | `/api/admin/vod/create` | 管理员 | 新增 `{name, url, cover?, category?, sort?}`；url 须 http(s)/rtmp(s) 开头 ≤512 |
-| PUT | `/api/admin/vod/update` | 管理员 | 更新 `{id, ...同上（均可选，未传保持原值）}` |
-| DELETE | `/api/admin/vod/delete` | 管理员 | 删除 `{id}` |
+| GET | `/api/vod/list` | 登录 | 影视卡片列表（按 `sort` 升序）。**只回 `id/name/cover/category/sort`，绝不返回 url**；`?tag=<标签id>` 按标签筛选。后台上传的视频封面是站内地址，这里补成完整地址：主机取这次请求访问的域名（见 14.7「播放与封面」） |
+| GET | `/api/vod/:id/play` | 登录 + **会员** | 播放地址下发 `{playUrl}`；非会员 `403 {"code":403,"message":"开通会员后可观看"}`。后台上传的视频（见 14.7）在这里下发带 12 小时签名令牌的本站地址，主机同样是这次请求访问的域名 |
+| GET | `/api/admin/vod/list` | 管理员 | 直链全量列表（含 url）。**不含**后台上传的视频（它们由 14.7 的视频库管理） |
+| POST | `/api/admin/vod/create` | 管理员 | 新增 `{name, url, cover?, category?, sort?, tagIds?}`；url 须 http(s)/rtmp(s) 开头 ≤512 |
+| PUT | `/api/admin/vod/update` | 管理员 | 更新 `{id, ...同上（均可选，未传保持原值）}`；对上传的视频调用会被拒绝（提示去视频库操作） |
+| DELETE | `/api/admin/vod/delete` | 管理员 | 删除 `{id}`；对上传的视频调用会被拒绝 |
 
 - 表 `vod_sources`（迁移 `apps/server/db/migrations/011_vod.sql`）：
   `id VARCHAR(32) PK / name / url / cover 可空 / category 默认'电视剧' / sort 默认0 / created_at BIGINT`，预置 3 条公开测试流
@@ -756,7 +756,57 @@ TVBox/OK影视/影视仓等壳 App 的直播源接口（**会员专享，token �
   🎬 影视点播 / 📺 外部直播源 / 🤖 TVBox 订阅）；旧路由 `/admin/vod`、`/external`（有权限态）
   均重定向到 `/admin/content` 避免死链
 - 单测：`apps/server/src/vod/vod.controller.spec.ts`（列表排序与无 url 断言、
-  未登录 401 由 AuthGuard 保证、会员/非会员 play、admin CRUD 校验与 NOT_FOUND）
+  未登录 401 由 AuthGuard 保证、会员/非会员 play、admin CRUD 校验与 NOT_FOUND、上传视频的 play 与直链接口拒改、
+  走备用域名进来时封面 / 播放地址按请求的主机拼）
+
+---
+
+## 14.7 视频库（后台上传视频）`/api/admin/vod-upload`、`/api/vod-media`、`/api/vod-cover`
+
+管理员把本地视频传到本站：浏览器分片上传（每片 8MB）→ 服务端合并 → 用 ffprobe 看编码 →
+原样保留 / 重新封装 / 转成 MP4（H.264）→ 截封面 → 写入 `vod_sources`（`url = local://<上传id>`）并绑定标签。
+处理完成的视频就是一条普通影视条目：用户在 `/vod` 按标签筛选、`/api/vod/:id/play` 拿地址观看，会员校验不变，网页和 App 都不用改。
+
+**管理接口**（`/api/admin/vod-upload/*`，管理员 + 权限点 `content.upload`；超管恒可）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/config` | `{maxBytes, chunkSize, allowExts, policy, freeBytes}`：单个上限、分片大小、允许的扩展名、转换策略、磁盘剩余 |
+| POST | `/init` | `{fileName, size, mime?, title?, category?, tagIds?}` → `{id, chunkSize, received, resumed}`。同一管理员、同名同大小的「上传中」会话直接复用（`received` = 已收到的分片序号，续传用）。同时最多 5 个未完成的上传 |
+| PUT | `/chunk?uploadId=&index=` | 请求体 = 这一片的二进制（`application/octet-stream`），服务端流式写盘；同一片重发是幂等的 |
+| GET | `/status?uploadId=` | `{id, status, received, bytesReceived, total, progress, vodId, error}` |
+| POST | `/complete` | `{id}`：分片齐全 → 状态 `merging` 并交给后台处理（立即返回，页面轮询 status / list） |
+| POST | `/abort` | `{id}`：放弃还在上传的（删分片和记录）；已在处理 / 完成的返回 409 |
+| GET | `/list?status=&tag=&kw=&page=&pageSize=` | `{total, items}`：视频库列表。`status` = `uploading/merging/processing/ready/failed`，`tag` 标签 id，`kw` 标题 / 文件名 |
+| POST | `/update` | `{id, title?, category?, sort?, tagIds?}`：入库前改上传记录，入库后改影视条目 |
+| POST | `/delete` | `{id}`：连文件一起删（正在处理的先取消）；入库了的连影视条目一起删 |
+| POST | `/batch-delete` | `{ids}` → `{removed}` |
+| POST | `/reprocess` | `{id}`：处理失败的重新排队（原片或成品还在才行） |
+
+列表条目：`{id, vodId, title, category, sort, tagIds, fileName, size, fileSize, status, error, durationMs, width, height, transcoded, cover, playCount, progress, createdAt}`；
+`cover` 是站内地址 `/api/vod-cover/<上传id>`，`progress` 只对上传中 / 处理中有意义（0-100）。
+
+**播放与封面**（不带登录态：网页播放器和 App 都不带请求头，凭据在地址里）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/vod-media/:id/:token/video` | `:token` 是 `/api/vod/:id/play` 下发的签名令牌（`scope=vod`、绑定视频 id、12 小时有效）；校验不过 403。响应支持 `Range`（`sendFile`），`Cache-Control: private, max-age=3600, no-transform` |
+| GET | `/api/vod-cover/:uploadId` | 封面图（公开，`max-age=86400`） |
+
+- 地址里的主机是**这次请求访问的域名**（`Host` 头，含端口；`/api/vod/list`、`/api/vod/hot` 里补全的封面地址同理），协议取后台的「站点对外地址」：
+  用户走备用域名 / IP 进来，拿到的就是备用域名 / IP 的地址，App 自动切换域名后照样能播能显示封面。
+  请求的主机是 localhost / 回环 / 容器内部名字时（代理没透传、内部调用）沿用「站点对外地址」。实现：`apps/server/src/common/site-base.ts`。
+
+- 状态流转：`uploading → merging → processing → ready`，任一步出错 → `failed`（`error` 里是原因，可 `/reprocess`）。
+  平台重启后 `merging / processing` 的任务自动接着做；48 小时没动静的 `uploading` 会话每小时清一次。
+- 带 `scope` 的令牌（播放地址、TVBox 订阅）不能当登录态用（`verifySessionToken` 直接拒绝）。
+- 配置：`VOD_DIR`（文件根目录，Docker 部署是数据卷 `/app/videos`）；后台「系统设置 → 影视 · 视频上传」里的
+  `vod_upload_max_mb`（默认 5120）、`vod_upload_transcode`（`auto` / `off`）。
+- 表 `vod_uploads`（迁移 `032_vod_uploads.sql`）。
+- 单测：`apps/server/src/vod-upload/vod-upload.util.spec.ts`（分片规划、ffprobe 解析、处理决策、ffmpeg 参数）、
+  `vod-upload.service.spec.ts`（真实临时目录 + mock 数据库：会话 / 分片 / 完成 / 列表 / 编辑 / 删除 / 重试 / 播放地址与令牌 / 路径限制）、
+  `vod-upload-process.spec.ts`（用真实的 ffmpeg / ffprobe 把合并 → 探测 → 保留 / 重新封装 / 转码 → 封面 → 入库整条链路跑一遍，
+  含重启续跑与取消；机器上没有 ffmpeg 时整组跳过）、`apps/server/src/common/site-base.spec.ts`（地址的主机替换规则）。
 
 ---
 

@@ -4,6 +4,7 @@ import { writeAdminAuditLog } from "../common/audit";
 import { AuthGuard, RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { BizException } from "../common/errors";
 import { probePlayable } from "../rooms/room-health.service";
+import { siteBaseForRequest } from "../common/site-base";
 import { VipService } from "../vip/vip.service";
 import {
   createVodSource,
@@ -13,11 +14,13 @@ import {
   listHotVodCards,
   listVodCards,
   listVodCardsByTag,
-  listVodSources,
+  listVodLinkSources,
   updateVodSource,
   type VodSourceInput,
 } from "./vod-store";
 import { listContentTagsBatch } from "../tags/tag-store";
+import { VodUploadService } from "../vod-upload/vod-upload.service";
+import { LOCAL_URL_PREFIX } from "../vod-upload/vod-upload.util";
 
 /** 管理端影视源 CRUD（管理员鉴权；url 仅管理员可见） */
 @Controller("admin/vod")
@@ -26,8 +29,9 @@ export class AdminVodController {
   @Get("list")
   @AdminPerm("content.read")
   async list() {
-    // 管理列表附 tagIds（编辑表单回显所属标签；管理端可见，前台卡片投影仍不带）
-    const rows = await listVodSources();
+    // 管理列表附 tagIds（编辑表单回显所属标签；管理端可见，前台卡片投影仍不带）。
+    // 后台上传的视频不在这里（由「视频库」管理），否则直链表单会把它的播放地址覆盖掉
+    const rows = await listVodLinkSources();
     const tagMap = await listContentTagsBatch("vod", rows.map((r) => r.id));
     return rows.map((r) => ({ ...r, tagIds: tagMap.get(r.id) ?? [] }));
   }
@@ -55,7 +59,9 @@ export class AdminVodController {
     @Req() req: AuthedRequest,
     @Body() body: Partial<VodSourceInput> & { id?: string },
   ) {
-    const row = await updateVodSource(requireId(body.id), body);
+    const id = requireId(body.id);
+    await assertLinkSource(id);
+    const row = await updateVodSource(id, body);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "影视源不存在");
     await writeAdminAuditLog("vod.update", req.user!.sub, { id: row.id, name: row.name });
     return row;
@@ -64,9 +70,11 @@ export class AdminVodController {
   @Delete("delete")
   @AdminPerm("content.write")
   async remove(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
-    const ok = await deleteVodSource(requireId(body.id));
+    const id = requireId(body.id);
+    await assertLinkSource(id);
+    const ok = await deleteVodSource(id);
     if (!ok) throw new BizException(ErrorCode.NOT_FOUND, "影视源不存在");
-    await writeAdminAuditLog("vod.delete", req.user!.sub, { id: body.id });
+    await writeAdminAuditLog("vod.delete", req.user!.sub, { id });
     return { ok: true };
   }
 }
@@ -74,22 +82,28 @@ export class AdminVodController {
 /** 用户端影视点播（登录可见卡片；会员才能拿播放地址） */
 @Controller("vod")
 export class VodController {
-  constructor(private readonly vip: VipService) {}
+  constructor(
+    private readonly vip: VipService,
+    private readonly uploads: VodUploadService,
+  ) {}
 
-  /** 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url；?tag= 按标签过滤 */
+  /**
+   * 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url；?tag= 按标签过滤。
+   * 上传视频的封面要补成完整地址，且按这次请求访问的主机拼：走备用域名进来的，封面才加载得了。
+   */
   @Get("list")
   @UseGuards(AuthGuard)
-  list(@Query("tag") tag?: string) {
+  async list(@Req() req: AuthedRequest, @Query("tag") tag?: string) {
+    const base = await siteBaseForRequest(req);
     const tagId = (tag ?? "").trim();
-    if (tagId) return listVodCardsByTag(tagId);
-    return listVodCards();
+    return tagId ? listVodCardsByTag(tagId, base) : listVodCards(base);
   }
 
   /** 热门影视：按播放量 top100（登录可见卡片，url 仍不下发） */
   @Get("hot")
   @UseGuards(AuthGuard)
-  hot() {
-    return listHotVodCards(100);
+  async hot(@Req() req: AuthedRequest) {
+    return listHotVodCards(100, await siteBaseForRequest(req));
   }
 
   /** 播放地址下发（需登录 + 会员，管理员巡查豁免）：url 只在此按需返回；成功下发计数 +1 */
@@ -107,8 +121,21 @@ export class VodController {
     }
     const row = await getVodSource(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "影片不存在");
+    // 后台上传的视频：文件在本站，地址按需签发（带 12 小时有效的令牌）；还在处理中 / 失败的在这里提示。
+    // 按这次请求访问的主机拼地址：用户走备用域名进来的，拿到的地址在他那里才打得开
+    const playUrl = row.url.startsWith(LOCAL_URL_PREFIX)
+      ? await this.uploads.signPlayUrl(id, String(req.user!.sub), await siteBaseForRequest(req))
+      : row.url;
     await incrVodPlayCount(id);
-    return { playUrl: row.url };
+    return { playUrl };
+  };
+}
+
+/** 直链的编辑 / 删除只管直链：后台上传的视频在「视频库」里管理（直接在这里改会把它的播放地址覆盖掉） */
+async function assertLinkSource(id: string): Promise<void> {
+  const row = await getVodSource(id);
+  if (row?.url.startsWith(LOCAL_URL_PREFIX)) {
+    throw new BizException(ErrorCode.INVALID_AMOUNT, "本地上传的视频请在「内容源管理 → 视频库」里编辑或删除");
   }
 }
 

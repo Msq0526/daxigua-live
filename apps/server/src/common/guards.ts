@@ -78,10 +78,12 @@ export class OptionalAuthGuard implements CanActivate {
  * token 里记录的签发版本（tv）对不上即失效；账号已不存在同样拒绝。
  * 版本号快照有 3s 进程内缓存，吊销时会主动清掉，所以是即时生效的。
  * 数据库异常按「未登录」处理（fail-closed）。
+ * 带 scope 的令牌是专用凭据（TVBox 订阅、视频播放地址里的），放在 URL 里流转、可能被看到，
+ * 一律不能当登录态用——登录令牌本身不带 scope。
  */
 export async function verifySessionToken(token: string): Promise<JwtPayload | null> {
   const payload = await verifyJwt(token);
-  if (!payload?.sub) return null;
+  if (!payload?.sub || payload.scope) return null;
   const { getSessionGuard } = await import("./user-store");
   const g = await getSessionGuard(payload.sub).catch(() => null);
   if (!g || g.banned || g.disabled) return null;

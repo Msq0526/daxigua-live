@@ -8,12 +8,20 @@ export interface TagRow {
   builtin: boolean;
 }
 
-/** 拉标签列表（admin 接口，带 builtin 标记；失败静默空列表不打断表单） */
+/**
+ * 拉标签列表（admin 接口，带 builtin 标记；失败静默空列表不打断表单）。
+ * 管理列表要 rooms.tags 权限：只有上传视频权限（content.upload）的管理员拿不到，退回登录即可见的公开列表，
+ * 否则给他传视频时选不了标签。
+ */
 export async function fetchAdminTags(): Promise<TagRow[]> {
   try {
     return await get<TagRow[]>("/admin/tags/list");
   } catch {
-    return [];
+    try {
+      return (await get<TagRow[]>("/tags/list")).map((t) => ({ ...t, builtin: false }));
+    } catch {
+      return [];
+    }
   }
 }
 

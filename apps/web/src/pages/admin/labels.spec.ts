@@ -28,6 +28,24 @@ describe("audit-labels", () => {
     expect(auditActionLabel("report_resolve")).toBe("举报处理通过");
     expect(auditActionLabel("admin_balance_adjust")).toBe("调整用户余额");
     expect(auditActionLabel("cs_qr_upload")).toBe("上传客服二维码");
+    // 视频库（后台上传的视频）
+    expect(auditActionLabel("vod.upload_complete")).toBe("上传视频完成");
+    expect(auditActionLabel("vod.upload_delete_batch")).toBe("批量删除视频库视频");
+    expect(auditActionLabel("vod.upload_reprocess")).toBe("重试处理视频库视频");
+  });
+
+  it("视频库的服务端 action 都有中文名（写日志的地方在 vod-upload.controller）", () => {
+    for (const a of [
+      "vod.upload_complete",
+      "vod.upload_abort",
+      "vod.upload_update",
+      "vod.upload_delete",
+      "vod.upload_delete_batch",
+      "vod.upload_reprocess",
+    ]) {
+      expect(auditActionLabel(a)).not.toBe(a);
+    }
+    expect(formatAuditDetail({ fileName: "a.mp4", size: 1024 })).toEqual(["文件名: a.mp4", "大小(字节): 1024"]);
   });
 
   it("未知 action 显示原文（不译不猜）", () => {
@@ -91,6 +109,9 @@ describe("permission-labels", () => {
     expect(permissionLabel("users.*")).toBe("用户管理");
     expect(permissionLabel("moderation.*")).toBe("内容治理（封禁/禁言）");
     expect(permissionLabel("rooms.ban")).toBe("直播间管理");
+    expect(permissionLabel("content.upload")).toBe("内容管理 › 上传视频 / 视频库");
+    expect(hasAdminPerm(["content.*"], "content.upload")).toBe(true);
+    expect(hasAdminPerm(["content.import"], "content.upload")).toBe(false);
     expect(permissionLabel("unknown.perm")).toBe("unknown.perm");
     expect(roleLabel("super_admin")).toBe("超级管理员");
     expect(roleLabel("custom_role")).toBe("custom_role");

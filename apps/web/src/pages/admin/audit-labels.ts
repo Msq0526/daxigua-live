@@ -65,6 +65,13 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "vod.create": "新增影视源",
   "vod.update": "编辑影视源",
   "vod.delete": "删除影视源",
+  // 视频库（后台上传的视频）
+  "vod.upload_complete": "上传视频完成",
+  "vod.upload_abort": "放弃上传视频",
+  "vod.upload_update": "编辑视频库视频",
+  "vod.upload_delete": "删除视频库视频",
+  "vod.upload_delete_batch": "批量删除视频库视频",
+  "vod.upload_reprocess": "重试处理视频库视频",
 };
 
 /** 动态模板动作兜底（user_* / withdrawal_* / report_*） */
@@ -122,6 +129,8 @@ const FIELD_LABELS: Record<string, string> = {
   markedDead: "新标记死链",
   recovered: "恢复可达",
   durationMs: "耗时(ms)",
+  fileName: "文件名",
+  size: "大小(字节)",
 };
 
 /** 布尔/枚举值中文化 */

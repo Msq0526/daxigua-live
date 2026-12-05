@@ -1,0 +1,161 @@
+import { Body, Controller, Get, Param, Post, Put, Query, Req, Res, UseGuards } from "@nestjs/common";
+import type { Response } from "express";
+import { ErrorCode } from "@starlive/shared";
+import { writeAdminAuditLog } from "../common/audit";
+import { BizException } from "../common/errors";
+import { AdminPerm, AdminPermGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
+import { VodUploadService, type InitUploadInput } from "./vod-upload.service";
+
+/**
+ * 后台「视频库」：本地上传视频的分片上传与管理（权限 content.upload）。
+ * 每一片是一个独立的请求，远低于反向代理的请求体上限，所以 Caddy / nginx 的 30MB 限制不用动。
+ */
+@Controller("admin/vod-upload")
+@UseGuards(RequireAdminGuard, AdminPermGuard)
+export class AdminVodUploadController {
+  constructor(private readonly uploads: VodUploadService) {}
+
+  /** 上限、分片大小、允许的格式、转换策略、磁盘剩余 */
+  @Get("config")
+  @AdminPerm("content.upload")
+  config() {
+    return this.uploads.settings();
+  }
+
+  /** 开始上传：返回上传 id、分片大小、已收到的分片（续传） */
+  @Post("init")
+  @AdminPerm("content.upload")
+  init(@Req() req: AuthedRequest, @Body() body: InitUploadInput) {
+    return this.uploads.init(body ?? {}, String(req.user!.sub));
+  }
+
+  /** 传一片：请求体就是这一片的二进制内容（application/octet-stream），服务端直接流式写盘 */
+  @Put("chunk")
+  @AdminPerm("content.upload")
+  chunk(@Req() req: AuthedRequest, @Query("uploadId") uploadId?: string, @Query("index") index?: string) {
+    return this.uploads.chunk(uploadId ?? "", Number(index), req);
+  }
+
+  @Get("status")
+  @AdminPerm("content.upload")
+  status(@Query("uploadId") id?: string) {
+    return this.uploads.status(id ?? "");
+  }
+
+  /** 分片传齐：交给后台处理（合并 → 转换 → 入库），页面轮询 status */
+  @Post("complete")
+  @AdminPerm("content.upload")
+  async complete(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
+    const r = await this.uploads.complete(body?.id ?? "");
+    await writeAdminAuditLog("vod.upload_complete", req.user!.sub, { id: r.id });
+    return r;
+  }
+
+  @Post("abort")
+  @AdminPerm("content.upload")
+  async abort(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
+    const r = await this.uploads.abort(body?.id ?? "");
+    await writeAdminAuditLog("vod.upload_abort", req.user!.sub, { id: body?.id ?? "" });
+    return r;
+  }
+
+  @Get("list")
+  @AdminPerm("content.upload")
+  list(
+    @Query("status") status?: string,
+    @Query("tag") tag?: string,
+    @Query("kw") kw?: string,
+    @Query("page") page?: string,
+    @Query("pageSize") pageSize?: string,
+  ) {
+    return this.uploads.list({ status, tag, kw, page: Number(page), pageSize: Number(pageSize) });
+  }
+
+  @Post("update")
+  @AdminPerm("content.upload")
+  async update(
+    @Req() req: AuthedRequest,
+    @Body() body: { id?: string; title?: string; category?: string; sort?: number; tagIds?: string[] },
+  ) {
+    if (!body?.id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
+    const item = await this.uploads.update(body.id, body);
+    await writeAdminAuditLog("vod.upload_update", req.user!.sub, { id: item.id, name: item.title });
+    return item;
+  }
+
+  @Post("delete")
+  @AdminPerm("content.upload")
+  async remove(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
+    if (!body?.id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
+    const r = await this.uploads.remove([body.id]);
+    await writeAdminAuditLog("vod.upload_delete", req.user!.sub, { id: body.id });
+    return r;
+  }
+
+  @Post("batch-delete")
+  @AdminPerm("content.upload")
+  async removeMany(@Req() req: AuthedRequest, @Body() body: { ids?: string[] }) {
+    const r = await this.uploads.remove(body?.ids);
+    await writeAdminAuditLog("vod.upload_delete_batch", req.user!.sub, { ids: body?.ids ?? [], removed: r.removed });
+    return r;
+  }
+
+  /** 处理失败的重试 */
+  @Post("reprocess")
+  @AdminPerm("content.upload")
+  async reprocess(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
+    const r = await this.uploads.reprocess(body?.id ?? "");
+    await writeAdminAuditLog("vod.upload_reprocess", req.user!.sub, { id: r.id });
+    return r;
+  }
+}
+
+/**
+ * 播放：地址形如 /api/vod-media/<影视id>/<令牌>/video，每次请求都校验令牌（12 小时有效、绑定这一条视频）。
+ * 不走登录态：网页播放器和 App 都不带请求头，凭据在地址里。sendFile 自带断点续传（Range），可以拖进度条。
+ */
+@Controller("vod-media")
+export class VodMediaController {
+  constructor(private readonly uploads: VodUploadService) {}
+
+  @Get(":id/:token/video")
+  async video(@Param("id") id: string, @Param("token") token: string, @Res() res: Response) {
+    if (!(await this.uploads.verifyMediaToken(token, id))) {
+      throw new BizException(ErrorCode.FORBIDDEN, "播放地址无效或已过期，请重新打开影片", 403);
+    }
+    const file = await this.uploads.resolveMediaFile(id);
+    if (!file) throw new BizException(ErrorCode.NOT_FOUND, "视频文件不存在", 404);
+    // no-transform：不让 gzip 中间件碰视频流；私有缓存一小时，拖回去看不用重新下
+    res.setHeader("Cache-Control", "private, max-age=3600, no-transform");
+    sendMediaFile(res, file, "视频文件不存在");
+  }
+}
+
+/** 封面图：公开（地址里只有上传 id，猜不到；列表本来就要登录才看得到） */
+@Controller("vod-cover")
+export class VodCoverController {
+  constructor(private readonly uploads: VodUploadService) {}
+
+  @Get(":id")
+  async cover(@Param("id") id: string, @Res() res: Response) {
+    const file = await this.uploads.resolveCoverFile(id);
+    if (!file) throw new BizException(ErrorCode.NOT_FOUND, "封面不存在", 404);
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    sendMediaFile(res, file, "封面不存在");
+  }
+}
+
+/**
+ * 把文件发出去。带了回调之后，express 会把发不出去的原因交给回调而不自己应答，
+ * 所以要按真实原因回状态码：请求的范围超出文件长度是 416（播放器据此重新请求），其余一律 404。
+ */
+function sendMediaFile(res: Response, file: string, notFoundMessage: string): void {
+  res.sendFile(file, (err) => {
+    if (!err || res.headersSent) return;
+    if ((err as { status?: unknown }).status === 416) {
+      res.status(416).json({ code: ErrorCode.INVALID_AMOUNT, message: "range not satisfiable" });
+      return;
+    }
+    res.status(404).json({ code: ErrorCode.NOT_FOUND, message: notFoundMessage });
+  });
+}

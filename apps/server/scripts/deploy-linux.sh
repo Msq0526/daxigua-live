@@ -5,6 +5,7 @@
 # 用法（在项目根目录执行，建议 root）：
 #   bash deploy.sh                                        # 先用 http://服务器IP:3000 跑起来
 #   bash deploy.sh --domain a.com,b.com --email you@x.com  # 多域名 + HTTPS，一张证书
+#   bash deploy.sh --domain a.com,b.com --nav-domain nav.c.com   # 再配一个「域名导航页」域名（见 --nav-domain）
 #
 # 自动完成：
 #   1. 系统依赖（node22/pnpm/mysql/redis/ffmpeg/xvfb/chromium）
@@ -23,11 +24,14 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_DIR"
 
 # ── 命令行参数（全部可选；给了 --domain 就不再交互询问域名） ──
+#   --nav-domain 域名   域名导航页：用这个域名打开首页时先显示「首用 / 备用 / 收藏域名」（60 秒无操作自动进首用域名）
 DOMAINS="${DOMAINS:-}"
+NAV_DOMAINS="${NAV_DOMAIN:-}"; NAV_GIVEN=0
 CERT_EMAIL="${CERT_EMAIL:-}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --domain|--domains) DOMAINS="${2:-}"; shift 2 ;;
+    --nav-domain|--nav-domains) NAV_DOMAINS="${2:-}"; NAV_GIVEN=1; shift 2 ;;
     --email)            CERT_EMAIL="${2:-}"; shift 2 ;;
     --no-https)         DOMAINS=""; shift ;;
     -y|--yes)           ASSUME_YES=1; shift ;;
@@ -37,6 +41,9 @@ done
 # 域名列表规范化：去协议 / 去路径 / 去空白，逗号或空格分隔
 if [ -n "$DOMAINS" ]; then
   DOMAINS="$(printf '%s' "$DOMAINS" | tr ',，' '  ' | tr -d '\r\n' | xargs)"
+fi
+if [ -n "$NAV_DOMAINS" ]; then
+  NAV_DOMAINS="$(printf '%s' "$NAV_DOMAINS" | tr ',，' '  ' | tr -d '\r\n' | xargs)"
 fi
 
 fail() { echo "❌ $*" >&2; exit 1; }
@@ -48,6 +55,16 @@ set_env() {
   K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
     { if (index($0, k "=") == 1) { print k "=" v; done = 1 } else print }
     END { if (!done) print k "=" v }' .env > .env.tmp && cat .env.tmp > .env && rm -f .env.tmp
+}
+host_of() { printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's#:.*$##'; } # 取地址里的主机名（小写，去协议 / 路径 / 端口）
+is_nav_host() { # is_nav_host 域名：这个域名是否在导航域名列表（NAV_DOMAINS）里——按主机名比较
+  local d nd
+  d="$(host_of "$1")"
+  [ -n "$d" ] || return 1
+  for nd in $(printf '%s' "${NAV_DOMAINS:-}" | tr ',，' '   '); do
+    [ "$(host_of "$nd")" = "$d" ] && return 0
+  done
+  return 1
 }
 
 # ── 交互确认（非交互环境用环境变量 / 默认值） ──
@@ -151,6 +168,8 @@ MEDIAMTX_API=http://127.0.0.1:19997
 MEDIAMTX_AUTH_HOOK=http://127.0.0.1:3000/api/stream/hook
 STREAM_HOOK_KEY=${STREAM_HOOK_KEY}
 FFMPEG_PATH=/usr/bin/ffmpeg
+# 后台上传的视频存放目录（相对于服务工作目录 = 项目根目录；体量大，备份时单独打包）
+VOD_DIR=./videos
 MAX_TOTAL_PULLS=12
 EXTERNAL_RECOVER_MINUTES=5
 EMAIL_VERIFY_DEV_BYPASS=false
@@ -241,22 +260,39 @@ fi
 
 echo "── 6.5 域名 / HTTPS ─────────────────────────"
 # 用法：
-#   bash deploy.sh --domain a.com,b.com --email you@x.com   （一次配好多域名，一张证书）
+#   bash deploy.sh --domain a.com,b.com --nav-domain nav.c.com --email you@x.com   （一次配好多域名 + 域名导航页，一张证书）
 #   bash deploy.sh                                           （交互询问，回车跳过）
 if [ -z "$DOMAINS" ]; then
   ask CONFIG_DOMAIN "配置域名和 HTTPS？输入域名（多域名用逗号分隔，需已 A 记录解析到本机）: " ""
   DOMAINS="$CONFIG_DOMAIN"
 fi
+# 导航域名：本次传了 --nav-domain 就以它为准（校验通过后写进 .env）；没传则沿用 .env 里的（证书与 nginx 配置都要带上它；
+# 手工编辑的话可能是逗号分隔，这里统一成空格分隔）
+if [ "$NAV_GIVEN" != "1" ]; then NAV_DOMAINS="$(printf '%s' "$(env_of NAV_DOMAIN)" | tr ',，' '  ' | xargs)"; fi
+if [ -n "$NAV_DOMAINS" ] && [ -z "$DOMAINS" ]; then
+  fail "配置了导航域名（$NAV_DOMAINS），但没有业务域名：请同时用 --domain 指定业务域名"
+fi
 if [ -n "$DOMAINS" ]; then
-  PRIMARY_DOMAIN="${DOMAINS%% *}"
+  PRIMARY_DOMAIN="$(host_of "${DOMAINS%% *}")"
+  if is_nav_host "$PRIMARY_DOMAIN"; then
+    fail "导航域名不能是主域名（$PRIMARY_DOMAIN）：主域名要直接进业务，请换一个二级域名做导航域名"
+  fi
+fi
+if [ "$NAV_GIVEN" = "1" ]; then set_env NAV_DOMAIN "$NAV_DOMAINS"; fi
+if [ -n "$DOMAINS" ]; then
   CERTARGS=""
   SERVERNAMES=""
-  for d in $DOMAINS; do
+  # 业务域名 + 导航域名同一张证书、同一份反代配置（列重复的只算一次）
+  for d in $DOMAINS $NAV_DOMAINS; do
+    d="$(host_of "$d")"
+    [ -n "$d" ] || continue
+    case " $SERVERNAMES " in *" $d "*) continue ;; esac
     CERTARGS="$CERTARGS -d $d"
     SERVERNAMES="$SERVERNAMES $d"
   done
   PUB_IP=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "未知")
   echo "   域名：$DOMAINS（首选 $PRIMARY_DOMAIN）"
+  if [ -n "$NAV_DOMAINS" ]; then echo "   导航页域名：$NAV_DOMAINS"; fi
   echo "   本机公网 IP: $PUB_IP —— 请确认以上域名的 A 记录都已指向它"
   apt-get install -y nginx certbot python3-certbot-nginx || fail "nginx / certbot 安装失败"
   # nginx 反代：所有域名同一份配置，证书由 certbot 统一签发（一张证书含多个 SAN）
@@ -329,6 +365,8 @@ NGXEOF
     FIRST=1
     for d in $DOMAINS; do
       if [ "$FIRST" = "1" ]; then FIRST=0; continue; fi
+      # 导航域名不进 App 的备用地址（App 切过去只会看到导航页）
+      if is_nav_host "$d"; then continue; fi
       BACKUP_LIST="$BACKUP_LIST,https://$d"
     done
     BACKUP_LIST="${BACKUP_LIST#,}"
@@ -346,6 +384,9 @@ NGXEOF
     echo "   防火墙已启用：22/80/443/1935 + WebRTC 媒体 8189（3000/8888/8889/19997 不对公网开放）"
   fi
   echo "   ✅ HTTPS 就绪：$(for d in $DOMAINS; do printf 'https://%s ' "$d"; done)（证书自动续期）"
+  if [ -n "$NAV_DOMAINS" ]; then
+    echo "   ✅ 域名导航页：https://${NAV_DOMAINS%% *}（备用 / 收藏域名在后台「站点与 OAuth 登录」维护）"
+  fi
 else
   echo "   跳过域名/HTTPS（之后可加：bash deploy.sh --domain 你的域名 --email 邮箱）"
 fi
@@ -356,6 +397,8 @@ echo "── 6.6 App 自动同步（每 6 小时检测源码变化并重建 APK�
 APP_SYNC_INTERVAL="${APP_SYNC_INTERVAL_HOURS:-6}"
 CRON_LINE="0 */${APP_SYNC_INTERVAL} * * * cd ${PROJECT_DIR} && bash apps/server/scripts/app-autosync.sh >> logs/app-autosync.log 2>&1"
 mkdir -p logs
+# 后台上传的视频（VOD_DIR=./videos，见 .env）：先建好目录，免得服务第一次收到上传时才发现磁盘挂载不对
+mkdir -p videos
 ( crontab -l 2>/dev/null | grep -v "app-autosync.sh" ; echo "$CRON_LINE" ) | crontab - 2>/dev/null && \
   echo "   已注册计划任务（每 ${APP_SYNC_INTERVAL} 小时）" || \
   echo "   ⚠️ crontab 注册失败（可手动：$CRON_LINE）"

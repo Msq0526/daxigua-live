@@ -27,6 +27,7 @@ import { SystemModule } from "./system/system.module";
 import { TagsModule } from "./tags/tags.module";
 import { TvboxModule } from "./tvbox/tvbox.module";
 import { VipModule } from "./vip/vip.module";
+import { VodUploadModule } from "./vod-upload/vod-upload.module";
 import { WalletModule } from "./wallet/wallet.module";
 
 @Module({
@@ -46,6 +47,7 @@ import { WalletModule } from "./wallet/wallet.module";
     RecordingModule,
     UploadModule,
     VodModule,
+    VodUploadModule,
     ModerationModule,
     MicModule,
     MixModule,

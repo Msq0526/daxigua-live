@@ -60,6 +60,8 @@ export const config = {
   // 监听地址：默认全接口（容器/公网部署），仅本机访问可设 HOST=127.0.0.1
   host: env("HOST", "0.0.0.0"),
   appBaseUrl: env("APP_BASE_URL", "http://localhost:3000"),
+  // 域名导航页：这些域名（逗号分隔）的首页返回「首用 / 备用 / 收藏域名」导航页；留空 = 关闭（见 common/nav-page.ts）
+  navDomain: env("NAV_DOMAIN", ""),
 
   // 前端构建产物目录（留空则默认 apps/web/dist）
   webDist: env("WEB_DIST", ""),
@@ -105,7 +107,11 @@ export const config = {
   muxTokenSecret: env("MUX_TOKEN_SECRET", ""),
 
   ffmpegPath: env("FFMPEG_PATH", "ffmpeg"),
+  // ffprobe（检测上传视频的编码 / 时长）：留空 = 与 ffmpeg 同目录下的 ffprobe（没有就只按原样保留，不做转换）
+  ffprobePath: env("FFPROBE_PATH", ""),
   recordingDir: env("RECORDING_DIR", "./recordings"),
+  // 后台上传的视频：分片临时文件、原片、成品、封面都放在这个目录（Docker 部署挂在数据卷 videos 上）
+  vodDir: env("VOD_DIR", "./videos"),
 
   // ── redirect 房死链健康检查（room-health）──────────────
   // 定时探测 redirect 房 playback_url；连续 2 次不可达标记 last_check_failed=1（广场不返回）

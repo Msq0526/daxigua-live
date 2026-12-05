@@ -120,6 +120,7 @@ powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windo
 git clone https://github.com/Msq0526/daxigua-live.git /opt/daxigua-live && cd /opt/daxigua-live
 bash deploy.sh docker --domain live.example.com,backup.example.com --email you@example.com
 # 不带 --domain：纯 HTTP 先跑起来（http://服务器IP）
+# 多了一个专门做「域名导航页」的域名（打开先显示首用 / 备用 / 收藏域名，60 秒无操作自动进首用域名）：加 --nav-domain nav.example.com
 ```
 
 自动生成 `.env`（随机密钥）→ 构建镜像 → 启动 MySQL / Redis / 应用 / Caddy（流服务器 MediaMTX 与录播 Worker

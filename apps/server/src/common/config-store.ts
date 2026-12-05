@@ -28,6 +28,14 @@ const DEFAULT_CONFIG: Record<string, string> = {
   trial_scope: "site",
   // App 的备用域名（逗号 / 空格分隔的完整地址）：主域名被封时客户端按顺序自动切换
   backup_domains: "",
+  // 域名导航页的收藏域名：只在导航页展示，不推给 App
+  favorite_domains: "",
+  // 域名导航页：无操作多少秒后自动进首用域名；0 = 不自动跳转
+  nav_redirect_seconds: "60",
+  // 后台上传的视频：单个文件大小上限（MB）
+  vod_upload_max_mb: "5120",
+  // 上传的视频不是通用格式时怎么办：auto = 后台自动转成 MP4（H.264）；off = 不转换，直接判为失败并提示换格式
+  vod_upload_transcode: "auto",
   paid_room_enabled: "true",
   // 1v1 私密视频通话：开关 + 时长档位（JSON 数组 [{minutes,coins}]，后台可改）
   pv_enabled: "false",

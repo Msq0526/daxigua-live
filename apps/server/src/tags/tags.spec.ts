@@ -91,6 +91,9 @@ const db = vi.hoisted(() => {
 });
 vi.mock("../common/mysql", () => ({ q: db.q, q1: db.q1, exec: db.exec }));
 
+// 影视卡片补全封面地址要用站点地址：固定住，不读配置
+vi.mock("../common/runtime-config", () => ({ getAppBaseUrl: async () => "https://site" }));
+
 vi.mock("../common/audit", () => ({
   genId: (p: string) => `${p}n1`,
   writeAdminAuditLog: vi.fn(async () => undefined),
@@ -172,23 +175,24 @@ describe("标签后台 CRUD（AdminTagsController）", () => {
 
 describe("标签过滤：vod list ?tag=", () => {
   const vip = { isVipActive: async () => true };
-  const ctrl = new VodController(vip as never);
+  const ctrl = new VodController(vip as never, {} as never);
+  const req = { user: { sub: "u1" }, headers: {} } as never;
 
   it("?tag= 命中标签 → 只回该标签下的卡片（仍无 url 字段）", async () => {
     await setContentTags("vod", "vod_1", ["tag_movie"]);
-    const cards = (await ctrl.list("tag_movie")) as Array<Record<string, unknown>>;
+    const cards = (await ctrl.list(req, "tag_movie")) as Array<Record<string, unknown>>;
     expect(cards.map((c) => c.id)).toEqual(["vod_1"]);
     for (const c of cards) expect(c).not.toHaveProperty("url");
   });
 
   it("?tag= 无命中的标签 → 空数组（不回退全量）", async () => {
     await setContentTags("vod", "vod_1", ["tag_movie"]);
-    const cards = (await ctrl.list("tag_tv")) as unknown[];
+    const cards = (await ctrl.list(req, "tag_tv")) as unknown[];
     expect(cards).toEqual([]);
   });
 
   it("不带 tag → 全量列表（原有口径不变）", async () => {
-    const cards = (await ctrl.list(undefined)) as unknown[];
+    const cards = (await ctrl.list(req, undefined)) as unknown[];
     expect(cards).toHaveLength(2);
   });
 });

@@ -131,6 +131,16 @@ describe("登录态有效性（verifySessionToken）", () => {
     expect(req.user).toBeUndefined();
   });
 
+  it("专用令牌（scope = vod 播放地址 / tvbox 订阅，放在 URL 里）不能当登录态用", async () => {
+    // 账号本身完全正常、版本也对得上：只因为带了 scope 就要拒
+    jwt.verifyJwt.mockResolvedValueOnce({ sub: "u_plain", scope: "vod", vod: "vod_1" });
+    await expect(new AuthGuard().canActivate(ctxOf(reqWith("valid_user")))).rejects.toThrow(UnauthorizedException);
+    jwt.verifyJwt.mockResolvedValueOnce({ sub: "u_plain", scope: "tvbox" });
+    const req = reqWith("valid_user");
+    await expect(new OptionalAuthGuard().canActivate(ctxOf(req))).resolves.toBe(true);
+    expect(req.user).toBeUndefined();
+  });
+
   it("数据库异常按未登录处理（fail-closed）", async () => {
     db.q1.mockRejectedValueOnce(new Error("db down"));
     await expect(new AuthGuard().canActivate(ctxOf(reqWith("valid_user")))).rejects.toThrow(

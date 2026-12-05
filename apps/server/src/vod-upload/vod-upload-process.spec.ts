@@ -1,0 +1,349 @@
+import { execFileSync, spawnSync } from "child_process";
+import fs from "fs";
+import path from "path";
+import { randomBytes } from "node:crypto";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * 后台处理（vod-upload-process.ts）单测：用真实的 ffmpeg / ffprobe 把整条链路跑一遍——
+ *   合并分片 → 探测编码 → 原样保留 / 重新封装 / 只转音频 / 转码 / WebM 原样 → 截封面 → 写入影视库。
+ * 磁盘是真实的临时目录，数据库与影视库读写是内存桩。机器上没有 ffmpeg 时整组跳过（应用镜像里一定有）。
+ */
+const hasFfmpeg = (() => {
+  try {
+    return (
+      spawnSync("ffprobe", ["-version"], { stdio: "ignore" }).status === 0 &&
+      spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0
+    );
+  } catch {
+    return false;
+  }
+})();
+
+const tmp = vi.hoisted(() => ({ dir: "", samples: "" }));
+vi.mock("../config/config", async (importOriginal) => {
+  const fsp = await import("node:fs");
+  const osMod = await import("node:os");
+  const p = await import("node:path");
+  tmp.dir = fsp.mkdtempSync(p.join(osMod.tmpdir(), "vod-upload-proc-"));
+  tmp.samples = p.join(tmp.dir, "_samples");
+  const actual = await importOriginal<typeof import("../config/config")>();
+  return { ...actual, config: { ...actual.config, vodDir: p.join(tmp.dir, "root"), ffmpegPath: "ffmpeg", ffprobePath: "" } };
+});
+
+/** 内存版 vod_uploads：只需要「按 id 读」和「按列更新」两种 */
+const db = vi.hoisted(() => {
+  const rows = new Map<string, Record<string, unknown>>();
+  const q1 = vi.fn(async (sql: string, params: unknown[] = []): Promise<unknown> => {
+    const s = sql.replace(/\s+/g, " ");
+    if (s.includes("FROM vod_sources WHERE url = ?")) return null; // 没有重复入库的条目
+    if (s.includes("FROM vod_uploads WHERE id = ?")) return rows.get(String(params[0])) ?? null;
+    return null;
+  });
+  const q = vi.fn(async (_sql: string, _params: unknown[] = []): Promise<unknown[]> => []);
+  const exec = vi.fn(async (sql: string, params: unknown[] = []): Promise<{ affectedRows: number }> => {
+    const s = sql.replace(/\s+/g, " ");
+    const m = /^UPDATE vod_uploads SET (.+) WHERE id = \?$/.exec(s);
+    if (!m) throw new Error(`未预期的 SQL：${s}`);
+    const row = rows.get(String(params[params.length - 1]));
+    if (!row) return { affectedRows: 0 };
+    const keys = [...m[1]!.matchAll(/(\w+) = \?/g)].map((x) => x[1]!);
+    keys.forEach((k, i) => (row[k] = params[i]));
+    return { affectedRows: 1 };
+  });
+  return { rows, q, q1, exec };
+});
+
+const biz = vi.hoisted(() => ({ cfg: { vod_upload_transcode: "auto" } }));
+vi.mock("../common/config-store", () => ({
+  getBizConfig: async () => ({ ...biz.cfg }),
+  parseBackupDomains: () => [],
+}));
+vi.mock("../common/mysql", () => db);
+vi.mock("../vod/vod-store", () => ({
+  createVodSource: vi.fn(async (input: { name: string; url: string; cover: string | null; category: string; sort: number; tagIds?: string[] }) => ({
+    id: `vod_${input.url.slice("local://".length)}`,
+    name: input.name,
+  })),
+  updateVodSource: vi.fn(async (id: string, patch: Record<string, unknown>) => ({ id, ...patch })),
+}));
+
+import * as F from "./vod-upload-files";
+import { VodUploadProcessor } from "./vod-upload-process";
+import * as U from "./vod-upload.util";
+import { createVodSource, updateVodSource } from "../vod/vod-store";
+
+const mockedCreate = vi.mocked(createVodSource);
+const mockedUpdate = vi.mocked(updateVodSource);
+
+/** 2 秒的小样例：160×90，转码也只要一瞬间 */
+const S = (name: string) => path.join(tmp.samples, name);
+function ff(args: string[]): void {
+  execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], { stdio: ["ignore", "pipe", "pipe"] });
+}
+function ensureSamples(): void {
+  fs.mkdirSync(tmp.samples, { recursive: true });
+  if (fs.existsSync(S("done"))) return;
+  const src = ["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=15", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"];
+  const h264 = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"];
+  const aac = ["-c:a", "aac"];
+  ff([...src, "-t", "2", ...h264, ...aac, "-movflags", "+faststart", S("fast.mp4")]); // 可直接播
+  ff([...src, "-t", "2", ...h264, ...aac, S("old.mp4")]); // 索引在文件尾
+  ff([...src, "-t", "2", ...h264, ...aac, S("clip.mkv")]); // MKV 里的 H.264
+  ff([...src, "-t", "2", ...h264, "-c:a", "ac3", S("ac3.mkv")]); // H.264 + AC3
+  ff([...src, "-t", "2", "-c:v", "mpeg4", "-c:a", "libmp3lame", S("clip.avi")]); // 要转码
+  ff([...src, "-t", "2", "-c:v", "libvpx", "-c:a", "libopus", S("clip.webm")]); // WebM
+  fs.writeFileSync(S("bad.mp4"), randomBytes(64 * 1024));
+  fs.writeFileSync(S("done"), "ok");
+}
+
+let seq = 0;
+/** 摆一个「分片已传齐、等待合并」的任务（分片直接写进临时目录） */
+function stage(name: string, extra: Record<string, unknown> = {}): { id: string; buf: Buffer } {
+  const buf = fs.readFileSync(S(name));
+  const id = `vu_${Date.now().toString(36)}${String(++seq).padStart(8, "0")}`;
+  fs.mkdirSync(F.partDir(id), { recursive: true });
+  fs.writeFileSync(F.partPath(id, 0), buf);
+  db.rows.set(id, {
+    id,
+    vod_id: null,
+    file_name: name,
+    title: `标题 ${name}`,
+    category: "电影",
+    sort: 0,
+    tag_ids: "tag_a,tag_b",
+    ext: U.extOf(name),
+    mime: null,
+    size: buf.length,
+    chunk_size: U.CHUNK_SIZE,
+    status: "merging",
+    error: null,
+    file_path: null,
+    file_size: null,
+    duration_ms: null,
+    width: null,
+    height: null,
+    vcodec: null,
+    acodec: null,
+    transcoded: 0,
+    uploaded_by: "admin_ut",
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    ...extra,
+  });
+  return { id, buf };
+}
+
+type Row = Record<string, unknown> & { status: string };
+const rowOf = (id: string): Row => db.rows.get(id) as Row;
+
+/** 交给处理器，等到变成 ready / failed */
+async function run(p: VodUploadProcessor, id: string, timeoutMs = 90000): Promise<Row> {
+  p.enqueue(id);
+  const t0 = Date.now();
+  for (;;) {
+    const row = rowOf(id);
+    if (row.status === "ready" || row.status === "failed") return row;
+    if (Date.now() - t0 > timeoutMs) throw new Error(`处理超时：${JSON.stringify(row)}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+const outPath = (_id: string, row: Row) => path.join(F.vodRoot(), String(row.file_path));
+
+beforeAll(() => {
+  if (hasFfmpeg) ensureSamples();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  db.rows.clear();
+  biz.cfg = { vod_upload_transcode: "auto" };
+  fs.rmSync(F.vodRoot(), { recursive: true, force: true });
+});
+
+afterEach(() => {
+  fs.rmSync(F.vodRoot(), { recursive: true, force: true });
+});
+
+describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", () => {
+  it("能直接播的 MP4（H.264 + AAC、索引在前）：原样保留，截封面，写入影视库并绑定标签", async () => {
+    const { id, buf } = stage("fast.mp4");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(row.error).toBeNull();
+    // 成品就是原文件本身：一个字节都没变
+    expect(row.file_path).toBe(path.join("files", id, "video.mp4"));
+    const out = outPath(id, row);
+    expect(fs.readFileSync(out).equals(buf)).toBe(true);
+    expect(row.file_size).toBe(buf.length);
+    expect(row.transcoded).toBe(0);
+    expect(row.vcodec).toBe("h264");
+    expect(row.acodec).toBe("aac");
+    expect([row.width, row.height]).toEqual([160, 90]);
+    expect(Number(row.duration_ms)).toBeGreaterThan(1500);
+    expect(Number(row.duration_ms)).toBeLessThan(2600);
+    // 封面是真正的 JPEG；分片目录已清掉，原片目录里只剩成品
+    const cover = fs.readFileSync(F.coverPath(id));
+    expect([cover[0], cover[1]]).toEqual([0xff, 0xd8]);
+    expect(fs.existsSync(F.partDir(id))).toBe(false);
+    expect(fs.readdirSync(F.fileDir(id))).toEqual(["video.mp4"]);
+    // 影视条目：地址是 local:// 占位、封面是站内地址、标签原样带过去
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+    expect(mockedCreate.mock.calls[0]![0]).toEqual({
+      name: "标题 fast.mp4",
+      url: `local://${id}`,
+      cover: `/api/vod-cover/${id}`,
+      category: "电影",
+      sort: 0,
+      tagIds: ["tag_a", "tag_b"],
+    });
+    expect(row.vod_id).toBe(`vod_${id}`);
+    expect(mockedUpdate).not.toHaveBeenCalled();
+  });
+
+  it("MP4 索引在文件尾：重新封装成索引在前的 MP4（画面不重新编码），原片删掉", async () => {
+    const { id, buf } = stage("old.mp4");
+    expect(U.isFaststart(buf.subarray(0, 64 * 1024))).toBe(false);
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    const out = fs.readFileSync(outPath(id, row));
+    expect(out.subarray(4, 8).toString("latin1")).toBe("ftyp");
+    expect(U.isFaststart(out.subarray(0, 64 * 1024))).toBe(true);
+    expect(row.transcoded).toBe(0);
+    expect(fs.existsSync(F.sourcePath(id, "mp4"))).toBe(false);
+  });
+
+  it("MKV 里的 H.264 + AAC：只重新封装成 MP4", async () => {
+    const { id } = stage("clip.mkv");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(String(row.file_path).endsWith("video.mp4")).toBe(true);
+    expect(fs.readFileSync(outPath(id, row)).subarray(4, 8).toString("latin1")).toBe("ftyp");
+    expect(row.transcoded).toBe(0);
+  });
+
+  it("H.264 + AC3：视频不动，音频转成 AAC", async () => {
+    const { id } = stage("ac3.mkv");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(row.acodec).toBe("aac");
+    expect(row.vcodec).toBe("h264");
+    expect(row.transcoded).toBe(0);
+  });
+
+  it("WebM（VP8 + Opus）：原样保留", async () => {
+    const { id, buf } = stage("clip.webm");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(String(row.file_path).endsWith("video.webm")).toBe(true);
+    expect(fs.readFileSync(outPath(id, row)).equals(buf)).toBe(true);
+  });
+
+  it("MPEG-4 + MP3 的 AVI：转码成 H.264 + AAC 的 MP4，处理中有进度", async () => {
+    const { id } = stage("clip.avi");
+    const p = new VodUploadProcessor();
+    const row = await run(p, id);
+    expect(row.status).toBe("ready");
+    expect(row.transcoded).toBe(1);
+    expect(row.vcodec).toBe("h264");
+    expect(row.acodec).toBe("aac");
+    expect(fs.readFileSync(outPath(id, row)).subarray(4, 8).toString("latin1")).toBe("ftyp");
+    // 任务结束后进度要清掉（不然列表里一直显示上一条的进度）
+    expect(p.progressOf(id)).toBeNull();
+    // 半成品 .tmp 不留
+    expect(fs.readdirSync(F.fileDir(id)).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("不是视频的文件：失败并写明原因，不入库", async () => {
+    const { id } = stage("bad.mp4");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("failed");
+    expect(String(row.error)).toContain("读不出视频信息");
+    expect(mockedCreate).not.toHaveBeenCalled();
+    expect(row.vod_id).toBeNull();
+  });
+
+  it("分片不齐：失败并提示重新上传", async () => {
+    const { id } = stage("fast.mp4", { size: U.CHUNK_SIZE + 10 }); // 声明 2 片，实际只有 1 片且大小对不上
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("failed");
+    expect(String(row.error)).toContain("分片不齐全");
+  });
+
+  it("后台关闭自动转换：需要转码的文件失败并说明怎么办；改回自动后重试成功", async () => {
+    biz.cfg = { vod_upload_transcode: "off" };
+    const { id } = stage("clip.avi");
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("failed");
+    expect(String(row.error)).toContain("关闭自动转换");
+    // 关闭自动转换不影响「只重新封装」
+    const mkv = stage("clip.mkv");
+    expect((await run(new VodUploadProcessor(), mkv.id)).status).toBe("ready");
+    // 重试：原片还在 → 改回自动 → 处理成功
+    biz.cfg = { vod_upload_transcode: "auto" };
+    Object.assign(rowOf(id), { status: "processing", error: null });
+    const again = await run(new VodUploadProcessor(), id);
+    expect(again.status).toBe("ready");
+    expect(again.transcoded).toBe(1);
+  });
+
+  it("重启续跑 ①：原片已合并、还没出成品 → 接着探测并产出成品", async () => {
+    const { id, buf } = stage("fast.mp4");
+    // 模拟「合并刚做完就被打断」：分片没了、原片在、状态停在处理中
+    fs.rmSync(F.partDir(id), { recursive: true, force: true });
+    fs.mkdirSync(F.fileDir(id), { recursive: true });
+    fs.writeFileSync(F.sourcePath(id, "mp4"), buf);
+    Object.assign(rowOf(id), { status: "processing" });
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(fs.readFileSync(outPath(id, row)).equals(buf)).toBe(true);
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("重启续跑 ②：成品已做出来、还没入库 → 直接入库，不重做", async () => {
+    const { id, buf } = stage("fast.mp4");
+    fs.rmSync(F.partDir(id), { recursive: true, force: true });
+    fs.mkdirSync(F.fileDir(id), { recursive: true });
+    fs.writeFileSync(F.outputPath(id, ".mp4"), buf);
+    const before = fs.statSync(F.outputPath(id, ".mp4")).mtimeMs;
+    Object.assign(rowOf(id), { status: "processing" });
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(fs.statSync(outPath(id, row)).mtimeMs).toBe(before);
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("入库后、回写之前被打断：复用已经建好的影视条目（不会出现两条）", async () => {
+    const { id, buf } = stage("fast.mp4");
+    fs.rmSync(F.partDir(id), { recursive: true, force: true });
+    fs.mkdirSync(F.fileDir(id), { recursive: true });
+    fs.writeFileSync(F.outputPath(id, ".mp4"), buf);
+    Object.assign(rowOf(id), { status: "processing", vod_id: `vod_${id}` });
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(mockedCreate).not.toHaveBeenCalled();
+    expect(mockedUpdate).toHaveBeenCalledTimes(1);
+    expect(mockedUpdate.mock.calls[0]![0]).toBe(`vod_${id}`);
+  });
+
+  it("处理前被取消（管理员删了）：不写库、不改状态", async () => {
+    const { id } = stage("fast.mp4");
+    const p = new VodUploadProcessor();
+    p.enqueue(id);
+    p.cancel(id); // 紧跟着取消：任务还没走到写库那一步
+    await new Promise((r) => setTimeout(r, 300));
+    expect(rowOf(id).status).toBe("merging");
+    expect(mockedCreate).not.toHaveBeenCalled();
+    // 分片原样留着（由删除流程去清）
+    expect(fs.existsSync(F.partPath(id, 0))).toBe(true);
+  });
+
+  it("不是 merging / processing 的任务不会被动（比如已经入库的）", async () => {
+    const { id } = stage("fast.mp4");
+    Object.assign(rowOf(id), { status: "ready", vod_id: "vod_x" });
+    new VodUploadProcessor().enqueue(id);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(mockedCreate).not.toHaveBeenCalled();
+    expect(fs.existsSync(F.partPath(id, 0))).toBe(true);
+  });
+});

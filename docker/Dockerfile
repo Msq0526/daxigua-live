@@ -51,6 +51,7 @@ COPY apps ./apps
 RUN pnpm build
 
 # ── runtime：Node 22 + ffmpeg（app 与 sync 的公共底座）──
+# ffprobe 在 Debian 的 ffmpeg 包里（/usr/bin/ffprobe），后台上传视频的格式探测用它。
 # 单独成一个阶段：后面装 Chromium 的那一层就不会因为改了代码而失效（否则每次升级都要重新下载几百 MB）
 FROM node:22-bookworm-slim AS runtime
 ARG APT_MIRROR
@@ -77,11 +78,13 @@ COPY infra/mediamtx.yml /etc/mediamtx/mediamtx.yml
 
 # 数据目录：由数据卷挂载；先建好并归属 node 用户，新数据卷初始化时才会带着正确的属主
 #   /app/recordings                      录播文件
+#   /app/videos                          后台上传的视频（分片 / 原文件 / 成品 / 封面）
 #   /app/apps/server/uploads             后台上传的收款码 / 客服二维码
 #   /app/apps/web/dist/downloads         /app 页提供的 APK
 #   /app/logs                            同步机器人的 Chrome profile 与快照
-RUN mkdir -p /app/recordings /app/apps/server/uploads/qr /app/apps/web/dist/downloads /app/logs \
- && chown -R node:node /app/recordings /app/apps/server/uploads /app/apps/web/dist/downloads /app/logs
+# 上传的视频默认存在 ./videos（相对服务工作目录）：compose 用 VOD_DIR=/app/videos 指到这里
+RUN mkdir -p /app/recordings /app/videos /app/apps/server/uploads/qr /app/apps/web/dist/downloads /app/logs \
+ && chown -R node:node /app/recordings /app/videos /app/apps/server/uploads /app/apps/web/dist/downloads /app/logs
 COPY docker/supervisor.mjs /usr/local/bin/dxg-supervisor
 RUN chmod 755 /usr/local/bin/dxg-supervisor /usr/local/bin/mediamtx
 USER node

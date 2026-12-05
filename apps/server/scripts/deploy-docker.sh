@@ -3,6 +3,7 @@
 # 大西瓜直播 — Docker 一键部署（= 自动配好 .env，再 docker compose up -d --build）
 #
 #   bash deploy.sh docker --domain live.example.com,backup.example.com --email you@example.com
+#   bash deploy.sh docker --domain live.example.com --nav-domain nav.example.com   # 另配一个域名导航页（见 --nav-domain）
 #   bash deploy.sh docker                          # 不带域名：纯 HTTP，先跑起来
 #
 # 自动完成：
@@ -21,6 +22,8 @@
 # 数据都在数据卷里（docker volume ls 里 daxigua-live_*），不会丢。
 #
 # 可选参数：
+#   --nav-domain 域名  域名导航页：用这个域名打开首页时，先显示「首用 / 备用 / 收藏域名」导航页
+#                      （60 秒无操作自动进首用域名），其余域名照常直接进业务；备用 / 收藏域名在后台维护
 #   --with-sync      同时启用聚合站同步机器人（COMPOSE_PROFILES 加 sync）
 #   --no-apk         这次不构建 APK
 #   --tls-internal   用本地自签证书代替 Let's Encrypt（内网 / 联调）
@@ -30,11 +33,12 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_DIR"
 
-DOMAINS=""; EMAIL=""; WITH_SYNC=0; DO_APK=1; TLS_INTERNAL=""
+DOMAINS=""; NAV_DOMAINS=""; NAV_GIVEN=0; EMAIL=""; WITH_SYNC=0; DO_APK=1; TLS_INTERNAL=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     docker)              shift ;; # 由根目录 deploy.sh 转发进来时带的子命令
     --domain|--domains)  DOMAINS="${2:-}"; shift 2 ;;
+    --nav-domain|--nav-domains) NAV_DOMAINS="${2:-}"; NAV_GIVEN=1; shift 2 ;;
     --email)             EMAIL="${2:-}"; shift 2 ;;
     --no-https)          DOMAINS="__NONE__"; shift ;;
     --with-sync)         WITH_SYNC=1; shift ;;
@@ -55,6 +59,16 @@ set_env() { # set_env KEY VALUE：.env 里有这一项就改，没有就追加�
   K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
     { if (index($0, k "=") == 1) { print k "=" v; done = 1 } else print }
     END { if (!done) print k "=" v }' .env > .env.tmp && cat .env.tmp > .env && rm -f .env.tmp
+}
+host_of() { printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's#:.*$##'; } # 取地址里的主机名（小写，去协议 / 路径 / 端口）
+is_nav_host() { # is_nav_host 域名：这个域名是否在导航域名列表（NAV_DOMAINS）里——按主机名比较
+  local d nd
+  d="$(host_of "$1")"
+  [ -n "$d" ] || return 1
+  for nd in $(printf '%s' "${NAV_DOMAINS:-}" | tr ',，' '   '); do
+    [ "$(host_of "$nd")" = "$d" ] && return 0
+  done
+  return 1
 }
 probe_ip() { # probe_ip [direct]：依次问几个公网 IP 服务，取到合法 IPv4 就返回。direct = 绕开代理环境变量直连
   local direct="${1:-}" ip u
@@ -141,6 +155,9 @@ SYNC_BOT_USER=sync-bot
 # ── 域名与 HTTPS ───────────────────────────────
 # 多个域名用英文逗号分隔，第一个是主域名；留空 = 纯 HTTP（http://服务器IP）
 DOMAINS=
+# 域名导航页：用这个域名的首页先显示「首用 / 备用 / 收藏域名」（留空 = 关闭）。它也要解析到本机。
+# 备用 / 收藏域名在后台「站点与 OAuth 登录」里维护。
+NAV_DOMAIN=
 LETSENCRYPT_EMAIL=
 # 1 = 用本地自签证书（内网 / 联调），公网部署保持 0
 TLS_INTERNAL=0
@@ -186,10 +203,27 @@ if [ "$DOMAINS" = "__NONE__" ]; then DOMAINS=""; fi
 if [ -n "$DOMAINS" ]; then
   # 去掉协议 / 路径，规范成「英文逗号分隔」
   DOMAINS="$(printf '%s' "$DOMAINS" | tr ',，' '  ' | tr -d '\r\n' | xargs | tr ' ' ',')"
+fi
+# 导航域名：只有本次传了 --nav-domain 才改 .env；之后不带这个参数重新部署，沿用原值（--nav-domain "" 清掉）
+if [ "$NAV_GIVEN" = "1" ]; then
+  NAV_DOMAINS="$(printf '%s' "$NAV_DOMAINS" | tr ',，' '  ' | tr -d '\r\n' | xargs | tr ' ' ',')"
+else
+  NAV_DOMAINS="$(env_of NAV_DOMAIN)"
+fi
+# 导航域名的校验放在写入 .env 之前：配错了不留半截配置（主域名 = 本次传的，没传就是 .env 里的第一个）
+if [ -n "$NAV_DOMAINS" ]; then
+  NAV_PRIMARY="${DOMAINS:-$(env_of DOMAINS)}"; NAV_PRIMARY="$(host_of "${NAV_PRIMARY%%,*}")"
+  [ -n "$NAV_PRIMARY" ] || fail "配置了导航域名（${NAV_DOMAINS}），但没有业务域名：请同时用 --domain 指定业务域名"
+  if is_nav_host "$NAV_PRIMARY"; then
+    fail "导航域名不能是主域名（${NAV_PRIMARY}）：主域名要直接进业务，请换一个二级域名做导航域名"
+  fi
+fi
+if [ -n "$DOMAINS" ]; then
   set_env DOMAINS "$DOMAINS"
   if [ -n "$EMAIL" ]; then set_env LETSENCRYPT_EMAIL "$EMAIL"; fi
 fi
 if [ -n "$TLS_INTERNAL" ]; then set_env TLS_INTERNAL 1; fi
+if [ "$NAV_GIVEN" = "1" ]; then set_env NAV_DOMAIN "$NAV_DOMAINS"; fi
 DOMAINS="$(env_of DOMAINS)"
 PRIMARY=""; [ -n "$DOMAINS" ] && PRIMARY="${DOMAINS%%,*}"
 HTTP_PORT="$(env_of HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
@@ -239,7 +273,7 @@ if [ "$WITH_SYNC" = "1" ]; then
   case ",$PROFILES," in *,sync,*) ;; *) PROFILES="${PROFILES:+$PROFILES,}sync" ;; esac
 fi
 set_env COMPOSE_PROFILES "$PROFILES"
-echo "   域名：${DOMAINS:-（未配置，纯 HTTP）}   可选组件：${PROFILES:-无}"
+echo "   域名：${DOMAINS:-（未配置，纯 HTTP）}   导航页：${NAV_DOMAINS:-无}   可选组件：${PROFILES:-无}"
 
 echo "── 3. 构建镜像并启动 ────────────────────────"
 echo "   首次要构建应用镜像（装依赖 + 编译），约 3~8 分钟…"
@@ -301,10 +335,14 @@ if [ -n "$DOMAINS" ] && [ "$(printf '%s' "$DOMAINS" | tr ',' '\n' | grep -c .)" 
   IFS=',' read -ra DL <<< "$DOMAINS"
   for d in "${DL[@]}"; do
     if [ "$FIRST" = "1" ]; then FIRST=0; continue; fi
+    # 导航域名不进 App 的备用地址（App 切过去只会看到导航页）
+    if is_nav_host "$d"; then continue; fi
     BACKUP_LIST="${BACKUP_LIST},https://$d${HTTPS_SUFFIX}"
   done
-  dc exec -T app node apps/server/scripts/set-backup-domains.mjs "${BACKUP_LIST#,}" \
-    || echo "   ⚠️ 备用域名写入失败（可在后台「站点设置 → App 备用域名」手动填：${BACKUP_LIST#,}）"
+  if [ -n "$BACKUP_LIST" ]; then
+    dc exec -T app node apps/server/scripts/set-backup-domains.mjs "${BACKUP_LIST#,}" \
+      || echo "   ⚠️ 备用域名写入失败（可在后台「站点设置 → App 备用域名」手动填：${BACKUP_LIST#,}）"
+  fi
 fi
 
 echo "── 5. App 安装包（APK）──────────────────────"
@@ -347,11 +385,15 @@ if [ -z "$SITE_URL" ]; then
   SITE_URL="http://${PUB_IP:-${LAN_IP:-服务器IP}}"; [ "$HTTP_PORT" != "80" ] && [ -z "$PRIMARY" ] && SITE_URL="${SITE_URL}:${HTTP_PORT}"
 fi
 [ -n "$PRIMARY" ] && SITE_URL="https://${PRIMARY}${HTTPS_SUFFIX}"
+NAV_LINE=""
+if [ -n "$NAV_DOMAINS" ]; then
+  NAV_LINE=$'\n  导航页： '"https://${NAV_DOMAINS%%,*}${HTTPS_SUFFIX}"$'   （打开先显示域名导航；备用 / 收藏域名在后台「站点与 OAuth 登录」维护）'
+fi
 dc ps
 cat <<EOF
 
 ✅ 部署完成
-  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）
+  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}
   状态：   docker compose ps
   日志：   docker compose logs -f app
   升级：   git pull && bash deploy.sh docker      （数据在数据卷里，不会丢）

@@ -47,9 +47,26 @@ vi.mock("../rooms/room-health.service", () => ({
   PROBE_UA: "test-ua",
 }));
 
+// 后台上传视频的站内封面要补成完整地址：站点地址固定
+vi.mock("../common/runtime-config", () => ({ getAppBaseUrl: async () => "https://site" }));
+
 import { ErrorCode } from "@starlive/shared";
+import { resolveAdmin } from "../common/admin";
+import { BizException } from "../common/errors";
 import { AdminVodController, VodController } from "./vod.controller";
-import { createVodSource, deleteVodSource, listVodCards, updateVodSource } from "./vod-store";
+import { createVodSource, deleteVodSource, listHotVodCards, listVodCards, updateVodSource } from "./vod-store";
+
+/** 上传视频模块的桩：只关心 play 时签发的地址（站点地址由控制器按这次请求访问的主机给） */
+const uploads = {
+  signPlayUrl: vi.fn(async (vodId: string, userId: string, base?: string) => `${base ?? "https://site"}/api/vod-media/${vodId}/tok.${userId}.sig/video`),
+};
+function makeCtrl(): VodController {
+  return new VodController(new (class { isVipActive = vip.isVipActive })() as never, uploads as never);
+}
+
+/** 已登录的请求；带 host 时表示用户是通过这个主机（备用域名 / IP，可带端口）进来的 */
+const reqOf = (host?: string) => ({ user: { sub: "u1" }, headers: host ? { host } : {} }) as never;
+const BACKUP = "backup.example.com:18443";
 
 /** 三条乱序种子数据（模拟 DB 返回） */
 const SEED = [
@@ -67,6 +84,8 @@ function mockRows(rows: typeof SEED) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // clearAllMocks 不会还原实现：把「管理员豁免」用例里改过的 resolveAdmin 恢复成普通用户，用例之间不串
+  vi.mocked(resolveAdmin).mockResolvedValue({ isSuperAdmin: false, permissions: [] });
   db.q.mockResolvedValue([]);
   db.q1.mockResolvedValue(null);
   db.exec.mockResolvedValue({ affectedRows: 1 });
@@ -88,6 +107,27 @@ describe("vod-store 列表排序与投影", () => {
       expect(Object.keys(c).sort()).toEqual(["category", "cover", "id", "name", "playCount", "sort"]);
       expect(c).not.toHaveProperty("url");
     }
+  });
+
+  it("后台上传视频的站内封面（/api/vod-cover/…）在卡片里补成完整地址（App 的图片组件只认完整地址）", async () => {
+    mockRows([{ ...SEED[0]!, cover: "/api/vod-cover/vu_11111111111111111111" }]);
+    const cards = await listVodCards();
+    expect(cards[0]!.cover).toBe("https://site/api/vod-cover/vu_11111111111111111111");
+  });
+
+  it("调用方给了站点地址（这次请求访问的主机）：封面按它拼；直链的绝对地址封面不动", async () => {
+    // 种子按 sort 升序：vod_a(10) → vod_b(20) → vod_c(30)
+    mockRows([
+      { ...SEED[1]!, cover: "/api/vod-cover/vu_11111111111111111111" },
+      { ...SEED[2]!, cover: "https://cdn.example.com/b.jpg" },
+    ]);
+    const local = `https://${BACKUP}/api/vod-cover/vu_11111111111111111111`;
+    const cards = await listVodCards(`https://${BACKUP}/`);
+    expect(cards.map((c) => c.cover)).toEqual([local, "https://cdn.example.com/b.jpg"]);
+    const hot = await listHotVodCards(100, `https://${BACKUP}`);
+    expect(hot.map((c) => c.cover)).toEqual([local, "https://cdn.example.com/b.jpg"]);
+    // 不给站点地址：用配置的站点地址
+    expect((await listVodCards()).map((c) => c.cover)).toEqual(["https://site/api/vod-cover/vu_11111111111111111111", "https://cdn.example.com/b.jpg"]);
   });
 
   it("createVodSource 生成 id 并写入", async () => {
@@ -112,25 +152,36 @@ describe("vod-store 列表排序与投影", () => {
 });
 
 describe("VodController 用户端（登录 + 会员 gate）", () => {
-  it("list 只回卡片投影（无 url）", async () => {
+  it("list / hot 只回卡片投影（无 url）", async () => {
     mockRows(SEED);
-    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
-    const cards = (await ctrl.list()) as ReturnType<typeof listVodCards> extends Promise<infer T> ? T : never;
+    const ctrl = makeCtrl();
+    const cards = (await ctrl.list(reqOf())) as ReturnType<typeof listVodCards> extends Promise<infer T> ? T : never;
     expect(cards[0]).not.toHaveProperty("url");
+    const hot = (await ctrl.hot(reqOf())) as ReturnType<typeof listVodCards> extends Promise<infer T> ? T : never;
+    expect(hot.map((c) => c.id)).toEqual(["vod_a", "vod_b", "vod_c"]);
+  });
+
+  it("用户走备用域名进来（请求的 Host 是备用域名）：list / hot 里的封面按备用域名拼，协议沿用站点地址", async () => {
+    mockRows([{ ...SEED[0]!, cover: "/api/vod-cover/vu_11111111111111111111" }]);
+    const ctrl = makeCtrl();
+    const cards = (await ctrl.list(reqOf(BACKUP))) as { cover: string | null }[];
+    expect(cards[0]!.cover).toBe(`https://${BACKUP}/api/vod-cover/vu_11111111111111111111`);
+    const hot = (await ctrl.hot(reqOf(BACKUP))) as { cover: string | null }[];
+    expect(hot[0]!.cover).toBe(`https://${BACKUP}/api/vod-cover/vu_11111111111111111111`);
   });
 
   it("会员：play 返回 playUrl", async () => {
     vip.isVipActive.mockResolvedValue(true);
     db.q1.mockResolvedValue({ id: "vod_a", name: "A 片", url: "https://a/a.m3u8", cover: null, category: "电视剧", sort: 10, created_at: 1 });
-    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
-    const r = (await ctrl.play({ user: { sub: "u1" } } as never, "vod_a")) as { playUrl: string };
+    const ctrl = makeCtrl();
+    const r = (await ctrl.play(reqOf(), "vod_a")) as { playUrl: string };
     expect(r.playUrl).toBe("https://a/a.m3u8");
   });
 
   it("非会员：play 403「开通会员后可观看」，且不查询源地址", async () => {
     vip.isVipActive.mockResolvedValue(false);
-    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
-    await expect(ctrl.play({ user: { sub: "u2" } } as never, "vod_a")).rejects.toMatchObject({
+    const ctrl = makeCtrl();
+    await expect(ctrl.play({ user: { sub: "u2" }, headers: {} } as never, "vod_a")).rejects.toMatchObject({
       status: 403,
       message: "开通会员后可观看",
     });
@@ -142,21 +193,63 @@ describe("VodController 用户端（登录 + 会员 gate）", () => {
     (resolveAdmin as ReturnType<typeof vi.fn>).mockResolvedValue({ isSuperAdmin: true, permissions: [] });
     vip.isVipActive.mockResolvedValue(false);
     db.q1.mockResolvedValue({ id: "vod_a", name: "A 片", url: "https://a/a.m3u8", cover: null, category: "电视剧", sort: 10, created_at: 1 });
-    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
-    const r = (await ctrl.play({ user: { sub: "admin1" } } as never, "vod_a")) as { playUrl: string };
+    const ctrl = makeCtrl();
+    const r = (await ctrl.play({ user: { sub: "admin1" }, headers: {} } as never, "vod_a")) as { playUrl: string };
     expect(r.playUrl).toBe("https://a/a.m3u8");
   });
 
   it("会员但影片不存在：NOT_FOUND", async () => {
     vip.isVipActive.mockResolvedValue(true);
     db.q1.mockResolvedValue(null);
-    const ctrl = new VodController(new (class { isVipActive = vip.isVipActive })() as never);
-    await expect(ctrl.play({ user: { sub: "u1" } } as never, "vod_x")).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    await expect(makeCtrl().play(reqOf(), "vod_x")).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+  });
+
+  it("后台上传的视频：play 返回带令牌的本站地址（不暴露 local:// 占位），并计数", async () => {
+    vip.isVipActive.mockResolvedValue(true);
+    db.q1.mockResolvedValue({
+      id: "vod_u",
+      name: "U",
+      url: "local://vu_11111111111111111111",
+      cover: "/api/vod-cover/vu_11111111111111111111",
+      category: "电影",
+      sort: 0,
+      created_at: 1,
+    });
+    const r = (await makeCtrl().play(reqOf(), "vod_u")) as { playUrl: string };
+    expect(r.playUrl).toBe("https://site/api/vod-media/vod_u/tok.u1.sig/video");
+    expect(r.playUrl).not.toContain("local://");
+    expect(uploads.signPlayUrl).toHaveBeenCalledWith("vod_u", "u1", "https://site");
+    expect(db.exec).toHaveBeenCalledWith(expect.stringContaining("play_count"), ["vod_u"]);
+  });
+
+  it("用户走备用域名进来：play 签出的播放地址也是备用域名（否则他那里打不开）", async () => {
+    vip.isVipActive.mockResolvedValue(true);
+    db.q1.mockResolvedValue({ id: "vod_u", name: "U", url: "local://vu_11111111111111111111", cover: null, category: "电影", sort: 0, created_at: 1 });
+    const r = (await makeCtrl().play(reqOf(BACKUP), "vod_u")) as { playUrl: string };
+    expect(uploads.signPlayUrl).toHaveBeenCalledWith("vod_u", "u1", `https://${BACKUP}`);
+    expect(r.playUrl).toBe(`https://${BACKUP}/api/vod-media/vod_u/tok.u1.sig/video`);
+  });
+
+  it("后台上传的视频还在处理中：签不出地址就报原因，且不计数", async () => {
+    vip.isVipActive.mockResolvedValue(true);
+    uploads.signPlayUrl.mockRejectedValueOnce(new BizException(ErrorCode.CONFLICT, "这个视频还在处理中，请稍后再看"));
+    db.q1.mockResolvedValue({ id: "vod_u", name: "U", url: "local://vu_11111111111111111111", cover: null, category: "电影", sort: 0, created_at: 1 });
+    await expect(makeCtrl().play(reqOf(), "vod_u")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: "这个视频还在处理中，请稍后再看",
+    });
+    expect(db.exec).not.toHaveBeenCalled();
+  });
+
+  it("非会员点后台上传的视频：同样先被会员校验拦住（不会签地址）", async () => {
+    vip.isVipActive.mockResolvedValue(false);
+    await expect(makeCtrl().play({ user: { sub: "u2" }, headers: {} } as never, "vod_u")).rejects.toMatchObject({ status: 403 });
+    expect(uploads.signPlayUrl).not.toHaveBeenCalled();
   });
 });
 
 describe("AdminVodController 管理端 CRUD", () => {
-  const adminReq = { user: { sub: "admin1" } } as never;
+  const adminReq = { user: { sub: "admin1" }, headers: {} } as never;
 
   it("create 校验非法 url 拒绝", async () => {
     const ctrl = new AdminVodController();
@@ -204,5 +297,24 @@ describe("AdminVodController 管理端 CRUD", () => {
     await expect(ctrl.remove(adminReq, { id: "vod_no" })).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
     db.exec.mockResolvedValue({ affectedRows: 1 });
     expect(await ctrl.remove(adminReq, { id: "vod_a" })).toEqual({ ok: true });
+  });
+
+  it("管理列表不含后台上传的视频（由「视频库」管理）", async () => {
+    mockRows(SEED);
+    const ctrl = new AdminVodController();
+    await ctrl.list();
+    expect(db.q).toHaveBeenCalledWith(expect.stringContaining("url NOT LIKE 'local://%'"));
+  });
+
+  it("后台上传的视频不能走直链的编辑 / 删除接口（否则会把它的播放地址覆盖掉）", async () => {
+    db.q1.mockResolvedValue({ id: "vod_u", name: "U", url: "local://vu_11111111111111111111", cover: null, category: "电影", sort: 0, created_at: 1 });
+    const ctrl = new AdminVodController();
+    await expect(ctrl.update(adminReq, { id: "vod_u", name: "X" })).rejects.toMatchObject({
+      message: expect.stringContaining("视频库"),
+    });
+    await expect(ctrl.remove(adminReq, { id: "vod_u" })).rejects.toMatchObject({
+      message: expect.stringContaining("视频库"),
+    });
+    expect(db.exec).not.toHaveBeenCalled();
   });
 });

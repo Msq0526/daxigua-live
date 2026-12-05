@@ -22,7 +22,8 @@
 #
 # 数据都在数据卷里（项目名固定为 daxigua-live，换目录也不会丢）：
 #   mysql_data  redis_data  uploads（收款码）  recordings（录播）  downloads（APK）
-#   caddy_data（证书）  sync_data（浏览器登录态）  gradle_cache（APK 构建缓存）
+#   videos（后台上传的视频，体量大、不在每日备份里）  caddy_data（证书）  sync_data（浏览器登录态）
+#   gradle_cache（APK 构建缓存）
 # 容器随时可以删除重建；只有 `docker compose down -v` 才会删数据卷。
 # ============================================================
 name: daxigua-live
@@ -54,6 +55,8 @@ x-app-env: &app-env
   HLS_PROXY_TARGET: http://127.0.0.1:8888
   FFMPEG_PATH: /usr/bin/ffmpeg
   RECORDING_DIR: /app/recordings
+  # 后台上传的视频：独立数据卷（不和收款码的 uploads 混在一起，备份时才不会把几个 GB 的视频一起打包）
+  VOD_DIR: /app/videos
   WEB_DIST: ""
   RTMP_BASE_URL: rtmp://127.0.0.1:1935
   # 站点在 Caddy 后面：取访客真实 IP 要读 X-Forwarded-For，否则全站共用一个限流桶
@@ -105,6 +108,8 @@ services:
     volumes:
       - uploads:/app/apps/server/uploads
       - recordings:/app/recordings
+      # 后台上传的视频（原文件 / 成品 / 封面）
+      - videos:/app/videos
       # /app 下载页提供的 APK（前端产物目录；构建新 APK 后无需重建镜像）
       - downloads:/app/apps/web/dist/downloads
     ports:
@@ -175,6 +180,8 @@ services:
       DOMAINS: ${DOMAINS:-}
       LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:-}
       TLS_INTERNAL: ${TLS_INTERNAL:-0}
+      # 域名导航页的域名：也要签证书、也要反代到 app（页面本身由 app 按 Host 判定后输出）
+      NAV_DOMAIN: ${NAV_DOMAIN:-}
       # 443 映射到的对外端口：不是 443 时，HTTP → HTTPS 的跳转地址里要带上它
       HTTPS_PORT: ${HTTPS_PORT:-443}
     ports:
@@ -262,6 +269,7 @@ volumes:
   redis_data:
   uploads:
   recordings:
+  videos:
   downloads:
   caddy_data:
   caddy_config:

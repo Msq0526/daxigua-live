@@ -1,5 +1,6 @@
 import { genId } from "../common/audit";
 import { exec, q, q1 } from "../common/mysql";
+import { getAppBaseUrl } from "../common/runtime-config";
 import { addContentTag, deleteContentTags, listContentTagsBatch, setContentTags } from "../tags/tag-store";
 
 /**
@@ -75,16 +76,37 @@ export async function listVodSources(): Promise<VodSourceRow[]> {
   return rows.map(mapRow);
 }
 
+/**
+ * 后台「直链」管理列表：只含直链，不含后台上传的视频（它们的 url 是 local:// 占位，由视频库管理）
+ */
+export async function listVodLinkSources(): Promise<VodSourceRow[]> {
+  const rows = await q<RawVodSource>(
+    `SELECT ${COLS} FROM vod_sources WHERE url NOT LIKE 'local://%' ORDER BY sort ASC, created_at ASC, id ASC`,
+  );
+  return rows.map(mapRow);
+}
+
+/**
+ * 站内相对路径的封面（后台上传的视频是 /api/vod-cover/…）补成完整地址：
+ * 网页同源无所谓，App 的图片组件只认完整地址。
+ * base 是站点地址：调用方按「这次请求访问的主机」给（见 site-base.ts），走备用域名进来的封面才加载得了；不传用配置的站点地址。
+ */
+async function absolutizeCovers<T extends { cover: string | null }>(items: T[], base?: string): Promise<T[]> {
+  if (!items.some((i) => i.cover?.startsWith("/"))) return items;
+  const origin = (base ?? (await getAppBaseUrl())).replace(/\/+$/, "");
+  return items.map((i) => (i.cover?.startsWith("/") ? { ...i, cover: `${origin}${i.cover}` } : i));
+}
+
 /** 前台卡片列表：按 sort 升序，映射时即剥离 url */
-export async function listVodCards(): Promise<VodCard[]> {
-  return (await listVodSources()).map((r) => toCard(r));
+export async function listVodCards(base?: string): Promise<VodCard[]> {
+  return absolutizeCovers((await listVodSources()).map((r) => toCard(r)), base);
 }
 
 /**
  * 标签过滤卡片列表（影视页 ?tag= 筛选）：先取标签下内容 id 集合，再在内存过滤 +
  * 批量附 tagIds（前台高亮当前命中标签用）。标签下无内容 → 空数组（不回退全量）。
  */
-export async function listVodCardsByTag(tagId: string): Promise<VodCard[]> {
+export async function listVodCardsByTag(tagId: string, base?: string): Promise<VodCard[]> {
   const { listContentIdsByTag } = await import("../tags/tag-store");
   const ids = await listContentIdsByTag("vod", tagId);
   if (ids.size === 0) return [];
@@ -93,18 +115,19 @@ export async function listVodCardsByTag(tagId: string): Promise<VodCard[]> {
     "vod",
     all.filter((r) => ids.has(r.id)).map((r) => r.id),
   );
-  return all
-    .filter((r) => ids.has(r.id))
-    .map((r) => toCard(r, tagMap.get(r.id) ?? []));
+  return absolutizeCovers(
+    all.filter((r) => ids.has(r.id)).map((r) => toCard(r, tagMap.get(r.id) ?? [])),
+    base,
+  );
 }
 
 /** 热门影视：按播放量降序取前 N（默认 100），用于广场「热门影视」分区 */
-export async function listHotVodCards(limit = 100): Promise<VodCard[]> {
+export async function listHotVodCards(limit = 100, base?: string): Promise<VodCard[]> {
   const rows = await q<RawVodSource>(
     `SELECT ${COLS} FROM vod_sources ORDER BY play_count DESC, sort ASC, created_at ASC LIMIT ?`,
     [Math.max(1, Math.min(500, Math.floor(limit)))],
   );
-  return rows.map(mapRow).map((r) => toCard(r));
+  return absolutizeCovers(rows.map(mapRow).map((r) => toCard(r)), base);
 }
 
 /** 播放计数自增（play 接口成功下发后调用） */

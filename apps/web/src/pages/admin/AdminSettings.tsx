@@ -47,6 +47,16 @@ const SITE_FIELDS: { key: string; label: string; placeholder?: string }[] = [
   },
 ];
 
+/** 域名导航页：备用域名沿用上面的「App 备用域名」，这里只放导航页专用的两项；导航域名本身在部署时用 --nav-domain 指定 */
+const NAV_FIELDS: { key: string; label: string; placeholder?: string }[] = [
+  {
+    key: "favorite_domains",
+    label: "收藏域名",
+    placeholder: "https://fav1.example.com, https://fav2.example.com（只显示在域名导航页，不推给 App）",
+  },
+  { key: "nav_redirect_seconds", label: "自动跳转秒数", placeholder: "60（导航页无操作多少秒后自动进首用域名；0 = 不自动跳转）" },
+];
+
 const OAUTH_FIELDS: { key: string; label: string; placeholder?: string }[] = [
   { key: "oauth_provider_name", label: "提供方名称", placeholder: "如 LinuxDO（登录按钮展示名）" },
   { key: "oauth_client_id", label: "Client ID" },
@@ -1006,6 +1016,23 @@ export default function AdminSettings() {
               />
             </div>
           ))}
+          <h4 style={{ margin: "16px 0 8px", fontSize: 14 }}>域名导航页</h4>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            用导航域名（部署时 --nav-domain 指定）打开首页会先显示导航页：首用域名排第一，下面是备用域名和收藏域名，
+            无操作则倒计时自动进首用域名，页面上有操作就取消。备用域名与上面的「App 备用域名」是同一份；保存后导航页 10 秒内更新。
+          </p>
+          {NAV_FIELDS.map((f) => (
+            <div className="field" key={f.key} style={{ maxWidth: 520 }}>
+              <label>{f.label}</label>
+              <input
+                className="input"
+                value={config[f.key] ?? ""}
+                placeholder={f.placeholder}
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, [f.key]: e.target.value })}
+              />
+            </div>
+          ))}
           <h4 style={{ margin: "16px 0 8px", fontSize: 14 }}>OAuth 第三方登录</h4>
           <div className="grid grid-3">
             {OAUTH_FIELDS.map((f) => (
@@ -1023,6 +1050,43 @@ export default function AdminSettings() {
           </div>
           <button className="btn btn-primary" onClick={saveConfig}>
             保存站点与登录配置
+          </button>
+        </div>
+        <div className="card" style={{ gridColumn: "1 / -1" }}>
+          <h3>影视 · 视频上传</h3>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            管理员在「内容源管理 → 🎬 视频库」上传本地视频的限制。视频文件存在服务器的 videos 目录（独立数据卷，体量大，
+            不在每日备份里，要备份请单独打包）；需要转码的视频要预留约 2 倍原文件大小的临时空间。保存后立即生效。
+          </p>
+          <div className="grid grid-3">
+            <div className="field">
+              <label>单个视频大小上限（MB，默认 5120 即 5GB）</label>
+              <input
+                className="input"
+                value={config.vod_upload_max_mb ?? ""}
+                placeholder="5120"
+                inputMode="numeric"
+                onChange={(e) => setConfig({ ...config, vod_upload_max_mb: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>上传的视频不是通用格式时</label>
+              <select
+                className="select"
+                value={config.vod_upload_transcode ?? ""}
+                onChange={(e) => setConfig({ ...config, vod_upload_transcode: e.target.value })}
+              >
+                <option value="auto">自动转成 MP4（H.264，网页 / App 都能播）</option>
+                <option value="off">不转换（直接判为失败，提示换格式后重传）</option>
+              </select>
+            </div>
+          </div>
+          <p className="muted small" style={{ margin: "0 0 12px" }}>
+            通用格式（MP4/MOV 里的 H.264 + AAC、WebM）不用转换，处理只要几秒；MKV / FLV / AVI 里的 H.264 只重新封装、不损画质；
+            其它编码（HEVC / MPEG-4 等）在「自动」模式下会转成 MP4，耗时取决于服务器性能。
+          </p>
+          <button className="btn btn-primary" onClick={saveConfig}>
+            保存视频上传配置
           </button>
         </div>
         <div className="card" style={{ gridColumn: "1 / -1" }}>
