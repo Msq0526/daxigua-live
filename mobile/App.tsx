@@ -5,6 +5,8 @@ import { hasUserPerm } from "./src/api/client";
 import { AuthProvider, useAuth } from "./src/auth/AuthContext";
 import BroadcastPermPanel from "./src/components/BroadcastPermPanel";
 import CustomerServiceBall from "./src/components/CustomerServiceBall";
+import AppUpdateModal from "./src/components/AppUpdateModal";
+import { AppUpdateProvider } from "./src/update/AppUpdateContext";
 import BroadcastScreen from "./src/screens/BroadcastScreen";
 import ListScreen from "./src/screens/ListScreen";
 import LoginScreen from "./src/screens/LoginScreen";
@@ -135,7 +137,11 @@ export default function App() {
     <SafeAreaProvider>
       <SafeAreaView style={styles.root} edges={["top"]}>
         <AuthProvider>
-          <Shell />
+          {/* 应用内更新：启动后自动检查一次新版本；下载弹窗挂在最外层，登录页 / 各个 tab 上都能弹 */}
+          <AppUpdateProvider>
+            <Shell />
+            <AppUpdateModal />
+          </AppUpdateProvider>
         </AuthProvider>
       </SafeAreaView>
     </SafeAreaProvider>

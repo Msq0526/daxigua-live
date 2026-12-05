@@ -3,6 +3,8 @@ import { createHash } from "crypto";
 import { readFileSync, existsSync, statSync } from "fs";
 import path from "path";
 import { DEFAULT_CATEGORIES, parseBackupDomains } from "../common/config-store";
+import { WEB_DOWNLOADS_DIR } from "../common/web-dist";
+import { findLatestApk, type AppLatestInfo } from "./app-latest";
 import { SystemService } from "./system.service";
 
 /** 前端构建版本：取 web dist 的 index.html 内容哈希（每次构建必变，无需额外注入） */
@@ -50,6 +52,16 @@ export class SystemController {
   @Get("features")
   getFeatures() {
     return this.system.getFeatures();
+  }
+
+  /**
+   * 最新 App 安装包（公开）：以 /downloads/ 目录里实际存在的 dxg_v<版本>.apk 为准，取版本最高的；
+   * 一个都没有（全新部署还没出包）时四项都是 null。
+   * App 启动后 /「我的 → 检查更新」拿它和自己的版本比，有新版就在 App 内下载并调起系统安装器。
+   */
+  @Get("app-latest")
+  async getAppLatest(): Promise<AppLatestInfo> {
+    return findLatestApk(WEB_DOWNLOADS_DIR);
   }
 
   /**

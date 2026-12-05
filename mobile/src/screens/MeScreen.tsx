@@ -13,8 +13,10 @@ import {
 } from "react-native";
 import { encode as qrEncode } from "uqr";
 import { api, sessionApi, systemApi, vipApi, walletApi, type LiveSessionItem, type VipStatus } from "../api/client";
+import { APP_VERSION } from "../api/app-update";
 import { absoluteUrl } from "../config";
 import { useAuth } from "../auth/AuthContext";
+import { useAppUpdate } from "../update/AppUpdateContext";
 import ProfileScreen from "./ProfileScreen";
 import ServerScreen from "./ServerScreen";
 
@@ -242,6 +244,10 @@ export default function MeScreen() {
   const [sessionLoadingMore, setSessionLoadingMore] = useState(false);
   const [sessionError, setSessionError] = useState("");
   const syncingRef = useRef(false);
+  /** 检查更新：进行中时行内转圈，且不响应重复点击 */
+  const update = useAppUpdate();
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const checkingUpdateRef = useRef(false);
 
   /** 场次列表首页（进收益页时拉取） */
   const loadSessions = useCallback(async () => {
@@ -471,12 +477,42 @@ export default function MeScreen() {
   const manualQr = channel === "alipay" ? sys?.manualQrAlipay : sys?.manualQrWechat;
   const pending = orders.filter((o) => o.status === "pending" || o.status === "created");
 
+  /** 更新入口的文案：检查更新 / 正在下载 / 安装新版本（调起过安装器后是「重新安装」） */
+  const upd = update.state;
+  const updateDownloaded = upd.status === "downloaded" && !!upd.version;
+  const updateBusy = checkingUpdate || upd.installing;
+  const updateTitle = upd.status === "downloading"
+    ? `正在下载新版本 v${upd.version ?? ""}`
+    : updateDownloaded
+      ? `${upd.installLaunched ? "重新安装" : "安装新版本"} v${upd.version}`
+      : "检查更新";
+  const updateSub = updateDownloaded
+    ? "已下载，点击安装"
+    : checkingUpdate
+      ? "正在检查…"
+      : `当前 v${APP_VERSION}`;
+
   /** 退出登录二次确认（个人资料页内由 ProfileScreen 处理） */
   const confirmLogout = () => {
     Alert.alert("退出登录", "确定要退出当前账号吗？", [
       { text: "取消", style: "cancel" },
       { text: "退出", style: "destructive", onPress: () => void logout() },
     ]);
+  };
+
+  /** 检查更新：有新版本时下载弹窗自己会弹出来，这里只处理「已是最新」和「失败」两种提示 */
+  const checkUpdate = async () => {
+    if (checkingUpdateRef.current) return;
+    checkingUpdateRef.current = true;
+    setCheckingUpdate(true);
+    try {
+      const r = await update.check();
+      if (r === "latest") Alert.alert("已是最新版本", `当前已是最新版本 v${APP_VERSION}`);
+      else if (r === "failed") Alert.alert("检查更新失败", "请稍后再试");
+    } finally {
+      checkingUpdateRef.current = false;
+      setCheckingUpdate(false);
+    }
   };
 
   // 个人资料详情页：头像区点击进入
@@ -909,6 +945,22 @@ export default function MeScreen() {
         </View>
       ))}
 
+      {/* 检查更新：新版本已下载时入口变成「安装新版本 / 重新安装」，点了直接调起系统安装器（沿用「直播收益」入口的行样式） */}
+      <Pressable
+        style={[styles.sessEntry, styles.updateEntry]}
+        disabled={checkingUpdate || update.state.installing || update.state.status === "downloading"}
+        onPress={() => {
+          if (update.state.status === "downloaded") void update.install();
+          else void checkUpdate();
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={styles.sessEntryTitle}>{updateTitle}</Text>
+          <Text style={styles.sessEntrySub}>{updateSub}</Text>
+        </View>
+        {updateBusy ? <ActivityIndicator color="#60a5fa" /> : <Text style={styles.sessEntryChevron}>›</Text>}
+      </Pressable>
+
       <Pressable
         style={[styles.btn, { marginTop: 24, backgroundColor: "#334155" }]}
         onPress={confirmLogout}
@@ -1112,6 +1164,8 @@ const styles = StyleSheet.create({
   sessEntryTitle: { color: "#e2e8f0", fontSize: 14, fontWeight: "700" },
   sessEntrySub: { color: "#8b97a8", fontSize: 11, marginTop: 3 },
   sessEntryChevron: { color: "#475569", fontSize: 22 },
+  /* 检查更新入口（紧挨着下面的退出登录按钮） */
+  updateEntry: { marginBottom: 0 },
   /* 直播收益列表页 */
   sessHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 },
   sessBack: { color: "#60a5fa", fontSize: 15 },

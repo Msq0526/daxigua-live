@@ -837,11 +837,17 @@ export interface VodCard {
   category: string;
   sort?: number;
   playCount?: number;
+  /** 所属标签 id 列表：仅 /vod/list?tag= 查询时下发（全量列表不带，省流量）；名称用 tagsApi.list() 映射 */
+  tagIds?: string[];
 }
 
 export const vodApi = {
-  /** 影视列表（需登录；卡片无地址字段） */
-  list: () => api.get<VodCard[]>("/vod/list", true),
+  /**
+   * 影视列表（需登录；卡片无地址字段）。
+   * 传 tagId = 只取该标签下的影视（卡片附带 tagIds）；不传 = 全量。对齐 Web 端 Vod 页的标签筛选
+   */
+  list: (tagId?: string) =>
+    api.get<VodCard[]>(tagId ? `/vod/list?tag=${encodeURIComponent(tagId)}` : "/vod/list", true),
   /** 热门影视：播放量 top100（登录可见卡片，无地址字段） */
   hot: () => api.get<VodCard[]>("/vod/hot", true),
   /** 播放地址（需登录 + 会员；非会员 403「开通会员后可观看」由 ApiError 抛出） */

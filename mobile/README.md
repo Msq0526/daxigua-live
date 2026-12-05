@@ -12,6 +12,7 @@
 | 弹幕 | 历史 `GET /api/danmaku/recent`；发送 `POST /api/danmaku/send`；实时接收走 Socket.IO `danmaku` 事件 | ✅ |
 | 送礼 | `POST /api/gift/send`，送礼后刷新余额，广播以“系统”消息上屏 | ✅ |
 | 我的 | 余额、充值比例、收款码（支付宝/微信切换）、下单、订单状态、声明已转账、退出 | ✅ |
+| 检查更新 | 「我的」里对比服务器最新安装包（`GET /api/system/app-latest`），有新版在 App 内下载（进度 / 可取消）并调起系统安装器覆盖安装；启动后自动检查一次 | ✅ |
 | 推流（主播端） | 未做。需要 CameraX + RTMP，见「四、下一步」 | ❌ |
 
 ## 二、目录结构

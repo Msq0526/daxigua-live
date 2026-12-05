@@ -12,6 +12,7 @@ import { AllExceptionsFilter } from "./common/filters";
 import { TransformInterceptor } from "./common/interceptor";
 import { maintenanceGuard } from "./common/maintenance";
 import { navPageGuard } from "./common/nav-page";
+import { WEB_DIST_DIR } from "./common/web-dist";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
 import { authorizeStreamPath, streamPathOf } from "./common/play-session";
@@ -262,8 +263,8 @@ async function bootstrap(): Promise<void> {
   fs.mkdirSync(qrDir, { recursive: true });
   app.useStaticAssets(qrDir, { prefix: "/uploads-qr" });
 
-  // 单端口一体化：托管前端构建产物 + SPA 回退
-  const webDist = config.webDist || path.resolve(__dirname, "../../web/dist");
+  // 单端口一体化：托管前端构建产物 + SPA 回退（目录与「最新安装包」接口共用同一个常量）
+  const webDist = WEB_DIST_DIR;
   const hasWeb = fs.existsSync(path.join(webDist, "index.html"));
   if (hasWeb) {
     app.useStaticAssets(webDist, {

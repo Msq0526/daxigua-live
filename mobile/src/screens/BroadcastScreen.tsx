@@ -42,6 +42,7 @@ import { useWhipPublish } from "../hooks/useWhipPublish";
 import { mmss, secondsUntil, useMic, usePvCall, useTicker } from "../hooks/useRoomInteractions";
 import { preferH264 } from "../webrtc/whip-publish";
 import { giftEmoji } from "../lib/gift-emoji";
+import { useCriticalScreen } from "../update/AppUpdateContext";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 // 原生模块在非 Expo Go 的裸工程里需手动挂到全局（幂等，可重复调用）
@@ -140,6 +141,8 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const [playSid, setPlaySid] = useState<string | undefined>();
   const playSidRef = useRef<string | undefined>(undefined);
   playSidRef.current = playSid;
+  // 开播页（含选房 / 连接中）期间不做启动时的自动更新检查：主播正在推流，不盖下载弹窗
+  useCriticalScreen();
 
   // ---- 选房/建房（仅当未从路由带房间 id 进入时展示）----
   const [myRooms, setMyRooms] = useState<RoomDetail[] | null>(null);

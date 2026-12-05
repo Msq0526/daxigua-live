@@ -6,6 +6,7 @@ import { usePreventScreenCapture } from "expo-screen-capture";
 import WhepPlayer from "../components/WhepPlayer";
 import { mmss, secondsUntil, useTicker } from "../hooks/useRoomInteractions";
 import { normalizeStreamUrl } from "../config";
+import { useCriticalScreen } from "../update/AppUpdateContext";
 import type { WhipPublishControls } from "../hooks/useWhipPublish";
 
 // 原生模块在非 Expo Go 的裸工程里需手动挂到全局（幂等，可重复调用）
@@ -81,6 +82,8 @@ export default function CallScreen({
   // 防录屏 / 防截屏（Android FLAG_SECURE；iOS 11+/13+ 同样生效）：通话页挂载期间禁止截屏录屏，
   // 退出通话页自动恢复。这是客户端能做到的最强保护——操作系统级的屏幕录制器录不到画面（显示为黑屏）。
   usePreventScreenCapture("pv-call");
+  // 通话页期间不做启动时的自动更新检查（不盖下载弹窗、不开始下载）
+  useCriticalScreen();
   const now = useTicker(true);
   // 不超过套餐总时长（本地时钟与服务器有几秒偏差时，别显示成「20:03 / 20 分钟」）
   const left = Math.min(secondsUntil(expiresAt, now), minutes * 60);

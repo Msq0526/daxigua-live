@@ -665,6 +665,7 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
 | GET | `/api/system/features` | 公开 | 功能开关（维护模式、录制、抽奖等） |
 | GET | `/api/system/announcement` | 公开 | 全站公告 |
 | GET | `/api/system/config` | 公开 | 前端展示配置，不含密钥 |
+| GET | `/api/system/app-latest` | 公开 | 最新 App 安装包（版本 / 相对下载地址 / 大小 / 更新时间）；服务器上没有安装包时四项为 `null` |
 
 `GET /api/system/config` 返回：
 
@@ -682,6 +683,21 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
   "manualPayTip": "转账时请在备注里填写订单备注码，到账后由管理员确认。"
 }
 ```
+
+`GET /api/system/app-latest` 返回（App「检查更新」用）。以服务器 `/downloads/` 目录里实际存在的 `dxg_v<版本>.apk` 为准，取版本最高的一个：
+
+```json
+{
+  "version": "1.5.0",
+  "url": "/downloads/dxg_v1.5.0.apk",
+  "sizeBytes": 39244274,
+  "updatedAt": 1764892800000
+}
+```
+
+- `version` 取自文件名；`sizeBytes` 是文件大小；`updatedAt` 是文件修改时间（毫秒时间戳）。
+- `url` 是相对路径：App 按自己当前连上的服务器地址补全（主域名被墙切到备用域名后，下载地址跟着切）。
+- 目录不存在 / 没有安装包时四项都是 `null`（HTTP 仍是 200）。
 
 ---
 
