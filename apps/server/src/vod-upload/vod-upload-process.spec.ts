@@ -1,4 +1,5 @@
-import { execFileSync, spawnSync } from "child_process";
+import { execFileSync, spawnSync, type ChildProcess } from "child_process";
+import { EventEmitter } from "node:events";
 import fs from "fs";
 import path from "path";
 import { randomBytes } from "node:crypto";
@@ -8,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
  * 后台处理（vod-upload-process.ts）单测：用真实的 ffmpeg / ffprobe 把整条链路跑一遍——
  *   合并分片 → 探测编码 → 原样保留 / 重新封装 / 只转音频 / 转码 / WebM 原样 → 截封面 → 写入影视库。
  * 磁盘是真实的临时目录，数据库与影视库读写是内存桩。机器上没有 ffmpeg 时整组跳过（应用镜像里一定有）。
+ * child_process 只给 spawn 包了一层：默认原样放行；个别用例打开 glitch，让 ffprobe / ffmpeg 的启动报 ENOENT。
  */
 const hasFfmpeg = (() => {
   try {
@@ -20,7 +22,7 @@ const hasFfmpeg = (() => {
   }
 })();
 
-const tmp = vi.hoisted(() => ({ dir: "", samples: "" }));
+const tmp = vi.hoisted(() => ({ dir: "", samples: "", ffprobePath: "" }));
 vi.mock("../config/config", async (importOriginal) => {
   const fsp = await import("node:fs");
   const osMod = await import("node:os");
@@ -28,7 +30,71 @@ vi.mock("../config/config", async (importOriginal) => {
   tmp.dir = fsp.mkdtempSync(p.join(osMod.tmpdir(), "vod-upload-proc-"));
   tmp.samples = p.join(tmp.dir, "_samples");
   const actual = await importOriginal<typeof import("../config/config")>();
-  return { ...actual, config: { ...actual.config, vodDir: p.join(tmp.dir, "root"), ffmpegPath: "ffmpeg", ffprobePath: "" } };
+  return {
+    ...actual,
+    config: {
+      ...actual.config,
+      vodDir: p.join(tmp.dir, "root"),
+      ffmpegPath: "ffmpeg",
+      // 用 getter：个别用例要把 ffprobe 临时指到别处（见「ffprobe 真的没装」），平时都是空串
+      get ffprobePath(): string {
+        return tmp.ffprobePath;
+      },
+    },
+  };
+});
+
+/**
+ * spawn 的「启动失败」开关，用来模拟「可执行文件其实在，只是资源紧张时 spawn 偶发报 ENOENT」。
+ *   armed = 0（默认）→ 所有 spawn 原样放行，其它用例跑的都是真 ffmpeg / ffprobe；
+ *   armed > 0        → 接下来 armed 次启动 cmd 不去真的起进程，而是返回一个假进程，它在下一个 tick 报 ENOENT
+ *                      （和可执行文件不存在时一模一样）；Infinity = 一直失败。
+ * nameOf 把命令名归一（去掉目录和 Windows 扩展名），用来判断「这次启动的是不是 cmd」。
+ */
+const glitch = vi.hoisted(() => {
+  const nameOf = (cmd: string): string => cmd.split(/[\\/]/).pop()!.replace(/\.(exe|cmd)$/i, "").toLowerCase();
+  return { armed: 0, cmd: "ffprobe", injected: 0, spawned: [] as string[], nameOf };
+});
+
+/** 启动失败的假进程：只实现处理器用到的事件（参考 rooms/on-demand-pull.spec.ts 的 fakeProc） */
+function fakeSpawnENOENT(cmd: string): ChildProcess {
+  const p = new EventEmitter() as EventEmitter & {
+    pid: number;
+    stdout: EventEmitter;
+    stderr: EventEmitter;
+    killed: boolean;
+    kill: () => boolean;
+  };
+  p.pid = Math.floor(Math.random() * 100000);
+  p.stdout = new EventEmitter();
+  p.stderr = new EventEmitter();
+  p.killed = false;
+  p.kill = () => {
+    p.killed = true;
+    return true;
+  };
+  // 下一个 tick 才报错：处理器是在 spawn 返回之后才挂 error 监听的
+  process.nextTick(() => {
+    p.emit("error", Object.assign(new Error(`spawn ${cmd} ENOENT`), { code: "ENOENT" }));
+    p.emit("close", -2, null);
+  });
+  return p as unknown as ChildProcess;
+}
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return {
+    ...actual,
+    spawn: (...args: Parameters<typeof actual.spawn>) => {
+      const cmd = String(args[0]);
+      glitch.spawned.push(cmd);
+      // 没打开开关、或启动的不是 cmd：原样放行
+      if (glitch.armed <= 0 || glitch.nameOf(cmd) !== glitch.cmd) return actual.spawn(...args);
+      if (glitch.armed !== Infinity) glitch.armed -= 1;
+      glitch.injected += 1;
+      return fakeSpawnENOENT(cmd);
+    },
+  };
 });
 
 /** 内存版 vod_uploads：只需要「按 id 读」和「按列更新」两种 */
@@ -150,6 +216,17 @@ async function run(p: VodUploadProcessor, id: string, timeoutMs = 90000): Promis
 }
 const outPath = (_id: string, row: Row) => path.join(F.vodRoot(), String(row.file_path));
 
+/** 这一轮处理里起过几次 cmd（真进程和假进程都算） */
+const spawnsOf = (cmd: string): number => glitch.spawned.filter((c) => glitch.nameOf(c) === cmd).length;
+
+/** 把 spawn 的「启动失败」开关关上、计数清零：用例前后都调一次，假进程不会漏给别的用例 */
+function disarmGlitch(): void {
+  glitch.armed = 0;
+  glitch.cmd = "ffprobe";
+  glitch.injected = 0;
+  glitch.spawned.length = 0;
+}
+
 beforeAll(() => {
   if (hasFfmpeg) ensureSamples();
 });
@@ -158,10 +235,12 @@ beforeEach(() => {
   vi.clearAllMocks();
   db.rows.clear();
   biz.cfg = { vod_upload_transcode: "auto" };
+  disarmGlitch();
   fs.rmSync(F.vodRoot(), { recursive: true, force: true });
 });
 
 afterEach(() => {
+  disarmGlitch();
   fs.rmSync(F.vodRoot(), { recursive: true, force: true });
 });
 
@@ -261,6 +340,111 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", () =
     expect(String(row.error)).toContain("读不出视频信息");
     expect(mockedCreate).not.toHaveBeenCalled();
     expect(row.vod_id).toBeNull();
+  });
+
+  // ── spawn 报 ENOENT ≠ 没装：资源紧张时 spawn 也可能报 ENOENT，处理器以可执行文件在不在为准 ──
+
+  it("ffprobe 启动时偶发 ENOENT（可执行文件其实在）：不能当成「没装」直接入库", async () => {
+    const { id } = stage("bad.mp4");
+    glitch.armed = 1; // 只有第一次启动 ffprobe 失败，重试那次是真的跑
+    try {
+      const row = await run(new VodUploadProcessor(), id);
+      expect(glitch.injected).toBe(1);
+      expect(row.status).toBe("failed");
+      expect(String(row.error)).toContain("读不出视频信息");
+      expect(mockedCreate).not.toHaveBeenCalled();
+      expect(row.vod_id).toBeNull();
+      // 是重试的 ffprobe 判定「不是视频」；没有当成「判断不了」去走「原样保留 → 截封面 → 入库」
+      expect(String(row.error)).toContain("不是视频文件");
+      expect(spawnsOf("ffprobe")).toBe(2);
+      expect(spawnsOf("ffmpeg")).toBe(0);
+      // 坏文件没有被改名成成品：原片还在（管理员重试要用），成品不存在
+      expect(fs.existsSync(F.sourcePath(id, "mp4"))).toBe(true);
+      expect(fs.existsSync(F.outputPath(id, ".mp4"))).toBe(false);
+    } finally {
+      disarmGlitch();
+    }
+  });
+
+  it("ffprobe 一直启动不了（每次都报 ENOENT，可执行文件其实在）：任务失败并提示稍后重试，不入库", async () => {
+    const { id } = stage("bad.mp4");
+    glitch.armed = Infinity;
+    try {
+      const row = await run(new VodUploadProcessor(), id);
+      // 修复前：探测、入库前的复查都拿到 null → 跳过格式检查，这个坏文件被标成 ready
+      expect(row.status).toBe("failed");
+      expect(String(row.error)).toContain("读不出视频信息");
+      expect(String(row.error)).toContain("启动失败");
+      expect(String(row.error)).toContain("请稍后重试");
+      expect(mockedCreate).not.toHaveBeenCalled();
+      expect(row.vod_id).toBeNull();
+      // 只重试一次，不会一直重试
+      expect(glitch.injected).toBe(2);
+      expect(spawnsOf("ffprobe")).toBe(2);
+      expect(spawnsOf("ffmpeg")).toBe(0);
+      expect(fs.existsSync(F.sourcePath(id, "mp4"))).toBe(true);
+      expect(fs.existsSync(F.outputPath(id, ".mp4"))).toBe(false);
+    } finally {
+      disarmGlitch();
+    }
+  });
+
+  it("ffprobe 偶发 ENOENT：重试成功后照常判断格式（该重新封装的照样重新封装）", async () => {
+    const { id } = stage("clip.mkv");
+    glitch.armed = 1;
+    try {
+      const row = await run(new VodUploadProcessor(), id);
+      expect(glitch.injected).toBe(1);
+      expect(row.status).toBe("ready");
+      // 没有因为「判断不了」就把 MKV 原样改名叫 video.mp4 入库：成品是真的 MP4，原片已删
+      const out = fs.readFileSync(outPath(id, row));
+      expect(out.subarray(4, 8).toString("latin1")).toBe("ftyp");
+      expect(U.isFaststart(out.subarray(0, 64 * 1024))).toBe(true);
+      expect(row.vcodec).toBe("h264");
+      expect(row.acodec).toBe("aac");
+      expect(fs.existsSync(F.sourcePath(id, "mkv"))).toBe(false);
+      expect(mockedCreate).toHaveBeenCalledTimes(1);
+    } finally {
+      disarmGlitch();
+    }
+  });
+
+  it("ffmpeg 偶发 ENOENT（可执行文件其实在）：任务失败并提示稍后重试，不说成「服务器上没有 ffmpeg」", async () => {
+    const { id } = stage("clip.mkv"); // 要重新封装 → 会启动 ffmpeg
+    glitch.cmd = "ffmpeg";
+    glitch.armed = 1;
+    try {
+      const row = await run(new VodUploadProcessor(), id);
+      expect(glitch.injected).toBe(1);
+      expect(row.status).toBe("failed");
+      expect(String(row.error)).toContain("ffmpeg 启动失败");
+      expect(String(row.error)).toContain("请稍后重试");
+      expect(String(row.error)).not.toContain("服务器上没有 ffmpeg");
+      expect(mockedCreate).not.toHaveBeenCalled();
+      expect(row.vod_id).toBeNull();
+      // 没有半成品；原片留着给重试用
+      expect(fs.readdirSync(F.fileDir(id))).toEqual(["source.mkv"]);
+    } finally {
+      disarmGlitch();
+    }
+  });
+
+  it("ffprobe 真的没装（配置指向不存在的路径）：判断不了，按原文件入库", async () => {
+    const { id, buf } = stage("fast.mp4");
+    // 绝对路径、文件不存在：spawn 真的报 ENOENT，binaryExists 也确认不在 → 才当成「没装」
+    tmp.ffprobePath = path.join(tmp.dir, "no-such-dir", "ffprobe");
+    const row = await run(new VodUploadProcessor(), id).finally(() => {
+      tmp.ffprobePath = "";
+    });
+    expect(row.status).toBe("ready");
+    // 成品就是原文件本身，一个字节都没变；编码 / 时长无从得知，留空
+    expect(fs.readFileSync(outPath(id, row)).equals(buf)).toBe(true);
+    expect(row.vcodec).toBeNull();
+    expect(row.acodec).toBeNull();
+    expect([row.duration_ms, row.width, row.height]).toEqual([null, null, null]);
+    expect(row.transcoded).toBe(0);
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+    expect(row.vod_id).toBe(`vod_${id}`);
   });
 
   it("分片不齐：失败并提示重新上传", async () => {

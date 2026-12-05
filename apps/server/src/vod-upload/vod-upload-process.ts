@@ -259,23 +259,31 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
     });
   }
 
-  /** 读编码 / 时长；没装 ffprobe 返回 null（调用方按「判断不了、原样保留」处理） */
+  /**
+   * 读编码 / 时长。返回 null 表示「服务器上没有 ffprobe，判断不了」，调用方按「原样保留」处理。
+   *
+   * ffprobe 没启动起来（spawn 报 ENOENT）时不能直接当成「没装」：资源紧张时 spawn 也可能报 ENOENT，
+   * 可执行文件其实好好的。当成「没装」的话，这次上传就会跳过格式检查直接入库——坏文件、不是视频的文件
+   * 也成了「可播放的视频」。所以以可执行文件在不在为准（U.binaryExists）：
+   *   - 真不在 → 确实没装，维持「不做格式转换，按原文件提供播放」；
+   *   - 在，只是没启动起来 → 重试一次；还不行就报错，让任务以 failed 结束（管理员可以点重试），绝不入库。
+   */
   private async probe(id: string, file: string): Promise<ProbeInfo | null> {
-    const r = await this.spawnAndWait(id, U.ffprobeBin(), [
-      "-v",
-      "error",
-      "-print_format",
-      "json",
-      "-show_format",
-      "-show_streams",
-      file,
-    ], { timeoutMs: 60_000 });
+    const bin = U.ffprobeBin();
+    const args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file];
+    let r = await this.spawnAndWait(id, bin, args, { timeoutMs: 60_000 });
     if (r.missing) {
-      if (!VodUploadProcessor.warnedNoProbe) {
-        VodUploadProcessor.warnedNoProbe = true;
-        this.log("服务器上没有 ffprobe：上传的视频不做格式转换，按原文件提供播放");
+      if (!(await U.binaryExists(bin))) {
+        if (!VodUploadProcessor.warnedNoProbe) {
+          VodUploadProcessor.warnedNoProbe = true;
+          this.log("服务器上没有 ffprobe：上传的视频不做格式转换，按原文件提供播放");
+        }
+        return null;
       }
-      return null;
+      // 可执行文件在，只是这次没启动起来：重试一次（任务已取消 / 服务在停：不再起新进程）
+      if (this.cancelled(id)) throw new Error("已取消");
+      r = await this.spawnAndWait(id, bin, args, { timeoutMs: 60_000 });
+      if (r.missing) throw new Error("读不出视频信息（检测工具启动失败，请稍后重试）");
     }
     if (r.code !== 0) throw new Error("读不出视频信息（文件可能已损坏，或不是视频文件）");
     try {
@@ -309,10 +317,18 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
     return true;
   }
 
-  /** 跑一次 ffmpeg，非 0 退出抛错（带 stderr 的最后一行） */
+  /**
+   * 跑一次 ffmpeg，非 0 退出抛错（带 stderr 的最后一行）。
+   *
+   * spawn 报 ENOENT 时先确认可执行文件在不在（资源紧张时 spawn 也可能报 ENOENT，不能直接当成没装）：
+   * 在 → 只是没启动起来，提示稍后重试（任务失败是安全的，管理员可以点重试）；不在 → 确实没装。
+   */
   private async ffmpeg(id: string, bin: string, args: string[], onStdout?: (text: string) => void): Promise<void> {
     const r = await this.spawnAndWait(id, bin, args, { onStdout });
-    if (r.missing) throw new Error("服务器上没有 ffmpeg，无法转换视频格式");
+    if (r.missing) {
+      if (await U.binaryExists(bin)) throw new Error("转换失败（ffmpeg 启动失败，请稍后重试）");
+      throw new Error("服务器上没有 ffmpeg，无法转换视频格式");
+    }
     if (r.code !== 0 || r.timedOut) {
       const detail = r.stderr.trim().split("\n").pop()?.trim() ?? "";
       throw new Error(`转换失败（ffmpeg ${r.timedOut ? "超时" : `退出码 ${r.code}`}）${detail ? `：${detail}` : ""}`.slice(0, 255));
@@ -361,7 +377,8 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
       child.on("error", (e: NodeJS.ErrnoException) => {
         if (settled) return;
         if (e.code === "ENOENT") {
-          // 可执行文件不存在：单独标出来，调用方据此决定「没装」还是「跑失败」
+          // spawn 报 ENOENT：不一定是可执行文件不存在（资源紧张时也会报它）。
+          // 这里只标出来，由调用方去看可执行文件到底在不在，再决定算「没装」还是「跑失败」
           settled = true;
           if (timer) clearTimeout(timer);
           set.delete(child);

@@ -1,8 +1,10 @@
+import fs from "fs";
 import path from "path";
 import { config } from "../config/config";
 
 /**
  * 后台上传视频：常量与纯函数（不碰数据库 / 磁盘），便于单测。
+ * 唯一的例外是 binaryExists：它只读地确认一下可执行文件在不在。
  *
  * 流程：浏览器把文件切片逐个上传（见 CHUNK_SIZE）→ 服务端合并 → 用 ffprobe 看编码 →
  * 能直接播的原样保留（顶多重新封装）/ 不能的直接转成 MP4（H.264）→ 截封面 → 写入影视库并绑定标签。
@@ -103,6 +105,38 @@ export function ffprobeBin(): string {
   if (config.ffprobePath) return config.ffprobePath;
   const ff = config.ffmpegPath;
   return path.basename(ff) === ff ? "ffprobe" : path.join(path.dirname(ff), "ffprobe");
+}
+
+/**
+ * 可执行文件到底在不在。按系统查找可执行文件的方式解析 bin：
+ *   - 带路径分隔符 → 就是这个路径（相对路径按当前目录算，和 execvp 一致）；
+ *   - 裸命令名 → 依次到 PATH 的各个目录下找（空目录项跳过）；Windows 上再按 .com / .exe 补着找。
+ * 只看文件存不存在（access F_OK），不看执行权限：它只回答「是不是真的没装」。
+ *
+ * 为什么要它：spawn 报 ENOENT 不等于没装——资源紧张时 spawn 也可能报 ENOENT，可执行文件其实好好的。
+ * 所以 spawn 报 ENOENT 之后要用它再确认一次：确认不在才当成「没装」；
+ * 确认在，说明只是这次没启动起来，按「跑失败」处理（见 vod-upload-process.ts 的 probe / ffmpeg）。
+ *
+ * envPath 一般不传（取 process.env.PATH）；单测传一个自己拼的 PATH。
+ */
+export async function binaryExists(bin: string, envPath: string | undefined = process.env.PATH): Promise<boolean> {
+  const name = String(bin ?? "").trim();
+  if (!name) return false;
+  const names = [name];
+  // Windows 上 spawn 查找可执行文件时会补扩展名（ffprobe → ffprobe.com / ffprobe.exe）
+  if (process.platform === "win32" && !/\.(com|exe|cmd)$/i.test(name)) names.push(`${name}.com`, `${name}.exe`);
+  const dirs = /[\\/]/.test(name) ? [""] : String(envPath ?? "").split(path.delimiter).filter((d) => d !== "");
+  for (const dir of dirs) {
+    for (const n of names) {
+      try {
+        await fs.promises.access(dir ? path.join(dir, n) : n);
+        return true;
+      } catch {
+        /* 这个位置没有，看下一个 */
+      }
+    }
+  }
+  return false;
 }
 
 /** ISO 基础媒体文件（MP4 / MOV / M4V / 3GP…）在 ffprobe 的 format_name 里会带这些名字 */

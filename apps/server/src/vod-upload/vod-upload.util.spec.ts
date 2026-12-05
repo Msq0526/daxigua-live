@@ -1,10 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 /**
  * 后台上传视频的纯函数（vod-upload.util.ts）单测：
  *   - 扩展名 / 文件名 / 分片规划 / 展示用格式化
  *   - ffprobe 输出解析、MP4「索引在前」判断
  *   - 处理决策：什么时候原样保留、只重新封装、只转音频、转码、直接报错
  *   - ffmpeg 参数
+ *   - 可执行文件在不在（binaryExists）
  * mock ../config/config（只看 ffmpeg / ffprobe 路径与 VOD_DIR）。
  */
 const cfg = vi.hoisted(() => ({ ffmpegPath: "ffmpeg", ffprobePath: "", vodDir: "./videos", jwtSecret: "ut-secret" }));
@@ -15,6 +19,7 @@ import {
   ALLOWED_EXTS,
   CHUNK_SIZE,
   baseNameOf,
+  binaryExists,
   chunkCount,
   chunkExpectedSize,
   decideAction,
@@ -98,6 +103,60 @@ describe("文件名 / 扩展名 / 分片", () => {
     expect(normalizeTranscodePolicy("")).toBe("auto");
     expect(normalizeTranscodePolicy(undefined)).toBe("auto");
     expect(normalizeTranscodePolicy("OFF")).toBe("off");
+  });
+});
+
+describe("可执行文件在不在（binaryExists）：spawn 报 ENOENT 之后靠它分清「没装」和「没启动起来」", () => {
+  // 真实的临时目录当 PATH 里的目录；只要求文件存在，不要求可执行
+  let dir: string;
+  let emptyDir: string;
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "vod-upload-bin-"));
+    fs.writeFileSync(path.join(dir, "ffprobe"), "");
+    emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "vod-upload-bin-empty-"));
+  });
+  afterAll(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  });
+
+  it("带路径的：只看这个路径本身——在 → true，不在 → false（不会去 PATH 里找同名的）", async () => {
+    expect(await binaryExists(path.join(dir, "ffprobe"), dir)).toBe(true);
+    expect(await binaryExists(path.join(emptyDir, "ffprobe"), dir)).toBe(false);
+    expect(await binaryExists(path.join(dir, "no-such-dir", "ffprobe"))).toBe(false);
+    // 相对路径同理：按当前目录算
+    expect(await binaryExists(path.relative(process.cwd(), path.join(dir, "ffprobe")))).toBe(true);
+  });
+
+  it("裸命令名：到 PATH 的各个目录里找——找得到 → true，找不到 → false", async () => {
+    expect(await binaryExists("ffprobe", dir)).toBe(true);
+    expect(await binaryExists("ffprobe", emptyDir)).toBe(false);
+    expect(await binaryExists("ffprobe", [emptyDir, dir].join(path.delimiter))).toBe(true);
+    expect(await binaryExists("ffmpeg", dir)).toBe(false);
+  });
+
+  it("PATH 里有空目录项：跳过，不影响其它目录；只有空目录项 → false", async () => {
+    expect(await binaryExists("ffprobe", ["", dir, ""].join(path.delimiter))).toBe(true);
+    expect(await binaryExists("ffprobe", [emptyDir, "", ""].join(path.delimiter))).toBe(false);
+    expect(await binaryExists("ffprobe", path.delimiter)).toBe(false);
+    expect(await binaryExists("ffprobe", "")).toBe(false);
+  });
+
+  it("名字是空的 → false", async () => {
+    expect(await binaryExists("", dir)).toBe(false);
+    expect(await binaryExists("   ", dir)).toBe(false);
+  });
+
+  it("Windows 上 spawn 会补扩展名：目录里只有 ffmpeg.exe 也算在（其它平台不补，不算）", async () => {
+    const exeDir = fs.mkdtempSync(path.join(os.tmpdir(), "vod-upload-bin-exe-"));
+    try {
+      fs.writeFileSync(path.join(exeDir, "ffmpeg.exe"), "");
+      expect(await binaryExists("ffmpeg", exeDir)).toBe(process.platform === "win32");
+      // 已经带了扩展名的照常判断
+      expect(await binaryExists(path.join(exeDir, "ffmpeg.exe"))).toBe(true);
+    } finally {
+      fs.rmSync(exeDir, { recursive: true, force: true });
+    }
   });
 });
 
