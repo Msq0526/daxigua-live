@@ -3,7 +3,7 @@ import * as bcrypt from "bcryptjs";
 import { randomUUID } from "crypto";
 import { ErrorCode, Keys } from "@starlive/shared";
 import { BizException } from "../common/errors";
-import { exec, q1 } from "../common/mysql";
+import { exec, q, q1 } from "../common/mysql";
 import { redis } from "../common/redis";
 import { signJwt } from "../common/jwt";
 import { invalidateAdminContext, resolveAdmin } from "../common/admin";
@@ -21,18 +21,32 @@ import { config } from "../config/config";
 
 @Injectable()
 export class AuthService {
-  /** 首次部署检测：Redis 中是否已存在超级管理员 */
+  /**
+   * 服务账号（部署脚本创建的同步机器人）：它必须是超管才能代运营导入内容，但不代表
+   * 「运维已经建好自己的管理员」。判断首装向导时要排除，否则全新部署一启动库里就有超管，
+   * 「创建管理员」向导永远不会出现。ID 与 apps/server/scripts/ensure-sync-bot.mjs 的 BOT_ID 一致。
+   */
+  private static readonly SERVICE_ACCOUNT_IDS = ["u_sync_bot_1"];
+
+  /** 首次部署检测：是否还没有「真人」超级管理员 */
   async needsSetup(): Promise<boolean> {
     if (config.adminUserIds.length > 0) return false;
     const r = redis();
     if (await r.get(Keys.systemSetupDone)) return false;
-    // 兼容旧部署：MySQL 里已有超级管理员则视为已初始化
+    // 兼容旧部署：MySQL 里已有真人超级管理员则视为已初始化
     const superAdmin = await q1<{ n: number }>(
       "SELECT COUNT(*) AS n FROM users WHERE is_super_admin = 1 OR role_id = 'super_admin'",
     );
     if (Number(superAdmin?.n ?? 0) > 0) {
-      await r.set(Keys.systemSetupDone, "1");
-      return false;
+      const humans = await q<{ id: string }>(
+        "SELECT id FROM users WHERE (is_super_admin = 1 OR role_id = 'super_admin') " +
+          "AND id NOT IN (?) LIMIT 1",
+        [AuthService.SERVICE_ACCOUNT_IDS],
+      );
+      if (humans.length > 0) {
+        await r.set(Keys.systemSetupDone, "1");
+        return false;
+      }
     }
     return true;
   }

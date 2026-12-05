@@ -1,0 +1,32 @@
+# 统一换行符：仓库里和任何平台检出后都是 LF。
+# 原因：部署脚本、Dockerfile、容器 entrypoint 都会在 Linux 上执行，CRLF 会让 sh/bash
+# 直接报 `$'\r': command not found`。Windows 上即使 core.autocrlf=true 也不再转成 CRLF。
+* text=auto eol=lf
+
+# cmd 批处理必须用 CRLF（goto/标签在 LF 下会出错）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制：禁止做任何换行符转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.apk binary
+*.aab binary
+*.jks binary
+*.keystore binary
+*.p12 binary
+*.p8 binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.jar binary
+*.so binary
+*.dll binary
+*.exe binary
+*.zip binary
+*.tar.gz binary

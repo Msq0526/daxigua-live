@@ -30,16 +30,19 @@ if (!jwtSecretRaw) {
 }
 
 // ── C4：mock 支付网关生产硬禁 ────────────────────────────
-// mock 网关 queryOrder 恒 paid：生产环境必须显式 PAYMENT_MOCK_ENABLED=true 才允许注册
-// （明知道有风险仍要开——例如生产压测），未显式声明时启动即拒绝。
+// mock 网关仅限沙箱联调：生产环境默认不注册；只有显式 PAYMENT_MOCK_ENABLED=true 才开启
+// （明知道有风险仍要开——例如生产压测），开启时打一条醒目日志。
+// 绝不能反过来「没显式开启就拒绝启动」——那样线上被迫注册一个假的支付网关才能起来，
+// 而按部署脚本生成的 .env（没有这一项）会无限重启。
 const paymentMockExplicit = env("PAYMENT_MOCK_ENABLED", "");
-if (isProduction && paymentMockExplicit !== "true") {
-  throw new Error(
-    "[config] 生产环境禁止启用 mock 支付网关（queryOrder 恒 paid = 任意免费充值）。" +
-      "如确为生产压测需临时开启，请显式设置 PAYMENT_MOCK_ENABLED=true",
+if (isProduction && paymentMockExplicit === "true") {
+  // eslint-disable-next-line no-console
+  console.warn(
+    "[config] ⚠ 生产环境已显式开启 mock 支付网关（PAYMENT_MOCK_ENABLED=true）：它会以「mock」充值方式对用户可见，仅限压测 / 联调，正式运营请去掉这一项",
   );
 }
-const paymentMockEnabled = paymentMockExplicit === "true" ? true : !isProduction;
+const paymentMockEnabled =
+  paymentMockExplicit === "true" ? true : paymentMockExplicit === "false" ? false : !isProduction;
 
 // ── M6：dev bypass 生产强制关闭 ─────────────────────────
 // EMAIL_VERIFY_DEV_BYPASS 会把验证码直接返回给前端（注册门禁失效），生产一律视为 false。

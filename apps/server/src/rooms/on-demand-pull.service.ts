@@ -51,6 +51,15 @@ export function retryDelayMs(retries: number): number {
   return Math.min(60_000, 3_000 * 2 ** Math.max(0, Math.min(retries, 5)));
 }
 
+/**
+ * redirect 房的 playback_url 是不是「第三方直链」（http / https 开头的绝对地址）。
+ * 后台「外部直播源」建的房间写的是平台自己转推出来的相对地址（/hls/ext_…/index.m3u8）：
+ * 那是给观众看的播放地址，不是源——拉它没有播放凭据，只会 403。
+ */
+export function isDirectSourceUrl(url: string | null | undefined): url is string {
+  return /^https?:\/\//i.test(url ?? "");
+}
+
 @Injectable()
 export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OnDemandPullService.name);
@@ -102,7 +111,7 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   /** 观众打开直链频道房：确保转推在跑，返回平台 HLS 播放地址 */
   async ensurePull(roomId: string): Promise<{ playUrl: string; reused: boolean }> {
     const room = await getRoom(roomId);
-    if (!room || room.roomType !== "redirect" || !room.playbackUrl) {
+    if (!room || room.roomType !== "redirect" || !isDirectSourceUrl(room.playbackUrl)) {
       throw new BizException(ErrorCode.NOT_FOUND, "频道不存在或无可用播放源", 404);
     }
     this.lastActive.set(roomId, Date.now());
@@ -231,7 +240,10 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
           WHERE room_type = 'redirect' AND status = 'active' AND banned = 0
             AND playback_url IS NOT NULL AND playback_url <> ''`,
       );
-      active = new Map(rows.map((r) => [r.id, r.playback_url ?? ""]));
+      // 常驻转推只针对第三方直链。后台「外部直播源」建的房间 playback_url 是平台自己转推出来的
+      // /hls/ext_…（要带播放凭据才能取），不是源地址：拿它当源只会 403 后无限重试，
+      // 那类房间的拉流由 ExternalService 负责，这里不碰。
+      active = new Map(rows.filter((r) => isDirectSourceUrl(r.playback_url)).map((r) => [r.id, r.playback_url ?? ""]));
     } catch (e) {
       // 数据库暂时不可用：不要误停任何转推，下一轮再对账
       this.logger.warn(`转推对账读房间失败（本轮跳过）: ${e instanceof Error ? e.message : String(e)}`);

@@ -16,14 +16,21 @@ const req = createRequire(path.join(ROOT, "apps/server/package.json"));
 const mysql = req("mysql2/promise");
 
 const raw = process.argv[2] ?? "";
-const env = Object.fromEntries(
-  fs
-    .readFileSync(path.join(ROOT, ".env"), "utf8")
-    .split(/\r?\n/)
-    .map((l) => l.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/))
-    .filter(Boolean)
-    .map((m) => [m[1], m[2].replace(/^["']|["']$/g, "")]),
-);
+// 数据库连接参数：优先取环境变量（Docker 部署时由 compose 直接注入，容器里没有 .env 文件），
+// 缺的再从项目根 .env 补（裸机部署的习惯）。
+const fileEnv = {};
+try {
+  for (const line of fs.readFileSync(path.join(ROOT, ".env"), "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (m) fileEnv[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+} catch {
+  /* 没有 .env：只用环境变量 */
+}
+const env = { ...fileEnv };
+for (const k of ["MYSQL_HOST", "MYSQL_PORT", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"]) {
+  if (process.env[k] !== undefined) env[k] = process.env[k];
+}
 
 /** 与后端 config-store.parseBackupDomains 同一口径：补 https、只留源地址、去重 */
 function parse(input) {

@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # ============================================================
-# App 自动同步（服务器端无人值守·本地变化检测版）：
-#   定时检查【本项目源码目录】是否有变化（不依赖 GitHub）——
+# App 自动同步（服务器端定时任务 · 本地源码变化检测版）：
+#   定时检查【本项目 mobile/ 源码】是否有变化（不依赖 GitHub）——
 #   在服务器上直接改代码 / git pull / scp 覆盖源码，都能被检测到：
-#   源码哈希变化 → 注入服务器域名到 App 配置 → 构建 APK（build-apk.sh
-#   自动准备编译环境）→ 自动发布到 apps/web/public/downloads/（/app 页生效）。
+#   源码哈希变化 → 注入站点地址到 App 配置 → 构建 APK（mobile/scripts/build-apk.sh
+#   自动准备编译环境）→ 发布到 /app 下载页。
 #
 # 由 deploy-linux.sh 注册为 cron 任务（默认每 6 小时）；也可手动跑：
 #   bash apps/server/scripts/app-autosync.sh
 #
-# 可选（默认关闭）：若希望同时自动跟随 GitHub（服务器只跑不改代码的场景），
-#   设环境变量 AUTOSYNC_PULL=1——远端有新提交时自动 pull 后重建。
+# 只动 App：构建完直接把安装包放进前端产物目录，不重建、不重启平台服务
+# （直播中的流不会因为出 App 包而断开）。
 #
-# 编译环境：build-apk.sh 首次运行自动下载（JDK 17 清华镜像 + Android
-#   cmdline-tools/组件），缓存在 <项目>/.toolchain（约 3GB，gitignore）。
+# 可选（默认关闭）：AUTOSYNC_PULL=1 时先跟随 GitHub（远端有新提交就 pull）；
+# 这种模式下如果连平台代码（apps/ packages/）也变了，会重建并重启平台。
+#
+# 编译环境：build-apk.sh 首次运行自动下载（JDK 17 + Android SDK），
+#   缓存在 <项目>/.toolchain（约 3GB，gitignore）。
 # ============================================================
 set -uo pipefail
 
@@ -22,8 +25,9 @@ cd "$PROJECT_DIR"
 
 BRANCH="${SYNC_BRANCH:-main}"
 LOG="$PROJECT_DIR/logs/app-autosync.log"
-STATE="$PROJECT_DIR/logs/app-sync-state"
-mkdir -p logs
+STATE_DIR="$PROJECT_DIR/logs/app-sync-state"
+[ -f "$STATE_DIR" ] && rm -f "$STATE_DIR" # 旧版本把哈希快照存成同名文件，换成目录
+mkdir -p logs "$STATE_DIR" || { echo "无法创建 $STATE_DIR" >&2; exit 1; }
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
 
@@ -37,55 +41,80 @@ if [ "${AUTOSYNC_PULL:-0}" = "1" ]; then
   fi
 fi
 
-# ── 2. 源码哈希快照（本地变化检测的唯一依据，与 git/GitHub 无关）──
-# 只哈希「输入」：把 apps/web/public/downloads（构建产物）算进来的话，每次发布新 APK 都会改变
-# 下一轮的哈希 → 源码没变也每 6 小时重编一次（实测踩过，服务器白烧 20 分钟 CPU）。
-HASH=$(find mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts 2>/dev/null -type f \
-       \( -path "*/node_modules" -prune \) -o -print \
-       | sort | xargs -r md5sum 2>/dev/null | md5sum | cut -d' ' -f1)
+# ── 2. 源码哈希 ──
+# 只哈希「输入」；构建产物（apps/web/public/downloads 等）不算，否则每出一版包都会触发下一轮重编。
+# mobile/src/config.ts 里「构建期默认地址」那一行会被构建脚本改写，哈希前先归一，避免自己触发自己。
+hash_inputs() { # hash_inputs 目录1 目录2 ... 文件...
+  local p
+  for p in "$@"; do
+    if [ -d "$p" ]; then
+      find "$p" -type f -not -path "*/node_modules/*" 2>/dev/null | sort
+    elif [ -f "$p" ]; then
+      printf '%s\n' "$p"
+    fi
+  done | while IFS= read -r f; do
+    printf '%s  ' "$f"
+    if [ "$f" = "mobile/src/config.ts" ]; then
+      sed 's|^const MANUAL_HOST = .*|const MANUAL_HOST = "";|' "$f"
+    else
+      cat "$f"
+    fi
+  done | md5sum | cut -d' ' -f1
+}
 
-if [ -z "$HASH" ]; then
+MOBILE_HASH="$(hash_inputs mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx)"
+PLATFORM_HASH="$(hash_inputs apps/web/src apps/web/public apps/web/index.html apps/web/package.json apps/server/src apps/worker/src packages/shared/src pnpm-lock.yaml)"
+
+if [ -z "$MOBILE_HASH" ]; then
   log "⚠️ 源码哈希计算失败，本轮跳过"
   exit 0
 fi
 
-LAST_HASH=""
-[ -f "$STATE" ] && LAST_HASH=$(cat "$STATE" 2>/dev/null)
+# ── 3. （仅 AUTOSYNC_PULL=1）平台代码变了：重建并重启平台 ──
+PLATFORM_STATE="$STATE_DIR/platform"
+LAST_PLATFORM=""
+[ -f "$PLATFORM_STATE" ] && LAST_PLATFORM="$(cat "$PLATFORM_STATE" 2>/dev/null)"
+if [ "${AUTOSYNC_PULL:-0}" = "1" ] && [ -n "$LAST_PLATFORM" ] && [ "$PLATFORM_HASH" != "$LAST_PLATFORM" ]; then
+  log "平台代码有变化 → 重建并重启平台服务"
+  if pnpm install --silent && pnpm build | tail -1; then
+    systemctl restart daxigua-server daxigua-worker 2>/dev/null || sudo systemctl restart daxigua-server daxigua-worker 2>/dev/null || \
+      log "⚠️ 平台服务重启失败，请手动：systemctl restart daxigua-server"
+    log "平台服务已重建并重启"
+  else
+    log "⚠️ 平台重建失败，保持旧版本运行（上面有报错）"
+  fi
+fi
+echo "$PLATFORM_HASH" > "$PLATFORM_STATE"
 
-if [ "$HASH" = "$LAST_HASH" ]; then
-  log "源码无变化，跳过构建"
+# ── 4. App 源码没变就不编 ──
+STATE="$STATE_DIR/mobile"
+LAST_HASH=""
+[ -f "$STATE" ] && LAST_HASH="$(cat "$STATE" 2>/dev/null)"
+if [ "$MOBILE_HASH" = "$LAST_HASH" ]; then
+  log "App 源码无变化，跳过构建"
   exit 0
 fi
-
 if [ -n "$LAST_HASH" ]; then
-  log "检测到源码变化 → 开始重建 APK"
+  log "检测到 App 源码变化 → 开始重建 APK"
 else
   log "首次运行 → 构建首批 APK"
 fi
 
-# ── 3. 平台侧更新（web 下载页由 apps/web/dist 托管，重建确保新 APK 立即可下载）──
-pnpm install --silent
-pnpm build | tail -1
-systemctl restart daxigua-server 2>/dev/null || sudo systemctl restart daxigua-server 2>/dev/null || true
-log "平台服务已重建并重启"
-
-# ── 4. 注入服务器域名到 App 配置（构建时固化 API 地址）──
-API_HOST=""
-if [ -f .env ]; then
-  API_HOST=$(grep -E "^APP_BASE_URL=" .env | head -1 | cut -d= -f2 | sed 's#https\?://##; s#/##g' | tr -d '\r')
-fi
-if [ -n "$API_HOST" ]; then
-  log "App API 地址将注入: $API_HOST"
+# ── 5. 站点地址注入（构建时把站点的完整访问地址写进 App 默认配置）──
+# 取 .env 的 APP_BASE_URL（https://域名，不带末尾斜杠）；没配就保持源码默认值。
+APP_SITE_URL="$(grep -E '^APP_BASE_URL=' .env 2>/dev/null | head -1 | cut -d= -f2- | sed 's#/*$##' | tr -d '\r')"
+if [ -n "$APP_SITE_URL" ]; then
+  log "App 默认站点地址将注入: $APP_SITE_URL"
 else
-  log "⚠️ .env 未配置 APP_BASE_URL，App 将使用默认地址（部署域名后建议补配）"
+  log "⚠️ .env 未配置 APP_BASE_URL，App 将不带默认站点地址（用户首次打开需手动填服务器地址）"
 fi
 
-# ── 5. 构建 APK 并发布下载页 ──
-APP_API_HOST="$API_HOST" bash apps/server/scripts/build-apk.sh 2>&1 | tail -3 | tee -a "$LOG"
+# ── 6. 构建并发布 ──
+APP_SITE_URL="$APP_SITE_URL" bash mobile/scripts/build-apk.sh 2>&1 | tail -3 | tee -a "$LOG"
 RC=${PIPESTATUS[0]:-0}
 
 if [ "$RC" = "0" ]; then
-  echo "$HASH" > "$STATE"
+  echo "$MOBILE_HASH" > "$STATE"
   log "App 自动同步完成——/app 下载页已是最新版本"
 else
   log "⚠️ 构建失败（RC=$RC），下轮重试；快照不更新以便重试"

@@ -1,14 +1,19 @@
-# 构建一体化镜像（web + api 单容器）并发布到 GitHub Container Registry
+# 验证 Docker 部署没有被改坏，并把镜像发布到本仓库自己的 GHCR 命名空间。
+#   push 到 main：校验 compose 配置 + 构建 app 镜像 + 推送 ghcr.io/<owner>/daxigua-live
+#   pull_request：只校验 + 构建，不推送
 name: Docker
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+  pull_request:
 
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
   docker:
@@ -19,29 +24,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-buildx-action@v3
+      # compose 会读项目目录里的 .env（app 容器的环境变量文件，仓库里不提交）：校验时造一个占位的，
+      # 把 compose 里必填的三个变量给上占位值
+      - name: 校验 compose 配置
+        run: |
+          printf '%s\n' MYSQL_PASSWORD=ci-placeholder JWT_SECRET=ci-placeholder STREAM_HOOK_KEY=ci-placeholder > .env
+          docker compose config -q
 
-      - uses: docker/login-action@v3
+      - name: 登录 GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: ghcr.io/smnetstudio/starlive
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=sha,prefix=sha-
+      # GitHub 仓库名可以含大写，镜像名必须全小写
+      - name: 镜像名转小写
+        id: image
+        run: echo "name=$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: apps/server/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          file: docker/Dockerfile
+          target: app
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.image.outputs.name }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

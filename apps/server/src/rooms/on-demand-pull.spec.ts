@@ -37,7 +37,8 @@ vi.mock("child_process", () => ({
   }),
 }));
 
-import { OnDemandPullService, retryDelayMs } from "./on-demand-pull.service";
+import { getRoom } from "../common/room-store";
+import { OnDemandPullService, isDirectSourceUrl, retryDelayMs } from "./on-demand-pull.service";
 
 describe("retryDelayMs：失败退避", () => {
   it("3s 起、翻倍、最长 60s", () => {
@@ -48,6 +49,18 @@ describe("retryDelayMs：失败退避", () => {
     expect(retryDelayMs(4)).toBe(48000);
     expect(retryDelayMs(5)).toBe(60000);
     expect(retryDelayMs(99)).toBe(60000);
+  });
+});
+
+describe("isDirectSourceUrl：只有第三方直链才算转推源", () => {
+  it("http(s) 绝对地址是源；平台自己的 /hls/… 相对地址、空值都不是", () => {
+    expect(isDirectSourceUrl("http://src/a.flv")).toBe(true);
+    expect(isDirectSourceUrl("https://src/a.m3u8?sign=1")).toBe(true);
+    expect(isDirectSourceUrl("/hls/ext_src_1/index.m3u8")).toBe(false);
+    expect(isDirectSourceUrl("/hls/od_room_1/index.m3u8")).toBe(false);
+    expect(isDirectSourceUrl("")).toBe(false);
+    expect(isDirectSourceUrl(null)).toBe(false);
+    expect(isDirectSourceUrl(undefined)).toBe(false);
   });
 });
 
@@ -127,6 +140,30 @@ describe("常驻转推：只要房间在播就一直推", () => {
     pending!.at = Date.now() - 1;
     await (svc as unknown as { sweep: () => Promise<void> }).sweep();
     expect(spawned.length).toBe(2);
+    svc.onModuleDestroy();
+  });
+
+  it("外部直播源建的房间（playback_url 是平台自己的 /hls/ext_…）不归常驻转推管", async () => {
+    rows.push({ id: "r_ext", playback_url: "/hls/ext_src_1/index.m3u8" });
+    rows.push({ id: "r1", playback_url: "http://src/a.flv" });
+    const svc = new OnDemandPullService();
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+    // 只拉第三方直链那一间；拿平台自己的 HLS 当源只会 403 后无限重试
+    expect(spawned.length).toBe(1);
+    expect(svc["procs"].has("r_ext")).toBe(false);
+    expect(svc["procs"].has("r1")).toBe(true);
+    svc.onModuleDestroy();
+  });
+
+  it("外部直播源的房间不会被 ensurePull 拉起（返回 404，由外部源服务负责它的流）", async () => {
+    vi.mocked(getRoom).mockResolvedValueOnce({
+      id: "r_ext",
+      roomType: "redirect",
+      playbackUrl: "/hls/ext_src_1/index.m3u8",
+    } as never);
+    const svc = new OnDemandPullService();
+    await expect(svc.ensurePull("r_ext")).rejects.toMatchObject({ code: 404 });
+    expect(spawned.length).toBe(0);
     svc.onModuleDestroy();
   });
 });

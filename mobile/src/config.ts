@@ -2,7 +2,9 @@ import { NativeModules } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 /**
- * 构建期默认主机（服务器部署脚本会把这一行替换成站点域名；留空 = 自动探测）。
+ * 构建期默认服务器地址（部署脚本构建 APK 时会把这一行替换成站点地址；留空 = 自动探测）。
+ * 可以是完整地址（协议 + 主机 + 可选端口，如 "https://live.example.com"），也可以只写主机名
+ * （按 http://主机:3000 拼接，适合用 IP:3000 访问的站点）。
  * 真机联调时不必改这里重新打包：App 内「服务器设置」可以在运行时改（见下方 serverUrl）。
  */
 const MANUAL_HOST = "";
@@ -137,14 +139,13 @@ export function serverBaseUrl(): string | null {
 }
 
 /**
- * 已知的宿主机地址：打包时写死的 → 开发模式下 Metro 所在的宿主机（scriptURL 里带着，
- * expo run:android 走局域网联调时不用改配置）；都不知道返回空串。
+ * 开发模式下 Metro 所在的宿主机（scriptURL 里带着，expo run:android 走局域网联调时不用改配置）；
+ * 不知道返回空串。打包时写死的地址不在这里处理（见 builtInOrigin）。
  *
  * 这里以前在不知道时落回 10.0.2.2 / localhost——那是模拟器里才通的地址，真机上请求会一直挂着，
  * App 卡在「加载中」。现在不知道就是不知道：由 serverConfigured() 让首屏先进「服务器设置」。
  */
 function detectHost(): string {
-  if (MANUAL_HOST) return MANUAL_HOST;
   try {
     const scriptURL: string | undefined =
       (NativeModules as { SourceCode?: { scriptURL?: string } })?.SourceCode?.scriptURL;
@@ -161,12 +162,24 @@ function detectHost(): string {
  * loadServerUrl() 读完之后再判断；为 false 时任何请求都不该发，首屏进「服务器设置」。
  */
 export function serverConfigured(): boolean {
-  return !!(serverBaseUrl() || detectHost());
+  return !!(serverBaseUrl() || builtInOrigin() || detectHost());
 }
 
-/** 站点源（协议 + 主机 + 端口）：「服务器设置」里的地址；没配置时按开发宿主机 + 默认端口拼 */
+/**
+ * 打包时写死的站点源（协议 + 主机 + 端口）；没写死返回空串。
+ * 必须按完整地址处理：HTTPS 站点的 3000 端口不对公网开放，拼成 http://域名:3000 会连不上。
+ */
+function builtInOrigin(): string {
+  const v = MANUAL_HOST.trim();
+  if (!v) return "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return new URL(v).origin;
+  // 只写了主机名：按「http + 3000 端口」拼；主机名里已经带端口就不再追加
+  return /:\d+$/.test(v) ? `http://${v}` : `http://${v}:3000`;
+}
+
+/** 站点源（协议 + 主机 + 端口）：「服务器设置」里的地址；没配置时用打包默认，再没有按开发宿主机 + 默认端口拼 */
 function siteOrigin(): string {
-  return serverBaseUrl() ?? `http://${detectHost()}:3000`;
+  return serverBaseUrl() ?? builtInOrigin() ?? `http://${detectHost()}:3000`;
 }
 
 /** API 根地址：<站点源>/api（随运行时服务器设置变化，所以是函数不是常量） */
@@ -189,7 +202,7 @@ export function mediaHost(): string {
 
 /** 流媒体是否走 HTTPS（决定 WHEP / WHIP 用 https 还是 http） */
 export function mediaSecure(): boolean {
-  return (serverBaseUrl() ?? "").startsWith("https://");
+  return (serverBaseUrl() ?? builtInOrigin()).startsWith("https://");
 }
 
 /**

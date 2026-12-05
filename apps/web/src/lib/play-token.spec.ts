@@ -30,6 +30,23 @@ describe("withPlayToken", () => {
     expect(withPlayToken("http://localhost:8889/mic_1/whep", "SID")).toBe("http://localhost:8889/mic_1/whep?tok=SID");
   });
 
+  /**
+   * HTTPS 部署：WEBRTC_BASE_URL 配成站点地址，信令经反向代理与页面同域（https://域名/<流路径>/whep）。
+   * Docker 容器里用真浏览器实测过：同源的 WHEP 只认 /hls/ → 不带凭据 → 被流服务器拒绝 → 播放器静默回落 HLS
+   * （HTTP 部署下 WHEP 走另一个端口、是跨源的，所以一直没暴露）。
+   */
+  it("同源的 WHEP 地址（HTTPS 部署：信令经反向代理与站点同域）：也追加凭据", () => {
+    stubLocation("https://live.test");
+    expect(withPlayToken("https://live.test/room_1/whep", "SID")).toBe("https://live.test/room_1/whep?tok=SID");
+    stubLocation("https://live.test:18443");
+    expect(withPlayToken("https://live.test:18443/room_1/whep", "SID")).toBe("https://live.test:18443/room_1/whep?tok=SID");
+    // 相对路径形态同样算
+    expect(withPlayToken("/mic_1/whep", "SID")).toBe("/mic_1/whep?tok=SID");
+    // 同源但不是流路径的地址：不带
+    expect(withPlayToken("https://live.test:18443/something/else", "SID")).toBe("https://live.test:18443/something/else");
+    expect(withPlayToken("https://live.test:18443/hls/room_1/index.m3u8", "SID")).toBe("https://live.test:18443/hls/room_1/index.m3u8?tok=SID");
+  });
+
   it("第三方直链：不带凭据（flv 直链、外部 m3u8、任意第三方路径）", () => {
     stubLocation("http://live.test");
     const thirdParty = [

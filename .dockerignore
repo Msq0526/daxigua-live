@@ -1,0 +1,56 @@
+# Docker 构建上下文：只带源码。本机依赖 / 构建产物 / 日志 / 密钥一律不进镜像。
+# （Docker 部署时 .env 由 compose 挂载/注入给容器，绝不能被 COPY 进镜像层）
+
+# 版本库与编辑器
+.git
+.github
+.idea
+.vscode
+
+# 依赖与缓存
+**/node_modules
+.pnpm-store
+.toolchain
+
+# 构建产物
+**/dist
+**/build
+**/.turbo
+*.tsbuildinfo
+
+# 密钥与本地环境（.env.example 保留，用作文档）
+.env
+.env.*
+!.env.example
+
+# 本机运行产物
+logs
+downloads
+recordings
+data
+apps/server/uploads
+apps/web/public/downloads
+infra/auto.crt
+infra/auto.key
+
+# MediaMTX 可执行文件与解压目录（镜像里用官方 mediamtx 镜像，只需要配置文件）
+infra/bin/*
+!infra/bin/mediamtx.yml
+!infra/bin/LICENSE
+
+# App 的本机生成物与安装包（APK 构建镜像只需要 mobile/ 的源码部分）
+mobile/android
+mobile/ios
+mobile/.expo
+mobile/docs
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# 文档与杂项
+docs
+*.log
+*.md
+Thumbs.db
+.DS_Store

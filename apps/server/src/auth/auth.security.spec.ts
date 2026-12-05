@@ -53,6 +53,39 @@ vi.mock("../common/mailer", () => ({
 
 import { AuthService } from "./auth.service";
 
+describe("首装向导判定（needsSetup）", () => {
+  let svc: AuthService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    redisStore.m.clear();
+    svc = new AuthService();
+  });
+
+  it("库里没有任何超管 → 需要初始化", async () => {
+    db.q1.mockImplementation(async (sql: string) => (String(sql).includes("COUNT(*) AS n FROM users") ? { n: 0 } : null));
+    expect(await svc.needsSetup()).toBe(true);
+  });
+
+  it("只有同步机器人是超管（全新部署的常态）→ 仍然需要初始化，不写 setup_done", async () => {
+    db.q1.mockImplementation(async (sql: string) => (String(sql).includes("COUNT(*) AS n FROM users") ? { n: 1 } : null));
+    db.q.mockImplementation(async (sql: string) => (String(sql).includes("NOT IN") ? [] : []));
+    expect(await svc.needsSetup()).toBe(true);
+    expect(redisStore.m.get("system:setup_done")).toBeUndefined();
+  });
+
+  it("已经有真人超管 → 不需要初始化，并标记 setup_done", async () => {
+    db.q1.mockImplementation(async (sql: string) => (String(sql).includes("COUNT(*) AS n FROM users") ? { n: 2 } : null));
+    db.q.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      expect(String(sql)).toContain("NOT IN");
+      expect(params[0]).toEqual(["u_sync_bot_1"]);
+      return [{ id: "u_human_admin" }];
+    });
+    expect(await svc.needsSetup()).toBe(false);
+    expect(redisStore.m.get("system:setup_done")).toBe("1");
+  });
+});
+
 describe("M2 OAuth redirect 白名单", () => {
   let svc: AuthService;
   beforeEach(() => {

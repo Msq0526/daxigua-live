@@ -79,12 +79,18 @@ Currency economy · Paid mic · VIP membership · Recharge levels · Email-verif
 ### 本地开发
 
 ```bash
-# 依赖：Node 22 · pnpm 10 · MySQL 8 · Redis · MediaMTX（infra/ 有配置）
+# 依赖：Node 22 · pnpm（版本见 package.json 的 packageManager）· MySQL 8 · Redis · ffmpeg · MediaMTX（配置在 infra/）
 pnpm install
 pnpm -r build
 
-# 初始化数据库
-mysql -uroot < apps/server/db/schema.sql
+# 配置：至少把 MYSQL_PASSWORD 改成本机 MySQL 的密码（没有密码就留空）
+cp .env.example .env
+
+# 初始化数据库：建库 → 基线 → 迁移（每个迁移只执行一次并登记，重复执行是空操作）
+node apps/server/scripts/migrate.mjs
+
+# 流媒体（另开一个终端；MediaMTX 二进制自行下载到 infra/bin/）
+cd infra && ./bin/mediamtx mediamtx.yml
 
 # 一体化启动（Web + API 同源 :3000）
 pnpm start
@@ -100,12 +106,30 @@ pnpm dev:web      # Vite 前端 (:5173, /api 代理到 :3000)
 ### Android App
 
 ```bash
-cd mobile && npm install
-cd android && ./gradlew assembleRelease
-# 产物：mobile/android/app/build/outputs/apk/release/app-release.apk
+# 自动准备 JDK 17 / Android SDK（缓存在 .toolchain/），生成原生工程并构建 release APK，
+# 发布到 /app 下载页（apps/web/public/downloads/dxg_v{版本}.apk）
+bash mobile/scripts/build-apk.sh                                          # Linux / macOS / Git Bash
+powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windows PowerShell
 ```
 
-### 服务器一键部署（自有域名 + HTTPS + 多域名）
+版本号取 `mobile/app.json` 的 `version`（当前 **1.4.0**）。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
+
+### 服务器一键部署 · Docker（推荐，换机器最省事）
+
+```bash
+git clone https://github.com/Msq0526/daxigua-live.git /opt/daxigua-live && cd /opt/daxigua-live
+bash deploy.sh docker --domain live.example.com,backup.example.com --email you@example.com
+# 不带 --domain：纯 HTTP 先跑起来（http://服务器IP）
+```
+
+自动生成 `.env`（随机密钥）→ 构建镜像 → 启动 MySQL / Redis / 应用 / Caddy（流服务器 MediaMTX 与录播 Worker
+跟平台跑在同一个应用容器里）→ 容器启动时自动建库与迁移 → 一张覆盖全部域名的 Let's Encrypt 证书 → 构建 APK 上架 `/app`。
+
+- **数据都在数据卷里**（数据库、Redis、上传的收款码、录播、APK、证书）：容器随时可以删除重建，重启、升级都不丢数据；
+  只有 `docker compose down -v` 才会删数据卷。
+- **升级**：`git pull && bash deploy.sh docker`（镜像重建、容器替换；新增的迁移自动执行）。
+
+### 服务器一键部署 · 裸机 systemd（Ubuntu 22.04 / 24.04，不用 Docker）
 
 ```bash
 git clone https://github.com/Msq0526/daxigua-live.git /opt/daxigua-live && cd /opt/daxigua-live
@@ -113,7 +137,9 @@ sudo bash deploy.sh --domain live.example.com,backup.example.com --email you@exa
 ```
 
 装依赖、构建、建库、注册 systemd、配 nginx + 一张覆盖全部域名的 Let's Encrypt 证书、写备用域名，
-一条命令完成；重复执行是幂等的。详见 **[docs/部署指南.md](docs/部署指南.md)**。
+一条命令完成；重复执行是幂等的。
+
+两种方式的详细说明（端口、HTTPS、数据卷、备份与恢复、升级、排障）见 **[docs/部署指南.md](docs/部署指南.md)**。
 
 ### 首次初始化
 
@@ -150,7 +176,8 @@ sudo bash deploy.sh --domain live.example.com,backup.example.com --email you@exa
 
 ```bash
 cd apps/server && npx vitest run
-# 17 文件 / 142 例全绿（支付验签、幂等入账、邮箱验证、权限、连麦结算、房间状态）
+cd ../web && npx vitest run
+# 支付验签、幂等入账、邮箱验证、权限、连麦结算、房间状态、转推对账、播放凭据等
 ```
 
 ## 📄 许可证

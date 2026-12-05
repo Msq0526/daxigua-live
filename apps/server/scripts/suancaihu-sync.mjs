@@ -28,6 +28,7 @@
 
 import puppeteer from "puppeteer-core";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -260,15 +261,53 @@ async function syncOnce(page) {
 
 const ONCE = process.argv.includes("--once");
 
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM"; // 进程存在，只是没权限发信号
+  }
+}
+
+/**
+ * 清理 Chrome profile 残留的单例锁（SingletonLock / SingletonSocket / SingletonCookie）。
+ * 上一次不是正常退出（容器被重建 / 强杀、机器重启、崩溃）时锁还在；换了个主机名再启动（容器重建后主机名会变），
+ * Chrome 就认为「配置文件正被另一台电脑上的进程使用」，弹一个没人点的对话框卡住，机器人永远起不来。
+ * 锁指向「主机名-进程号」：只有「就是本机、且那个进程还活着」才算真的被占用，其余一律按残留清掉。
+ */
+function clearStaleProfileLock(profileDir) {
+  let target = "";
+  try {
+    target = fs.readlinkSync(path.join(profileDir, "SingletonLock"));
+  } catch {
+    return; // 没有锁
+  }
+  const cut = target.lastIndexOf("-");
+  const host = target.slice(0, cut);
+  const pid = Number(target.slice(cut + 1));
+  if (host === os.hostname() && Number.isInteger(pid) && isPidAlive(pid)) {
+    log(`Chrome profile 正被本机进程 ${pid} 使用，不动它的锁`);
+    return;
+  }
+  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    fs.rmSync(path.join(profileDir, name), { force: true });
+  }
+  log(`已清理 Chrome profile 残留的单例锁（来自 ${target || "未知进程"}）`);
+}
+
 async function main() {
   const chromePath = findChrome();
   log(`启动 Chrome（${HEADLESS ? "无头" : "有头"}）：${chromePath}`);
   const profileDir = path.join(ROOT, "logs", "chrome-profile");
   fs.mkdirSync(profileDir, { recursive: true });
   fs.mkdirSync(path.join(ROOT, "logs"), { recursive: true });
+  clearStaleProfileLock(profileDir);
 
-  // Linux 上以 root 运行时 Chrome 强制要求 --no-sandbox（服务器部署常见 root）
+  // Linux 上以 root 运行时 Chrome 强制要求 --no-sandbox（服务器部署常见 root）；
+  // 容器里以普通用户运行但没有用户命名空间权限时，用 CHROME_NO_SANDBOX=1 关闭沙箱
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const noSandbox = isRoot || process.env.CHROME_NO_SANDBOX === "1";
   const browser = await puppeteer.launch({
     executablePath: chromePath,
     headless: HEADLESS ? "new" : false,
@@ -278,9 +317,12 @@ async function main() {
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-blink-features=AutomationControlled",
-      ...(isRoot ? ["--no-sandbox"] : []),
+      ...(noSandbox ? ["--no-sandbox"] : []),
     ],
     defaultViewport: null,
+    // 等浏览器起来：默认只给 30 秒，机器负载高时（比如同时在编 APK、CPU 被占满）会超时直接启动失败。
+    // 放宽到 90 秒；真起不来照样报错退出，由容器的重启策略再试。
+    timeout: 90000,
   });
   const page = (await browser.pages())[0] || (await browser.newPage());
   await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -313,7 +355,9 @@ async function main() {
   const timer = setInterval(() => void tick(), INTERVAL_MIN * 60_000);
   timer.unref?.();
 
-  // 优雅退出（systemd stop / Ctrl+C）：关浏览器释放 profile 锁
+  // 优雅退出（systemd stop / Ctrl+C / 容器停止）：关浏览器释放 profile 锁。
+  // 注意容器里要让 node 直接接到停止信号（入口脚本不能套 xvfb-run 那样的壳，否则信号到不了这里）；
+  // 真没接到的情形（强杀、崩溃）由启动时的 clearStaleProfileLock 兜底。
   const shutdown = async () => {
     log("收到退出信号，关闭浏览器…");
     await browser.close().catch(() => undefined);
@@ -325,5 +369,7 @@ async function main() {
 
 main().catch((e) => {
   log("启动失败:", e.message);
+  // 启动失败时 puppeteer 可能已经拉起了 Chrome：不等它的话它跟着容器一起被强杀，profile 会留下锁。
+  // 这里直接退出即可——真正的兜底是下次启动时的 clearStaleProfileLock。
   process.exit(1);
 });

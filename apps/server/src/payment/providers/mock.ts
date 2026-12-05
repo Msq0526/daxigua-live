@@ -7,7 +7,7 @@ import { asCallback } from "../common";
 
 /**
  * mock 支付网关（C4 修复）：
- * - 注册/启用由 config 层闸口决定（production 未显式 PAYMENT_MOCK_ENABLED=true 直接拒绝启动）。
+ * - 注册/启用由 config 层决定：生产环境默认不注册，显式 PAYMENT_MOCK_ENABLED=true 才开启（仅限压测 / 联调）。
  * - queryOrder 不再恒返回 paid：沙箱语义改为「回调驱动入账 + 查单回放已验签回调的订单状态」，
  *   查单对未知订单一律返回 pending，杜绝「查单即免费入账」。
  * - verifyCallback 校验内部 HMAC 签名（orderId+amount+secret，密钥来自 JWT_SECRET 派生），

@@ -16,23 +16,34 @@ const req = createRequire(path.join(mobile, "package.json"));
 const ts = req("typescript");
 
 const src = fs.readFileSync(path.join(mobile, "src/config.ts"), "utf8");
-const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
 
-const storage = new Map();
-const stubs = {
-  "react-native": { NativeModules: {}, Platform: { OS: "android" } },
-  "@react-native-async-storage/async-storage": {
-    getItem: async (k) => storage.get(k) ?? null,
-    setItem: async (k, v) => void storage.set(k, v),
-    removeItem: async (k) => void storage.delete(k),
-  },
+// 加载一份配置模块。builtIn 传字符串（可以是空串）时模拟「构建脚本把站点地址写进 MANUAL_HOST」后的代码；
+// 不传则用真实源码。
+const loadConfig = (builtIn) => {
+  const code = builtIn === undefined
+    ? src
+    : src.replace(/^const MANUAL_HOST = .*$/m, `const MANUAL_HOST = ${JSON.stringify(builtIn)};`);
+  const js = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+
+  const storage = new Map();
+  const stubs = {
+    "react-native": { NativeModules: {}, Platform: { OS: "android" } },
+    "@react-native-async-storage/async-storage": {
+      getItem: async (k) => storage.get(k) ?? null,
+      setItem: async (k, v) => void storage.set(k, v),
+      removeItem: async (k) => void storage.delete(k),
+    },
+  };
+  const mod = { exports: {} };
+  new Function("require", "module", "exports", js)((name) => {
+    if (!(name in stubs)) throw new Error("unexpected import " + name);
+    return stubs[name];
+  }, mod, mod.exports);
+  return mod.exports;
 };
-const mod = { exports: {} };
-new Function("require", "module", "exports", js)((name) => {
-  if (!(name in stubs)) throw new Error("unexpected import " + name);
-  return stubs[name];
-}, mod, mod.exports);
-const cfg = mod.exports;
+// 主用例一律按「打包时没写死地址」跑：真实源码里的 MANUAL_HOST 可能已被构建脚本替换成站点地址，
+// 而「未配置地址」那几条断言只在没写死时成立。写死地址的情况在第 6 组单独覆盖。
+const cfg = loadConfig("");
 
 let failed = 0;
 const check = (name, actual, expected) => {
@@ -82,6 +93,24 @@ const check = (name, actual, expected) => {
 
   // 5) 重新读取（重启后）
   await cfg.setServerUrl("http://10.0.0.9:3000");
+
+  // 6) 打包时写死的地址（服务器自动构建 APK 会把站点地址写进 MANUAL_HOST）
+  // HTTPS 站点的 3000 端口不对公网开放：必须原样当完整地址用，不能再拼成 http://域名:3000
+  const httpsBuiltIn = loadConfig("https://live.example.com");
+  check("写死完整地址：已配置", httpsBuiltIn.serverConfigured(), true);
+  check("写死完整地址：API", httpsBuiltIn.apiBase(), "https://live.example.com/api");
+  check("写死完整地址：Socket", httpsBuiltIn.socketBase(), "https://live.example.com");
+  check("写死完整地址：HLS", httpsBuiltIn.normalizeMediaUrl("/hls/a/index.m3u8"), "https://live.example.com/hls/a/index.m3u8");
+  check("写死完整地址：静态资源", httpsBuiltIn.absoluteUrl("/assets/a.png"), "https://live.example.com/assets/a.png");
+  check("写死完整地址：mediaSecure", httpsBuiltIn.mediaSecure(), true);
+  check("写死完整地址：同域反代的 WHEP 不动", httpsBuiltIn.normalizeWhep("https://live.example.com/room_1/whep"), "https://live.example.com/room_1/whep");
+  check("写死完整地址：localhost:8889 换成服务器", httpsBuiltIn.normalizeWhep("http://localhost:8889/room_1/whep"), "https://live.example.com:8889/room_1/whep");
+  check("写死完整地址：运行时设置优先", await (async () => { await httpsBuiltIn.setServerUrl("http://10.0.0.9:3000"); return httpsBuiltIn.apiBase(); })(), "http://10.0.0.9:3000/api");
+  // 只写主机名（IP:3000 访问的站点）：按 http + 3000 拼，带端口的不重复追加
+  check("只写主机名+端口：API", loadConfig("1.2.3.4:3000").apiBase(), "http://1.2.3.4:3000/api");
+  check("只写主机名：API 补 3000", loadConfig("1.2.3.4").apiBase(), "http://1.2.3.4:3000/api");
+  check("只写主机名：mediaSecure", loadConfig("1.2.3.4").mediaSecure(), false);
+
   console.log(`${failed} FAIL`);
   process.exit(failed ? 1 : 0);
 })();

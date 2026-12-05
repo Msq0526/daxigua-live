@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 /**
  * H1/H2/M1/C4/M6 配置安全闸口单测（反复 import config.ts，用 vi.resetModules + env 注入）：
  *   H1: production 无 JWT_SECRET → 启动 throw；dev 无 JWT_SECRET → 兜底 + warn
- *   C4: production 未显式 PAYMENT_MOCK_ENABLED=true → throw；显式 true → 放行
+ *   C4: production 默认不注册 mock 支付网关（未设置 / false 都是关闭，且绝不因此拒绝启动）；
+ *       显式 PAYMENT_MOCK_ENABLED=true 才开启（压测 / 联调），并打警告日志
  *   M6: production EMAIL_VERIFY_DEV_BYPASS=true → 强制 false + warn
  *   H2: clientIp 默认不信任 XFF；TRUST_PROXY=true 时从右往左取非可信条目
  *   M1: CORS 决策（config/cors.ts 纯函数）白名单/生产同源/dev 宽松
@@ -23,15 +24,10 @@ function sanitizeEnv(): void {
   delete process.env.CORS_ORIGINS;
 }
 
-/** 剥离 dotenv 灌回的 .env 值后再导入 config.ts：模拟「服务器上没有这些 env」。
- *  expectThrow=true 时用例需要闸口抛错（不预置 PAYMENT_MOCK_ENABLED）；
- *  expectThrow=false（默认）时对 production 用例预置显式跳过闸口所需的值。
+/** 剥离 dotenv 灌回的 .env 值后再导入 config.ts：模拟「服务器上没有这些 env」，只带用例注入的变量。
  *  真正的差异在 NODE_ENV 本身：dotenv/config 在 config.ts 的模块图里先执行，
  *  若 .env 缺失则 process.env 保持 sanitize 后的干净状态 —— 直接可信。 */
-async function importConfig(
-  envPatch: Record<string, string>,
-  _expectThrow = false,
-): Promise<{
+async function importConfig(envPatch: Record<string, string>): Promise<{
   config: typeof import("./config")["config"];
 }> {
   vi.resetModules();
@@ -51,11 +47,10 @@ describe("H1 JWT_SECRET 启动闸口", () => {
     await expect(importConfig({ NODE_ENV: "production" })).rejects.toThrow(/JWT_SECRET/);
   });
 
-  it("production 显式 JWT_SECRET + PAYMENT_MOCK_ENABLED=true → 正常加载", async () => {
+  it("production 显式 JWT_SECRET → 正常加载（不需要任何 mock 相关设置）", async () => {
     const { config } = await importConfig({
       NODE_ENV: "production",
       JWT_SECRET: "a".repeat(32),
-      PAYMENT_MOCK_ENABLED: "true",
     });
     expect(config.jwtSecret).toBe("a".repeat(32));
   });
@@ -68,26 +63,39 @@ describe("H1 JWT_SECRET 启动闸口", () => {
   });
 });
 
-describe("C4 mock 支付网关启动闸口", () => {
-  it("production 未显式 PAYMENT_MOCK_ENABLED → throw（即使设为 false/空也一样拒绝）", async () => {
-    await expect(importConfig({ NODE_ENV: "production", JWT_SECRET: "x".repeat(32) })).rejects.toThrow(/mock/);
-    await expect(
-      importConfig({ NODE_ENV: "production", JWT_SECRET: "x".repeat(32), PAYMENT_MOCK_ENABLED: "false" }),
-    ).rejects.toThrow(/mock/);
+describe("C4 mock 支付网关生产硬禁", () => {
+  it("production 未设置 PAYMENT_MOCK_ENABLED → 正常加载，mock 关闭（部署脚本生成的 .env 就是这样）", async () => {
+    const { config } = await importConfig({ NODE_ENV: "production", JWT_SECRET: "x".repeat(32) });
+    expect(config.paymentMockEnabled).toBe(false);
   });
 
-  it("production 显式 PAYMENT_MOCK_ENABLED=true → 放行且 enabled", async () => {
+  it("production PAYMENT_MOCK_ENABLED=false → 正常加载，mock 关闭", async () => {
+    const { config } = await importConfig({
+      NODE_ENV: "production",
+      JWT_SECRET: "x".repeat(32),
+      PAYMENT_MOCK_ENABLED: "false",
+    });
+    expect(config.paymentMockEnabled).toBe(false);
+  });
+
+  it("production 显式 PAYMENT_MOCK_ENABLED=true → 开启并打警告日志", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const { config } = await importConfig({
       NODE_ENV: "production",
       JWT_SECRET: "x".repeat(32),
       PAYMENT_MOCK_ENABLED: "true",
     });
     expect(config.paymentMockEnabled).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("mock 支付网关"));
   });
 
-  it("dev 默认启用 mock（沙箱联调）", async () => {
+  it("dev 默认启用 mock（沙箱联调），显式 false 可关闭", async () => {
     const { config } = await importConfig({ NODE_ENV: "development" });
     expect(config.paymentMockEnabled).toBe(true);
+    vi.resetModules();
+    sanitizeEnv();
+    const off = await importConfig({ NODE_ENV: "development", PAYMENT_MOCK_ENABLED: "false" });
+    expect(off.config.paymentMockEnabled).toBe(false);
   });
 });
 
@@ -97,7 +105,6 @@ describe("M6 dev bypass 生产强制关闭", () => {
     const { config } = await importConfig({
       NODE_ENV: "production",
       JWT_SECRET: "x".repeat(32),
-      PAYMENT_MOCK_ENABLED: "true",
       EMAIL_VERIFY_DEV_BYPASS: "true",
     });
     expect(config.emailVerifyDevBypass).toBe(false);

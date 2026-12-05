@@ -1,0 +1,47 @@
+// Gradle 初始化脚本：把常用的国外 Maven 仓库改写成国内镜像（阿里云）。可选，按需启用：
+//   ./gradlew assembleRelease --init-script "$PROJECT_DIR/mobile/scripts/gradle-mirror.init.gradle"
+// Docker 部署在 .env 里设 APK_MIRROR=1 后，APK 构建容器会自动带上它。
+//
+// 适合国内服务器 / 本机 Docker Desktop：services.gradle.org、plugins.gradle.org 直连经常超时或被掐断。
+// 只改写仓库地址（顺序、过滤规则都不变），仓库里没有的组件照样回不到官方源——镜像站缺某个新版本时
+// 去掉这个脚本重新构建即可。
+//
+// Gradle 发行包本身（gradle-x.y-bin.zip）不归这里管：那个在 gradle-wrapper.properties 里，
+// 由 build-apk.sh 的 GRADLE_DIST_MIRROR 改写。
+def MIRRORS = [
+  // Maven Central → 阿里云 public（含 central / jcenter）
+  "https://repo.maven.apache.org/maven2": "https://maven.aliyun.com/repository/public",
+  "https://repo1.maven.org/maven2": "https://maven.aliyun.com/repository/public",
+  // Google Maven（Android Gradle Plugin、androidx 等）
+  "https://dl.google.com/dl/android/maven2": "https://maven.aliyun.com/repository/google",
+  "https://maven.google.com": "https://maven.aliyun.com/repository/google",
+  // Gradle 插件门户
+  "https://plugins.gradle.org/m2": "https://maven.aliyun.com/repository/gradle-plugin",
+]
+
+Closure rewrite = { repo ->
+  if (!(repo instanceof MavenArtifactRepository)) return
+  String url = repo.url.toString()
+  for (entry in MIRRORS) {
+    if (url.startsWith(entry.key)) {
+      repo.setUrl(new URI(entry.value + url.substring(entry.key.length())))
+      break
+    }
+  }
+}
+
+// settings：插件解析（plugins { } 块）与「统一声明依赖仓库」两种方式都可能用到
+settingsEvaluated { settings ->
+  settings.pluginManagement.repositories.configureEach(rewrite)
+  try {
+    settings.dependencyResolutionManagement.repositories.configureEach(rewrite)
+  } catch (Throwable ignored) {
+    // 老版本 Gradle 没有这个 API，忽略
+  }
+}
+
+// 工程：buildscript 与各模块自己声明的仓库（包含进来的构建同样生效）
+allprojects {
+  buildscript.repositories.configureEach(rewrite)
+  repositories.configureEach(rewrite)
+}

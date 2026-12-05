@@ -1,0 +1,269 @@
+# ============================================================
+# 大西瓜直播 — Docker Compose 部署
+#
+#   一键：   bash deploy.sh docker --domain a.com,b.com --email you@x.com
+#   手动：   cp .env.example .env 按需修改（至少填 MYSQL_PASSWORD / JWT_SECRET / STREAM_HOOK_KEY）
+#            docker compose up -d --build
+#
+# 服务：
+#   app        平台（Web + API）+ 流服务器 MediaMTX + 录播 Worker：一个容器里的三个进程（docker/supervisor.mjs 守护）
+#              对外端口：1935（RTMP 推流）、WEBRTC_PORT（WebRTC：TCP 信令 + UDP 媒体）；3000 只给 Caddy 用
+#   mysql      数据库（不对宿主机开放端口）
+#   redis      缓存 / 实时数据
+#   caddy      HTTPS 与反向代理（80 / 443）；配了 DOMAINS 自动申请 Let's Encrypt 证书
+#   sync       （可选 profile）聚合站同步机器人：COMPOSE_PROFILES 里加 sync
+#   apk-build  （profile apk）APK 构建一次性任务，不随 up 启动：
+#              docker compose --profile apk run --rm --no-deps apk-build
+#
+# 为什么平台 / 流服务器 / 录播 Worker 放在同一个容器：
+#   它们之间全部走 127.0.0.1（后端写死了本机地址，流鉴权也信任本机回环），必须共用网络命名空间。
+#   拆成多个容器「加入 app 的网络」的话，docker compose restart、宿主机重启后自动拉起时都有启动顺序问题——
+#   实测会把流服务器留在 exited 状态。放在一个容器里，怎么重启都是一起起来。
+#
+# 数据都在数据卷里（项目名固定为 daxigua-live，换目录也不会丢）：
+#   mysql_data  redis_data  uploads（收款码）  recordings（录播）  downloads（APK）
+#   caddy_data（证书）  sync_data（浏览器登录态）  gradle_cache（APK 构建缓存）
+# 容器随时可以删除重建；只有 `docker compose down -v` 才会删数据卷。
+# ============================================================
+name: daxigua-live
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+# 镜像构建参数（三个阶段共用）：apt 换源。默认空 = 官方源；官方源连不上 / 很慢时在 .env 里设
+#   APT_MIRROR=mirrors.tuna.tsinghua.edu.cn   （或 mirrors.aliyun.com）
+x-apt-mirror: &apt-mirror
+  APT_MIRROR: ${APT_MIRROR:-}
+
+# 应用在容器里的固定拓扑：MySQL / Redis 用服务名，MediaMTX 与应用在同一个容器里所以走回环。
+# 这一段会覆盖 .env 里为裸机部署写的同名变量。
+x-app-env: &app-env
+  NODE_ENV: production
+  TZ: ${TZ:-Asia/Shanghai}
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_USER: root
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-starlive}
+  REDIS_URL: redis://redis:6379
+  STREAM_PROVIDER: selfhosted
+  MEDIAMTX_API: http://127.0.0.1:19997
+  MEDIAMTX_AUTH_HOOK: http://127.0.0.1:3000/api/stream/hook
+  HLS_PROXY_TARGET: http://127.0.0.1:8888
+  FFMPEG_PATH: /usr/bin/ffmpeg
+  RECORDING_DIR: /app/recordings
+  WEB_DIST: ""
+  RTMP_BASE_URL: rtmp://127.0.0.1:1935
+  # 站点在 Caddy 后面：取访客真实 IP 要读 X-Forwarded-For，否则全站共用一个限流桶
+  TRUST_PROXY: "true"
+
+# 容器健康 = 平台接口正常 + 流服务器控制接口正常
+x-healthcheck: &app-healthcheck
+  test: ["CMD", "node", "-e", "Promise.all([fetch('http://127.0.0.1:3000/api/health').then(r => r.json()), fetch('http://127.0.0.1:19997/v3/paths/list').then(r => { if (!r.ok) throw new Error('mtx'); })]).then(([h]) => process.exit(h.code === 0 ? 0 : 1)).catch(() => process.exit(1))"]
+  interval: 30s
+  timeout: 5s
+  start_period: 60s
+  retries: 3
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: app
+      args: *apt-mirror
+    image: daxigua-live-app:local
+    container_name: daxigua-app
+    restart: unless-stopped
+    # tini 作为 1 号进程：回收子进程留下的孤儿（ffmpeg 等），并把停止信号转给守护进程
+    init: true
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      HOST: 0.0.0.0
+      PORT: "3000"
+      # ── MediaMTX 的覆盖项。环境变量名 = MTX_ + 配置项名原样大写（webrtcAdditionalHosts → MTX_WEBRTCADDITIONALHOSTS），
+      #    中间不额外加下划线；写错了不会报错，只会被静默忽略 ──
+      # 鉴权回调带共享密钥（MediaMTX 以 Basic 认证头转发给后端）
+      MTX_AUTHHTTPADDRESS: "http://mtx:${STREAM_HOOK_KEY:?STREAM_HOOK_KEY is not set in .env}@127.0.0.1:3000/api/stream/hook"
+      # 流服务器控制接口只在本容器内可用（配置文件里监听的是所有地址）
+      MTX_APIADDRESS: "127.0.0.1:19997"
+      # 用不到的协议关掉（RTSP / SRT / MoQ），少几个监听端口
+      MTX_RTSP: "false"
+      MTX_SRT: "false"
+      MTX_MOQ: "false"
+      # WebRTC 候选地址里要对外公布宿主机的公网 IP（或解析到它的域名），远端观众才连得上媒体端口。
+      # 填多个用英文逗号分隔（例如公网 IPv4 + IPv6）
+      MTX_WEBRTCADDITIONALHOSTS: "127.0.0.1,${WEBRTC_PUBLIC_HOST:-127.0.0.1}"
+      # 容器自己的网卡地址（172.x）对外不可达，不放进候选
+      MTX_WEBRTCIPSFROMINTERFACES: "false"
+      # ICE 的 UDP 监听端口与对外端口号保持一致（候选地址里写的是容器内的监听端口）
+      MTX_WEBRTCLOCALUDPADDRESS: ":${WEBRTC_PORT:-8189}"
+    volumes:
+      - uploads:/app/apps/server/uploads
+      - recordings:/app/recordings
+      # /app 下载页提供的 APK（前端产物目录；构建新 APK 后无需重建镜像）
+      - downloads:/app/apps/web/dist/downloads
+    ports:
+      # OBS / FFmpeg / App 用 RTMP 推流
+      - "${RTMP_PORT:-1935}:1935"
+      # WebRTC（同一个对外端口号，TCP + UDP）：
+      #   TCP → MediaMTX 信令 8889：HTTP 部署（没配域名）时浏览器直连它做 WHIP / WHEP；
+      #         HTTPS 部署的信令走 Caddy（443，同域路径反代），这条用不上
+      #   UDP → ICE 音视频媒体：容器内监听的端口号必须与对外端口一致（候选地址里写的就是它）
+      - "${WEBRTC_PORT:-8189}:8889"
+      - "${WEBRTC_PORT:-8189}:${WEBRTC_PORT:-8189}/udp"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck: *app-healthcheck
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  mysql:
+    image: mysql:8.0
+    container_name: daxigua-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_PASSWORD:?MYSQL_PASSWORD is not set in .env}"
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-starlive}
+      TZ: ${TZ:-Asia/Shanghai}
+    # 与裸机部署对齐：utf8mb4、东八区（按时段统计 / 月份标识用到 NOW()）
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    container_name: daxigua-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *default-logging
+
+  caddy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: caddy
+    image: daxigua-live-caddy:local
+    container_name: daxigua-caddy
+    restart: unless-stopped
+    entrypoint: ["/entrypoint.sh"]
+    environment:
+      DOMAINS: ${DOMAINS:-}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:-}
+      TLS_INTERNAL: ${TLS_INTERNAL:-0}
+      # 443 映射到的对外端口：不是 443 时，HTTP → HTTPS 的跳转地址里要带上它
+      HTTPS_PORT: ${HTTPS_PORT:-443}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_started
+    logging: *default-logging
+
+  sync:
+    # 可选：聚合站同步机器人。COMPOSE_PROFILES=sync 时启用（deploy.sh docker --with-sync 会写上）
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: sync
+      args: *apt-mirror
+    image: daxigua-live-sync:local
+    container_name: daxigua-sync
+    restart: unless-stopped
+    profiles: ["sync"]
+    init: true
+    shm_size: 1gb
+    # 让容器能用 host.docker.internal 访问宿主机（出站代理写的是 127.0.0.1 时，入口脚本会自动换成它）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      NODE_ENV: production
+      TZ: ${TZ:-Asia/Shanghai}
+      PLATFORM_URL: http://app:3000
+      SYNC_BOT_USER: ${SYNC_BOT_USER:-sync-bot}
+      SYNC_BOT_PASS: ${SYNC_BOT_PASS:-}
+      SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-30}
+      SUANCAIHU_URL: ${SUANCAIHU_URL:-https://live.suancaihu.eu.org/}
+      SUANCAIHU_PASSWORD: ${SUANCAIHU_PASSWORD:-ghs}
+      CHROME_PATH: /usr/bin/chromium
+      CHROME_NO_SANDBOX: "1"
+      # 出站代理（可选）：容器里访问不了外网时，在 .env 配 HTTPS_PROXY=http://宿主机IP:端口
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      NO_PROXY: app,mysql,redis,127.0.0.1,localhost
+    volumes:
+      - sync_data:/app/logs
+    depends_on:
+      app:
+        condition: service_healthy
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  apk-build:
+    # 一次性任务：docker compose run --rm apk-build（源码没变时几秒内退出）
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: apk
+      args: *apt-mirror
+    image: daxigua-live-apk:local
+    container_name: daxigua-apk-build
+    profiles: ["apk"]
+    environment:
+      # 打包时写进 App 的默认站点地址（deploy.sh docker 会按域名写进 .env 的 APP_BASE_URL）
+      APP_SITE_URL: ${APP_BASE_URL:-}
+      # 1 = 构建全程走国内镜像（Gradle 发行包 / Maven 依赖 / npm），国内网络下载超时时开启
+      APK_MIRROR: ${APK_MIRROR:-0}
+      APK_OUTPUT_DIR: /out
+      TOOLCHAIN_CACHE: /toolchain
+      GRADLE_USER_HOME: /gradle
+      CI: "1"
+      TZ: ${TZ:-Asia/Shanghai}
+    # Gradle 的并行度按 CPU 数走：不限制的话 20 核会把内存吃爆
+    cpus: "${APK_BUILD_CPUS:-8}"
+    mem_limit: ${APK_BUILD_MEM:-12g}
+    volumes:
+      - gradle_cache:/gradle
+      - downloads:/out
+    stop_grace_period: 5m
+    logging: *default-logging
+
+volumes:
+  mysql_data:
+  redis_data:
+  uploads:
+  recordings:
+  downloads:
+  caddy_data:
+  caddy_config:
+  sync_data:
+  gradle_cache:
