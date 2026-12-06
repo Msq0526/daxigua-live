@@ -454,6 +454,7 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", () =
     expect(String(row.error)).toContain("分片不齐全");
   });
 
+  // 这一条要跑三轮处理（拒绝转码 → 重新封装 → 真转码），真实 ffmpeg 要起五六次：机器忙的时候 5 秒不够，单独放宽
   it("后台关闭自动转换：需要转码的文件失败并说明怎么办；改回自动后重试成功", async () => {
     biz.cfg = { vod_upload_transcode: "off" };
     const { id } = stage("clip.avi");
@@ -469,7 +470,7 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", () =
     const again = await run(new VodUploadProcessor(), id);
     expect(again.status).toBe("ready");
     expect(again.transcoded).toBe(1);
-  });
+  }, 30_000);
 
   it("重启续跑 ①：原片已合并、还没出成品 → 接着探测并产出成品", async () => {
     const { id, buf } = stage("fast.mp4");

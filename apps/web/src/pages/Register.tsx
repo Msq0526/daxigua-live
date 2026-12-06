@@ -15,12 +15,18 @@ export default function Register() {
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [regOpen, setRegOpen] = useState(true);
+  // 注册要不要邮箱验证码：跟服务器的配置（.env 的 EMAIL_VERIFY_REQUIRED）走。关着时不出邮箱和验证码栏，
+  // 只要用户名和密码。拿不到配置 / 老版本服务器不下发这一项 → 按要验证处理
+  const [needVerify, setNeedVerify] = useState(true);
   const [countdown, setCountdown] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    get<{ registrationEnabled: boolean }>("/system/features")
-      .then((f) => setRegOpen(f.registrationEnabled !== false))
+    get<{ registrationEnabled: boolean; emailVerifyRequired?: boolean }>("/system/features")
+      .then((f) => {
+        setRegOpen(f.registrationEnabled !== false);
+        setNeedVerify(f.emailVerifyRequired !== false);
+      })
       .catch(() => undefined);
   }, []);
 
@@ -77,7 +83,8 @@ export default function Register() {
     setBusy(true);
     setError("");
     try {
-      await register(username, password, email.trim(), code.trim());
+      // 不需要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）
+      await register(username, password, needVerify ? email.trim() : undefined, needVerify ? code.trim() : undefined);
       navigate("/");
     } catch (err) {
       setError((err as Error).message);
@@ -124,45 +131,49 @@ export default function Register() {
               required
             />
           </div>
-          <div className="field">
-            <label>邮箱（必填，用于验证）</label>
-            <input
-              className="input"
-              type="email"
-              name="email"
-              autoComplete="email"
-              spellCheck={false}
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="用于接收验证码"
-              required
-            />
-          </div>
-          <div className="field">
-            <label>邮箱验证码</label>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                className="input"
-                inputMode="numeric"
-                name="emailCode"
-                maxLength={6}
-                placeholder="6 位数字"
-                value={code}
-                onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-                style={{ flex: 1 }}
-                required
-              />
-              <button
-                type="button"
-                className="btn"
-                style={{ whiteSpace: "nowrap" }}
-                onClick={sendCode}
-                disabled={sending || countdown > 0 || !emailOk}
-              >
-                {countdown > 0 ? `${countdown}s 后重发` : sending ? "发送中…" : "发送验证码"}
-              </button>
-            </div>
-          </div>
+          {needVerify && (
+            <>
+              <div className="field">
+                <label>邮箱（必填，用于验证）</label>
+                <input
+                  className="input"
+                  type="email"
+                  name="email"
+                  autoComplete="email"
+                  spellCheck={false}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="用于接收验证码"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>邮箱验证码</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    className="input"
+                    inputMode="numeric"
+                    name="emailCode"
+                    maxLength={6}
+                    placeholder="6 位数字"
+                    value={code}
+                    onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+                    style={{ flex: 1 }}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ whiteSpace: "nowrap" }}
+                    onClick={sendCode}
+                    disabled={sending || countdown > 0 || !emailOk}
+                  >
+                    {countdown > 0 ? `${countdown}s 后重发` : sending ? "发送中…" : "发送验证码"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
           <div className="field">
             <label>密码（至少 6 位）</label>
             <input

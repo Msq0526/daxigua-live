@@ -103,7 +103,7 @@
 |---|---|---|---|
 | GET | `/api/auth/setup-status` | 公开 | 是否需要初始化，`data.needsSetup` |
 | POST | `/api/auth/setup` | 公开（仅未初始化时） | 创建超级管理员，返回 `{user, token}` 并写 Cookie |
-| POST | `/api/auth/register` | 公开 | 注册并自动登录，限流 5/300s/IP |
+| POST | `/api/auth/register` | 公开 | 注册并自动登录，限流 5/300s/IP。邮箱验证开着（默认）：`email`、`emailCode` 必填；关着（`.env` 里 `EMAIL_VERIFY_REQUIRED=false`）：只要用户名和密码，邮箱选填、不校验验证码 |
 | POST | `/api/auth/login` | 公开 | 账号密码登录，限流 10/60s/IP |
 | POST | `/api/auth/logout` | 公开 | 清除 `session` Cookie |
 | GET | `/api/auth/me` | 可选 | 当前用户；未登录 `data.user=null` |
@@ -123,8 +123,9 @@
 // POST /api/auth/setup
 { "username": "admin", "password": "强密码", "email": "admin@example.com" }
 
-// POST /api/auth/register
-{ "username": "alice", "password": "强密码", "email": "a@example.com" }
+// POST /api/auth/register（EMAIL_VERIFY_REQUIRED=true：email、emailCode 必填，验证码先走 /auth/send-code；
+//                        false：只要 username、password，email 可不传）
+{ "username": "alice", "password": "强密码", "email": "a@example.com", "emailCode": "123456" }
 
 // POST /api/auth/login（account 支持用户名或邮箱）
 { "account": "alice", "password": "强密码" }
@@ -662,10 +663,28 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/system/features` | 公开 | 功能开关（维护模式、录制、抽奖等） |
+| GET | `/api/system/features` | 公开 | 功能开关（维护模式、开放注册、邮箱验证、录制、抽奖等） |
 | GET | `/api/system/announcement` | 公开 | 全站公告 |
 | GET | `/api/system/config` | 公开 | 前端展示配置，不含密钥 |
 | GET | `/api/system/app-latest` | 公开 | 最新 App 安装包（版本 / 相对下载地址 / 大小 / 更新时间）；服务器上没有安装包时四项为 `null` |
+
+`GET /api/system/features` 返回：
+
+```json
+{
+  "maintenanceEnabled": false,
+  "maintenanceMessage": "",
+  "registrationEnabled": true,
+  "emailVerifyRequired": true,
+  "recordingEnabled": false,
+  "transcodingEnabled": false,
+  "lotteryEnabled": true,
+  "publicListEnabled": true
+}
+```
+
+- `emailVerifyRequired`：注册是否必须邮箱验证码。只跟 `.env` 的 `EMAIL_VERIFY_REQUIRED` 走（后台「系统设置」的功能开关改不了它）；
+  网页和 App 据此决定注册界面出不出邮箱和验证码栏。
 
 `GET /api/system/config` 返回：
 

@@ -194,6 +194,8 @@ export interface SystemFeatures {
   maintenanceEnabled: boolean;
   maintenanceMessage?: string;
   registrationEnabled: boolean;
+  /** 注册是否必须邮箱验证码（.env 的 EMAIL_VERIFY_REQUIRED；false = 只需用户名和密码，客户端据此隐藏验证码栏） */
+  emailVerifyRequired: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;

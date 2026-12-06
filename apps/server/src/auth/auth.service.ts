@@ -98,6 +98,13 @@ export class AuthService {
     const em = (email ?? "").trim().toLowerCase();
     if (!em) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入邮箱");
     if (!emailFormatOk(em)) throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱格式不正确");
+    // 部署方关了邮箱验证：验证码用不上，直接说清楚（旧版 App / 旧网页的注册界面还会显示「发送验证码」按钮）
+    if (!config.emailVerifyRequired) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        "本站未开启邮箱验证，注册不需要验证码（旧版 App 里验证码一栏随便填 6 位数字即可）",
+      );
+    }
     // 该邮箱已是注册账号：直接提示占用，不暴露「是否发过码」
     if (await getUserByEmail(em)) {
       throw new BizException(ErrorCode.CONFLICT, "该邮箱已注册，请直接登录", 409);
@@ -160,6 +167,10 @@ export class AuthService {
     }
     const username = (input.username ?? "").trim();
     const email = (input.email ?? "").trim().toLowerCase() || undefined;
+    // 部署方关了邮箱验证（.env 的 EMAIL_VERIFY_REQUIRED=false）时：邮箱选填、不校验验证码，注册只要用户名和密码
+    const emailRequired = config.emailVerifyRequired;
+    // 这次注册要不要校验邮箱验证码（M5：首装引导 skipEmailVerify=true 时不校验——setupAdmin 内部创建超管不走验证码）
+    const verifyCode = emailRequired && !input.skipEmailVerify;
 
     if (!/^[a-zA-Z0-9_\u4e00-\u9fa5]{2,20}$/.test(username)) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "用户名需 2-20 位字符");
@@ -171,17 +182,19 @@ export class AuthService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "用户名已被占用");
     }
     if (!email) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入邮箱");
-    }
-    if (!emailFormatOk(email)) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱格式不正确");
-    }
-    if (await getUserByEmail(email)) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱已被占用");
+      if (emailRequired) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入邮箱");
+    } else {
+      // 填了邮箱就照样查格式和占用（以后可以在「个人资料」里补填，邮箱能用来登录）
+      if (!emailFormatOk(email)) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱格式不正确");
+      }
+      if (await getUserByEmail(email)) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱已被占用");
+      }
     }
     // 邮箱验证码校验（防烂注册）：必须先获取验证码，且码正确、未过期、错误次数未超限
-    // （M5：首装引导 skipEmailVerify=true 时不校验——setupAdmin 内部创建超管不走验证码）
-    if (config.emailVerifyRequired && !input.skipEmailVerify) {
+    if (verifyCode) {
+      if (!email) throw new BizException(ErrorCode.INVALID_AMOUNT, "请输入邮箱"); // 上面已保证有值，只为收窄类型
       const code = (input.emailCode ?? "").trim();
       if (!code) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "请先获取邮箱验证码");
@@ -211,7 +224,7 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(input.password, 10);
     const user = await createUser({ username, email, passwordHash });
     // 注册成功即消费验证码：该邮箱不能再用同一条验证码二次注册
-    await exec("DELETE FROM verify_codes WHERE email = ?", [email]);
+    if (email) await exec("DELETE FROM verify_codes WHERE email = ?", [email]);
     return { id: user.id, username: user.username };
   }
 

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * 注册邮箱验证码单测（mock ./mysql 与 ./mailer，不连真实数据库 / 不发真实邮件）：
@@ -31,6 +31,7 @@ vi.mock("./admin", () => ({
 
 import { AuthService } from "./auth.service";
 import { hashCode } from "../common/mailer";
+import { config } from "../config/config";
 
 describe("注册邮箱验证码", () => {
   let svc: AuthService;
@@ -41,6 +42,11 @@ describe("注册邮箱验证码", () => {
     db.store.clear();
     svc = new AuthService();
     email = "tester@example.com";
+  });
+
+  it("邮箱验证开着时（默认），没填邮箱注册被拒", async () => {
+    db.q1.mockImplementation(async () => null);
+    await expect(svc.register({ username: "newuser", password: "secret6" })).rejects.toThrow("请输入邮箱");
   });
 
   it("hashCode 对同一 email+code 稳定且区分大小写邮箱盐", async () => {
@@ -179,5 +185,72 @@ describe("注册邮箱验证码", () => {
     const del = db.exec.mock.calls.find(([sql]) => (sql as string).includes("DELETE FROM verify_codes"));
     expect(del).toBeTruthy();
     expect((del![1] as unknown[])[0]).toBe(email);
+  });
+});
+
+/**
+ * 关闭邮箱验证（.env 里 EMAIL_VERIFY_REQUIRED=false）：注册只要用户名和密码。
+ * 验证码相关的表一次都不该查；邮箱填了就照样校验、不填就存 null（users.email 允许为空）。
+ */
+describe("关闭邮箱验证后的注册", () => {
+  let svc: AuthService;
+  const original = config.emailVerifyRequired;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    db.store.clear();
+    db.q1.mockImplementation(async () => null);
+    db.exec.mockImplementation(async () => ({ affectedRows: 1 }));
+    config.emailVerifyRequired = false;
+    svc = new AuthService();
+  });
+
+  afterEach(() => {
+    config.emailVerifyRequired = original;
+  });
+
+  const touchedVerifyCodes = (): boolean =>
+    db.q1.mock.calls.some(([sql]) => (sql as string).includes("verify_codes"));
+
+  it("只要用户名和密码就能注册：不查验证码，账号不带邮箱", async () => {
+    const r = await svc.register({ username: "freeuser", password: "secret6" });
+    expect(r.username).toBe("freeuser");
+    expect(touchedVerifyCodes()).toBe(false);
+    const insert = db.exec.mock.calls.find(([sql]) => (sql as string).includes("INSERT INTO users"));
+    expect(insert).toBeTruthy();
+    // INSERT INTO users (id, username, name, email, …)：email 写入 null
+    expect((insert![1] as unknown[])[3]).toBeNull();
+  });
+
+  it("填了邮箱照样查格式和占用", async () => {
+    await expect(
+      svc.register({ username: "u_email", password: "secret6", email: "not-an-email" }),
+    ).rejects.toThrow("邮箱格式不正确");
+
+    db.q1.mockImplementation(async (sql: string) => (sql.includes("FROM users WHERE email") ? { id: "u_other" } : null));
+    await expect(
+      svc.register({ username: "u_email", password: "secret6", email: "taken@example.com" }),
+    ).rejects.toThrow("邮箱已被占用");
+  });
+
+  it("带了验证码也不校验：没有记录、对不对都无所谓", async () => {
+    const r = await svc.register({
+      username: "u_code",
+      password: "secret6",
+      email: "me@example.com",
+      emailCode: "000000",
+    });
+    expect(r.username).toBe("u_code");
+    expect(touchedVerifyCodes()).toBe(false);
+  });
+
+  it("用户名和密码的校验不变", async () => {
+    await expect(svc.register({ username: "a", password: "secret6" })).rejects.toThrow("用户名需 2-20 位字符");
+    await expect(svc.register({ username: "okuser", password: "123" })).rejects.toThrow("密码至少 6 位");
+  });
+
+  it("发验证码接口直接说明本站未开启邮箱验证", async () => {
+    await expect(svc.sendEmailCode("someone@example.com")).rejects.toThrow("未开启邮箱验证");
+    expect(db.exec).not.toHaveBeenCalled();
   });
 });

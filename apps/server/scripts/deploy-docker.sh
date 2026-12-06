@@ -182,6 +182,16 @@ APT_MIRROR=
 SYNC_INTERVAL_MINUTES=30
 # 容器里访问不了外网时再打开（宿主机上的代理地址）：
 # HTTPS_PROXY=http://192.168.1.10:7897
+
+# ── 注册邮箱验证（可选） ───────────────────────
+# 默认注册必须先收邮箱验证码，要先配好发信邮箱（QQ / 163 邮箱 + 授权码）普通用户才能注册：
+#   SMTP_HOST=smtp.qq.com
+#   SMTP_PORT=465
+#   SMTP_USER=你的QQ邮箱
+#   SMTP_PASS=16位授权码
+#   SMTP_FROM=你的QQ邮箱
+# 不想用邮箱验证就关掉它：注册只要用户名和密码，网页和 App 的注册界面会自动去掉验证码栏
+# EMAIL_VERIFY_REQUIRED=false
 EOF
   echo "   已生成 .env（随机密钥）"
 else
@@ -385,6 +395,18 @@ if [ -z "$SITE_URL" ]; then
   SITE_URL="http://${PUB_IP:-${LAN_IP:-服务器IP}}"; [ "$HTTP_PORT" != "80" ] && [ -z "$PRIMARY" ] && SITE_URL="${SITE_URL}:${HTTP_PORT}"
 fi
 [ -n "$PRIMARY" ] && SITE_URL="https://${PRIMARY}${HTTPS_SUFFIX}"
+# 注册邮箱验证开着（没配、或配成 true）但没配发信邮箱：普通用户点「发送验证码」会报「邮件服务未配置」，先提醒一句
+# （判断放在 case 的匹配值里：.env 里没有这一项时 env_of 的退出码非零，直接赋值给变量会被 set -e 掐断脚本）
+REG_HINT=""
+case "$(env_of EMAIL_VERIFY_REQUIRED)" in
+  "" | true)
+    if [ -z "$(env_of SMTP_HOST)" ]; then
+      REG_HINT=$'\n  ⚠️ 注册：   注册必须邮箱验证码，但还没配发信邮箱（SMTP），普通用户暂时无法注册。'
+      REG_HINT+=$'\n           要用邮箱验证：在 .env 里填 SMTP_HOST / SMTP_USER / SMTP_PASS（QQ、163 邮箱 + 授权码，见 .env.example）；'
+      REG_HINT+=$'\n           不用邮箱验证：在 .env 里加一行  EMAIL_VERIFY_REQUIRED=false。改完执行  docker compose up -d'
+    fi
+    ;;
+esac
 NAV_LINE=""
 if [ -n "$NAV_DOMAINS" ]; then
   NAV_LINE=$'\n  导航页： '"https://${NAV_DOMAINS%%,*}${HTTPS_SUFFIX}"$'   （打开先显示域名导航；备用 / 收藏域名在后台「站点与 OAuth 登录」维护）'
@@ -393,7 +415,7 @@ dc ps
 cat <<EOF
 
 ✅ 部署完成
-  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}
+  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${REG_HINT}
   状态：   docker compose ps
   日志：   docker compose logs -f app
   升级：   git pull && bash deploy.sh docker      （数据在数据卷里，不会丢）

@@ -1,12 +1,15 @@
 import { Injectable } from "@nestjs/common";
 import { Keys, type SystemFeatures } from "@starlive/shared";
 import { getBizConfig, setBizConfig } from "../common/config-store";
+import { config } from "../config/config";
 import { redis } from "../common/redis";
 import { invalidateRuntimeConfig } from "../common/runtime-config";
 
 const DEFAULT_FEATURES: SystemFeatures = {
   maintenanceEnabled: false,
   registrationEnabled: true,
+  // 这一项不取 Redis：实际值见 getFeatures（只认 .env）
+  emailVerifyRequired: true,
   recordingEnabled: false,
   transcodingEnabled: false,
   lotteryEnabled: true,
@@ -27,6 +30,9 @@ export class SystemService {
     return {
       maintenanceEnabled: toBool(raw.maintenanceEnabled, DEFAULT_FEATURES.maintenanceEnabled),
       registrationEnabled: toBool(raw.registrationEnabled, DEFAULT_FEATURES.registrationEnabled),
+      // 注册要不要邮箱验证码只认 .env 的 EMAIL_VERIFY_REQUIRED（部署方决定，后台的功能开关改不了它）；
+      // 公开给网页 / App：关着时注册界面不出邮箱和验证码栏
+      emailVerifyRequired: config.emailVerifyRequired,
       recordingEnabled: toBool(raw.recordingEnabled, DEFAULT_FEATURES.recordingEnabled),
       transcodingEnabled: toBool(raw.transcodingEnabled, DEFAULT_FEATURES.transcodingEnabled),
       lotteryEnabled: toBool(raw.lotteryEnabled, DEFAULT_FEATURES.lotteryEnabled),
