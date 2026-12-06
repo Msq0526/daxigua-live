@@ -678,9 +678,9 @@ export const systemApi = {
       vipDurationHours?: number;
       paidRoomEnabled?: boolean;
     }>("/system/config", false),
-  /** 功能开关（公开）：注册开关等，admin 只读配置卡用 */
+  /** 功能开关（公开）：注册开关、注册要不要邮箱验证码等，admin 只读配置卡 / 注册页用 */
   features: () =>
-    api.get<{ registrationEnabled?: boolean }>("/system/features", false),
+    api.get<{ registrationEnabled?: boolean; emailVerifyRequired?: boolean }>("/system/features", false),
 };
 
 /* ---------------- 排行榜 ---------------- */

@@ -11,8 +11,18 @@ import {
   View,
 } from "react-native";
 import { useAuth } from "../auth/AuthContext";
-import { api, loadLastAccount } from "../api/client";
+import { api, loadLastAccount, systemApi } from "../api/client";
 import ServerScreen from "./ServerScreen";
+
+/**
+ * 注册要不要邮箱验证码：问服务器（部署方的 .env 里 EMAIL_VERIFY_REQUIRED）。
+ * 关着时注册只要用户名和密码，不出邮箱和验证码栏。老版本服务器不下发这一项、或者没问到 → 按要验证处理
+ * （服务端才是准的，界面只是跟着它走）。
+ */
+async function fetchNeedVerify(): Promise<boolean> {
+  const f = await systemApi.features().catch(() => null);
+  return f ? f.emailVerifyRequired !== false : true;
+}
 
 export default function LoginScreen() {
   const { login, register, recheckServer } = useAuth();
@@ -20,9 +30,11 @@ export default function LoginScreen() {
   // 预填上一次登录的账号（异步读取，无记录则留空，不影响注册模式手动输入）
   const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
-  // 注册额外字段：邮箱必填 + 验证码（与 Web 注册页一致）
+  // 注册时的邮箱 + 验证码（服务器要求邮箱验证时才出、才必填；与 Web 注册页一致）。
+  // needVerify：null = 还没问到服务器
   const [email, setEmail] = useState("");
   const [emailCode, setEmailCode] = useState("");
+  const [needVerify, setNeedVerify] = useState<boolean | null>(null);
   const [sending, setSending] = useState(false);
   const [countdown, setCountdown] = useState(0);
   const [devCode, setDevCode] = useState("");
@@ -41,6 +53,18 @@ export default function LoginScreen() {
       if (timer.current) clearInterval(timer.current);
     };
   }, []);
+
+  // 进入注册模式时问一次服务器要不要邮箱验证（换了服务器再进来会重新问）
+  useEffect(() => {
+    if (mode !== "register") return;
+    let alive = true;
+    void fetchNeedVerify().then((v) => {
+      if (alive) setNeedVerify(v);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [mode]);
 
   const startCountdown = (secs: number) => {
     setCountdown(secs);
@@ -88,21 +112,28 @@ export default function LoginScreen() {
       setError("请填写账号和密码");
       return;
     }
+    // 这次注册要不要邮箱验证：还没问到服务器（刚切到注册就点了按钮）就现问一次
+    let verify = false;
     if (mode === "register") {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
-        setError("请输入正确的邮箱（必填）");
-        return;
-      }
-      if (!emailCode.trim()) {
-        setError("请先获取邮箱验证码");
-        return;
+      verify = needVerify === null ? await fetchNeedVerify() : needVerify;
+      if (verify !== needVerify) setNeedVerify(verify);
+      if (verify) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
+          setError("请输入正确的邮箱（必填）");
+          return;
+        }
+        if (!emailCode.trim()) {
+          setError("请先获取邮箱验证码");
+          return;
+        }
       }
     }
     setBusy(true);
     setError("");
     try {
       if (mode === "login") await login(account.trim(), password);
-      else await register(account.trim(), password, email.trim(), emailCode.trim());
+      // 不要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）
+      else await register(account.trim(), password, verify ? email.trim() : undefined, verify ? emailCode.trim() : undefined);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -117,7 +148,9 @@ export default function LoginScreen() {
     >
       <View style={styles.card}>
         <Text style={styles.logo}>🍉 大西瓜直播</Text>
-        <Text style={styles.sub}>{mode === "login" ? "登录你的账号" : "注册新账号（需邮箱验证）"}</Text>
+        <Text style={styles.sub}>
+          {mode === "login" ? "登录你的账号" : needVerify ? "注册新账号（需邮箱验证）" : "注册新账号"}
+        </Text>
 
         <TextInput
           style={styles.input}
@@ -127,7 +160,8 @@ export default function LoginScreen() {
           value={account}
           onChangeText={setAccount}
         />
-        {mode === "register" && (
+        {/* 服务器要求邮箱验证时才出这两栏；关着时注册只要用户名和密码 */}
+        {mode === "register" && needVerify ? (
           <>
             <TextInput
               style={styles.input}
@@ -162,7 +196,7 @@ export default function LoginScreen() {
               <Text style={styles.devCode}>【仅开发环境】验证码：{devCode}（未配置邮件服务，未真实发送）</Text>
             ) : null}
           </>
-        )}
+        ) : null}
         <TextInput
           style={styles.input}
           placeholder="密码"
