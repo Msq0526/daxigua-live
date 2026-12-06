@@ -364,6 +364,8 @@ export class ContentImportService {
     // ---- 7. 自动建订阅（用户拍板：上传即建） ----
     const channelCount = imported + vodImported;
     let subscription: { id: string; name: string; subUrl: string; channelCount: number };
+    /** vod-only（没有直播频道）时手动补登记的那条订阅：返回体里要带上完整的订阅行 */
+    let vodOnlySub: import("../tvbox/tvbox-sub-store").TvboxSub | null = null;
     if (tvboxResult) {
       // live 已由 ingestChannels 内部登记订阅行；vod 条目计入订阅 channelCount
       subscription = {
@@ -383,6 +385,7 @@ export class ContentImportService {
         channelCount: vodImported,
         createdBy: userId,
       });
+      vodOnlySub = sub;
       subscription = {
         id: sub.id,
         name: sub.name,
@@ -393,12 +396,7 @@ export class ContentImportService {
 
     return {
       ...(tvboxResult ?? {
-        id: subscription.id,
-        name: subscription.name,
-        subUrl: subscription.subUrl,
-        channelCount: subscription.channelCount,
-        createdBy: userId,
-        createdAt: Date.now(),
+        ...vodOnlySub!,
         imported: 0,
         skipped,
         duplicated,

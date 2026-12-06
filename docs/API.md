@@ -764,6 +764,18 @@ TVBox/OK影视/影视仓等壳 App 的直播源接口（**会员专享，token �
 - 响应头 `Content-Type: text/plain; charset=utf-8` +
   `Access-Control-Allow-Origin: *`。
 
+**订阅源管理（后台；源目录自动同步相关）**
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/tvbox/subs` | 管理员 + `content.read` | 订阅列表。来自源目录的订阅带 `autoSync`、`syncSourceFile`、`nextSyncAt`、`lastSyncAt`、`lastSyncOk`、`lastSyncError`、`lastSyncSummary`（新增 / 更新 / 移除 / 重复等计数） |
+| GET | `/api/tvbox/subs/auto-sync` | 管理员 + `content.read` | 源目录状态：`enabled`、`dir`、`exists`、`fileCount`、`pausedCount`、`intervalMinutes`、`lastScanAt`、`error` |
+| POST | `/api/tvbox/subs/sync` | 管理员 + `content.import` | 立即同步一个来自源目录的订阅。body `{ id, force? }`；`force=true` 表示管理员确认源确实缩水了，不再拦骤减保护。返回本次同步的计数；失败时 `message` 是原因 |
+| DELETE | `/api/tvbox/subs` | 管理员 + `content.import` | 删除订阅，连同它生成的直播间。来自源目录的订阅，它带进来的影视条目一并删除；返回里的 `sourceFile` 是对应的源文件名（不是来自目录的为 `null`）。文件还留在目录里的话，约一分钟后会重新导入 |
+| DELETE | `/api/tvbox/subs/batch` | 管理员 + `content.import` | 批量删除，body `{ ids: [] }`；`sourceFiles` 是其中来自源目录的那些对应的文件名 |
+
+源目录自动同步本身不需要调用接口：把源文件放进项目的 `sources/` 目录即可（见 `sources/README.md`、`docs/部署指南.md` 3.8）。
+
 ---
 
 ## 14.6 影视点播 `/api/vod`（TVBox-lite 直连版，会员专享）

@@ -34,6 +34,9 @@ apps/web/public/downloads
 infra/auto.crt
 infra/auto.key
 
+# 源目录自动同步：sources/ 里是部署者自己的源清单，运行时由 compose 只读挂进容器，不进构建上下文
+sources/*
+
 # MediaMTX 可执行文件与解压目录（镜像里用官方 mediamtx 镜像，只需要配置文件）
 infra/bin/*
 !infra/bin/mediamtx.yml

@@ -25,6 +25,9 @@
 #   videos（后台上传的视频，体量大、不在每日备份里）  caddy_data（证书）  sync_data（浏览器登录态）
 #   gradle_cache（APK 构建缓存）
 # 容器随时可以删除重建；只有 `docker compose down -v` 才会删数据卷。
+#
+# 不在数据卷里、但同样要跟着走的本机文件：
+#   .env（密钥与配置）  sources/（你放进去的源文件：平台定时读取并同步，目录本身随项目目录走）
 # ============================================================
 name: daxigua-live
 
@@ -112,6 +115,8 @@ services:
       - videos:/app/videos
       # /app 下载页提供的 APK（前端产物目录；构建新 APK 后无需重建镜像）
       - downloads:/app/apps/web/dist/downloads
+      # 源目录自动同步：把源文件放进项目的 sources/ 目录，平台自己识别、拉取、探活并定时同步（只读挂载）
+      - ./sources:/app/sources:ro
     ports:
       # OBS / FFmpeg / App 用 RTMP 推流
       - "${RTMP_PORT:-1935}:1935"

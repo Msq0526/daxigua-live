@@ -151,14 +151,25 @@ export interface VodSourceInput {
   sort?: number;
   /** 标签 id 列表（可多选可不选；创建时写入 content_tags 映射） */
   tagIds?: string[];
+  /** 由哪条订阅的自动同步带入（源目录里的清单）；手动添加的不传 */
+  subId?: string | null;
 }
 
 export async function createVodSource(input: VodSourceInput): Promise<VodSourceRow> {
   const id = genId("vod_").slice(0, 32);
   const now = Date.now();
   await exec(
-    "INSERT INTO vod_sources (id, name, url, cover, category, sort, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [id, input.name, input.url, input.cover ?? null, input.category ?? "电视剧", Math.floor(input.sort ?? 0), now],
+    "INSERT INTO vod_sources (id, name, url, cover, category, sort, created_at, sub_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      id,
+      input.name,
+      input.url,
+      input.cover ?? null,
+      input.category ?? "电视剧",
+      Math.floor(input.sort ?? 0),
+      now,
+      input.subId ?? null,
+    ],
   );
   // 标签绑定（可空）：创建后写入映射
   const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
@@ -193,4 +204,39 @@ export async function deleteVodSource(id: string): Promise<boolean> {
   // 级联删标签映射（删源后映射成脏引用）
   await deleteContentTags("vod", id);
   return res.affectedRows > 0;
+}
+
+/* ---------------- 源目录自动同步：订阅带进来的点播条目 ---------------- */
+
+/** 某条订阅带进来的点播条目（同步时和源清单对比用；手动添加的 sub_id 为空，不会出现在这里） */
+export async function listVodBySub(subId: string): Promise<Array<{ id: string; name: string; url: string }>> {
+  const rows = await q<{ id: string; name: string; url: string }>(
+    "SELECT id, name, url FROM vod_sources WHERE sub_id = ? ORDER BY created_at ASC, id ASC",
+    [subId],
+  );
+  return rows.map((r) => ({ id: r.id, name: r.name, url: r.url }));
+}
+
+/** 这些地址里，平台上已经有哪些点播条目（不管是谁加的——重复的不建第二份） */
+export async function listExistingVodUrls(urls: string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  // 分批 IN，防清单很长时语句过长
+  for (let i = 0; i < urls.length; i += 500) {
+    const batch = urls.slice(i, i + 500);
+    if (batch.length === 0) continue;
+    const ph = batch.map(() => "?").join(",");
+    const rows = await q<{ url: string }>(`SELECT url FROM vod_sources WHERE url IN (${ph})`, batch);
+    for (const r of rows) out.add(r.url);
+  }
+  return out;
+}
+
+/** 删除某条订阅带进来的全部点播条目（删除订阅时级联，和它带进来的直播间同一口径）；返回删掉的条数 */
+export async function deleteVodBySub(subId: string): Promise<number> {
+  const rows = await listVodBySub(subId);
+  let removed = 0;
+  for (const r of rows) {
+    if (await deleteVodSource(r.id).catch(() => false)) removed += 1;
+  }
+  return removed;
 }

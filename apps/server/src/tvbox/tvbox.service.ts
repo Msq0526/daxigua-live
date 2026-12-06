@@ -14,9 +14,10 @@ import {
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
 import { addContentTag, createTag, getTagByName } from "../tags/tag-store";
+import { deleteVodBySub } from "../vod/vod-store";
 
 /** 按名取标签，不存在则创建（并发撞名时重查兜底） */
-async function ensureTag(name: string): Promise<{ id: string; name: string }> {
+export async function ensureTag(name: string): Promise<{ id: string; name: string }> {
   const exist = await getTagByName(name);
   if (exist) return exist;
   try {
@@ -451,8 +452,13 @@ export class TvboxService {
     return listTvboxSubs();
   }
 
-  /** 删除订阅：连同其生成的 redirect 房间一起删（含标签映射级联清理） */
-  async deleteSub(id: string): Promise<{ ok: true; removedRooms: number }> {
+  /**
+   * 删除订阅：连同其生成的 redirect 房间一起删（含标签映射级联清理）；
+   * 来自源目录的订阅，它带进来的影视条目也一并删。
+   * sourceFile：这条订阅对应目录里的哪个文件（不是来自目录的为 null）——调用方据此让源目录忘掉它，
+   * 文件还在目录里的话下一次扫描会重新登记。
+   */
+  async deleteSub(id: string): Promise<{ ok: true; removedRooms: number; sourceFile: string | null }> {
     const sub = await getTvboxSub(id);
     if (!sub) throw new BizException(ErrorCode.NOT_FOUND, "订阅不存在");
     const roomIds = await listSubRoomIds(id);
@@ -465,7 +471,8 @@ export class TvboxService {
     for (const roomId of roomIds) {
       await deleteContentTags("tvbox_channel", roomId).catch(() => undefined);
     }
-    return { ok: true, removedRooms: roomIds.length };
+    await deleteVodBySub(id).catch(() => 0);
+    return { ok: true, removedRooms: roomIds.length, sourceFile: sub.syncSourceFile };
   }
 
   /**
@@ -474,7 +481,7 @@ export class TvboxService {
    */
   async deleteSubsBatch(
     ids: string[],
-  ): Promise<{ ok: true; removed: number; removedRooms: number }> {
+  ): Promise<{ ok: true; removed: number; removedRooms: number; sourceFiles: string[] }> {
     const uniq = [...new Set((ids ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
     if (uniq.length === 0) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "请选择要删除的订阅");
@@ -484,6 +491,7 @@ export class TvboxService {
     }
     let removedRooms = 0;
     let removed = 0;
+    const sourceFiles: string[] = [];
     const { deleteContentTags } = await import("../tags/tag-store");
     for (const id of uniq) {
       const sub = await getTvboxSub(id);
@@ -496,10 +504,12 @@ export class TvboxService {
       for (const roomId of roomIds) {
         await deleteContentTags("tvbox_channel", roomId).catch(() => undefined);
       }
+      await deleteVodBySub(id).catch(() => 0);
+      if (sub.syncSourceFile) sourceFiles.push(sub.syncSourceFile);
       removed += 1;
       removedRooms += roomIds.length;
     }
-    return { ok: true, removed, removedRooms };
+    return { ok: true, removed, removedRooms, sourceFiles };
   }
 
   /** 把订阅生成的房间批量置为 live（源可达时手动/定时刷新用）；当前摄入默认 idle，观看时由播放器直连源 */

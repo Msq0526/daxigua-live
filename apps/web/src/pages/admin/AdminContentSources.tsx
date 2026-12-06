@@ -8,6 +8,16 @@ import ContentImportDialog, { type ImportMode } from "../../components/ContentIm
 import { useAuth } from "../../context/AuthContext";
 import { ApiError, del, get, post, put } from "../../lib/api";
 import { hasAdminPerm } from "./permission-labels";
+import {
+  describeSourceDir,
+  formatRemovalHeldNote,
+  formatSyncCounts,
+  formatSyncLine,
+  sourceFormatLabel,
+  type SourceDirStatus,
+  type SubSyncFields,
+  type SubSyncSummary,
+} from "./source-sync-label";
 import VodUploadPanel from "./VodUploadPanel";
 
 /**
@@ -737,7 +747,7 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
 /* ---------------- tab b) TVBox 订阅源 ---------------- */
 
 
-interface TvboxSubRow {
+interface TvboxSubRow extends SubSyncFields {
   id: string;
   name: string;
   subUrl: string;
@@ -755,6 +765,10 @@ function TvboxPanel() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
+  // 源目录自动同步：目录状态、正在同步的订阅、「确认移除」的二次确认
+  const [auto, setAuto] = useState<SourceDirStatus | null>(null);
+  const [syncingId, setSyncingId] = useState("");
+  const [forceConfirm, setForceConfirm] = useState<TvboxSubRow | null>(null);
 
   const reload = useCallback(() => {
     get<TvboxSubRow[]>("/tvbox/subs")
@@ -767,6 +781,9 @@ function TvboxPanel() {
         setErr(friendlyError(e));
         setLoading(false);
       });
+    get<SourceDirStatus>("/tvbox/subs/auto-sync")
+      .then(setAuto)
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -774,9 +791,12 @@ function TvboxPanel() {
   }, [reload]);
 
   const remove = async (s: TvboxSubRow) => {
+    // 来自源目录的订阅：源文件还留在目录里的话，删除后一分钟内会被重新导入（目录里有文件 = 有这个源）
+    const fromDir = s.subUrl.startsWith("dir://");
     if (
       !window.confirm(
-        `确认删除订阅「${s.name}」？其导入的 ${s.channelCount} 个频道直播间将一并删除。`,
+        `确认删除订阅「${s.name}」？其导入的 ${s.channelCount} 个频道直播间将一并删除。` +
+          (fromDir ? "\n\n这个订阅来自源目录：源文件如果还留在目录里，大约一分钟内会被重新导入；想彻底停用，先把文件移走，或在文件名前面加 _ 暂停。" : ""),
       )
     )
       return;
@@ -794,6 +814,25 @@ function TvboxPanel() {
     setSelectedIds((prev) =>
       checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id),
     );
+  };
+
+  /**
+   * 立即同步一个来自源目录的订阅。
+   * force = 管理员确认「源确实缩水了」：不再拦骤减保护，源里没有的照常移除。
+   */
+  const syncNow = async (s: TvboxSubRow, force = false) => {
+    if (syncingId) return;
+    setSyncingId(s.id);
+    try {
+      const r = await post<SubSyncSummary>("/tvbox/subs/sync", { id: s.id, force });
+      flash(`「${s.name}」同步完成：${formatSyncCounts(r)}`);
+      setForceConfirm(null);
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setSyncingId("");
+      reload();
+    }
   };
 
   /** 批量删除已勾选订阅：二次确认（Modal）→ DELETE /tvbox/subs/batch */
@@ -840,9 +879,32 @@ function TvboxPanel() {
         <span style={{ fontSize: 18 }}>🤖</span>
         <span className="small">
           TVBox 订阅的导入入口已合并到上方「📥 批量导入」（📄 上传文件 / 📡 订阅地址 两种方式均可）；
-          本区仅管理已导入的订阅——每条订阅的频道会自动创建直播间，删除订阅时其生成的直播间一并删除。
+          本区管理已导入的订阅——每条订阅的频道会自动创建直播间，删除订阅时其生成的直播间一并删除。
         </span>
       </div>
+
+      {/* 源目录自动同步：把源文件放进服务器的这个目录，平台自己识别、拉取、探活、打标签，并定时和源保持一致 */}
+      <div
+        className="card"
+        style={{
+          padding: "12px 18px",
+          marginBottom: 16,
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          borderLeft: "3px solid var(--accent)",
+        }}
+      >
+        <span style={{ fontSize: 18 }}>📁</span>
+        <span className="small" style={{ flex: 1 }}>
+          <b>{auto ? describeSourceDir(auto) : "源目录自动同步"}</b>
+          <span className="muted">
+            　把源文件放进这个目录就行：TVBox txt、M3U、一行一个订阅地址、config.json、测活 JSON 都能认，直播和点播自动分开，
+            标签自动归类；改了文件会自动跟着变。文件名前面加 <code>_</code> 可以暂停这个源。
+          </span>
+        </span>
+      </div>
+      {auto?.error && <div className="alert alert-error">源目录：{auto.error}</div>}
 
       <div className="flex between" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <span className="badge">{loading ? "加载中…" : `${subs.length} 个订阅源`}</span>
@@ -866,11 +928,18 @@ function TvboxPanel() {
         <div className="empty">加载中…</div>
       ) : subs.length === 0 ? (
         <div className="empty" style={{ padding: "40px 0" }}>
-          还没有订阅源，点上方「📥 批量导入」→「📡 订阅地址」导入第一批频道
+          还没有订阅源：点上方「📥 批量导入」导入第一批频道
+          {auto?.dir ? `，或者把源文件放进服务器的 ${auto.dir} 目录（放进去会自动同步）` : ""}
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
-          {subs.map((s) => (
+          {subs.map((s) => {
+            // 来自源目录的订阅：地址形如 dir://文件名
+            const fromDir = s.subUrl.startsWith("dir://");
+            const sync = formatSyncLine(s);
+            const held = formatRemovalHeldNote(s.lastSyncSummary);
+            const canSyncNow = fromDir && (!!s.syncSourceFile || s.autoSync);
+            return (
             <div key={s.id} className="card">
               <div
                 className="flex between"
@@ -888,21 +957,68 @@ function TvboxPanel() {
                     <div className="flex" style={{ gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" }}>
                       <b style={{ fontSize: 14 }}>{s.name}</b>
                       <span className="badge badge-live">{s.channelCount} 个频道</span>
-                      <span className="muted small">
-                        {s.createdAt ? new Date(s.createdAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
-                      </span>
+                      {fromDir ? (
+                        <span
+                          className="badge"
+                          title={s.lastSyncSummary ? `识别为 ${sourceFormatLabel(s.lastSyncSummary.format)}` : undefined}
+                        >
+                          📁 {s.subUrl.replace(/^dir:\/\//, "")}
+                        </span>
+                      ) : (
+                        <span className="muted small">
+                          {s.createdAt ? new Date(s.createdAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
+                        </span>
+                      )}
                     </div>
                     <div className="small muted" style={{ wordBreak: "break-all" }}>
-                      {s.subUrl}
+                      {fromDir ? "来自源目录" : s.subUrl}
                     </div>
+                    {/* 定时同步的状态：不是来自源目录的订阅没有这一行 */}
+                    {sync.text && (
+                      <div
+                        className="small"
+                        style={{ marginTop: 4, color: sync.tone === "bad" ? "var(--danger, #d93025)" : undefined }}
+                      >
+                        {sync.text}
+                      </div>
+                    )}
+                    {/* 上次触发了骤减保护：说清楚没移除多少、怎么办 */}
+                    {held && (
+                      <div className="small" style={{ marginTop: 4 }}>
+                        {held}
+                      </div>
+                    )}
                   </div>
                 </div>
-                <button className="btn btn-sm btn-danger" onClick={() => void remove(s)}>
-                  删除
-                </button>
+                <div className="flex" style={{ gap: 8, flexShrink: 0 }}>
+                  {canSyncNow && (
+                    <button
+                      className="btn btn-sm"
+                      data-testid={`sub-sync-now-${s.id}`}
+                      disabled={!!syncingId}
+                      onClick={() => void syncNow(s)}
+                    >
+                      {syncingId === s.id ? "同步中…" : "立即同步"}
+                    </button>
+                  )}
+                  {held && (
+                    <button
+                      className="btn btn-sm btn-danger"
+                      data-testid={`sub-sync-force-${s.id}`}
+                      disabled={!!syncingId}
+                      onClick={() => setForceConfirm(s)}
+                    >
+                      确认移除
+                    </button>
+                  )}
+                  <button className="btn btn-sm btn-danger" onClick={() => void remove(s)}>
+                    删除
+                  </button>
+                </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -915,12 +1031,44 @@ function TvboxPanel() {
           <p className="muted small" style={{ margin: "0 0 16px", lineHeight: 1.8 }}>
             其导入的约 <strong>{selectedRoomCount} 个频道直播间</strong>将一并删除（广场/影视区不再展示），
             操作写入审计日志，不可恢复。
+            {selectedSubs.some((s) => s.subUrl.startsWith("dir://")) && (
+              <>
+                <br />
+                其中来自源目录的订阅：源文件还留在目录里的话，大约一分钟内会被重新导入；想彻底停用，先把文件移走。
+              </>
+            )}
           </p>
           <div className="flex" style={{ gap: 10 }}>
             <button className="btn btn-danger" disabled={batchBusy} onClick={() => void submitBatchDelete()}>
               {batchBusy ? "删除中…" : `确认删除 ${selectedSubs.length} 个订阅`}
             </button>
             <button className="btn" onClick={() => setBatchConfirmOpen(false)}>
+              取消
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* 「确认移除」的二次确认：上次同步触发了骤减保护，管理员确认源确实缩水了才照常移除 */}
+      {forceConfirm && (
+        <Modal title="确认移除源里已经没有的频道" onClose={() => setForceConfirm(null)} width={440}>
+          <p style={{ margin: "0 0 12px", lineHeight: 1.8 }}>
+            上次同步发现「<strong>{forceConfirm.name}</strong>」的清单少了{" "}
+            <strong>{forceConfirm.lastSyncSummary?.heldCount ?? 0}</strong> 条，平台这一轮没有自动移除。
+          </p>
+          <p className="muted small" style={{ margin: "0 0 16px", lineHeight: 1.8 }}>
+            确认源站本身就是这样（不是临时出错）再继续：会重新同步一次，并把源里已经没有的频道从平台移除。
+            拿不准就先取消，等下一轮自动同步再看。
+          </p>
+          <div className="flex" style={{ gap: 10 }}>
+            <button
+              className="btn btn-danger"
+              disabled={!!syncingId}
+              onClick={() => void syncNow(forceConfirm, true)}
+            >
+              {syncingId === forceConfirm.id ? "同步中…" : "确认并移除"}
+            </button>
+            <button className="btn" onClick={() => setForceConfirm(null)}>
               取消
             </button>
           </div>

@@ -123,6 +123,14 @@ export const config = {
   // 首轮/每轮并发数
   roomHealthConcurrency: envInt("ROOM_HEALTH_CONCURRENCY", 10),
 
+  // ── 源目录自动同步 ────────────────────────────────────
+  // 项目目录下的 sources/（Docker 部署由 compose 挂进容器）：放进去的源文件自动识别格式、拉取、探活，
+  // 并定时让平台里的频道和源保持一致。目录不存在或为空 = 没有源，什么都不做。
+  sourcesDir: env("SOURCES_DIR", "./sources"),
+  sourcesSyncEnabled: env("SOURCES_SYNC_ENABLED", "true") === "true",
+  // 每隔多久把每个源重新同步一轮（最小 5 分钟）
+  sourcesSyncIntervalMs: Math.max(5, envInt("SOURCES_SYNC_INTERVAL_MINUTES", 30)) * 60_000,
+
   epayPid: env("EPAY_PID", ""),
   epayKey: env("EPAY_KEY", ""),
   epayGateway: env("EPAY_GATEWAY", ""),

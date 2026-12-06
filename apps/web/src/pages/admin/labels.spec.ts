@@ -46,6 +46,15 @@ describe("audit-labels", () => {
       expect(auditActionLabel(a)).not.toBe(a);
     }
     expect(formatAuditDetail({ fileName: "a.mp4", size: 1024 })).toEqual(["文件名: a.mp4", "大小(字节): 1024"]);
+    // 源目录自动同步（SourceSyncService 写的 action 和计数字段）
+    expect(auditActionLabel("tvbox.sub_sync")).toBe("订阅源自动同步");
+    expect(auditActionLabel("tvbox_sub_sync")).toBe("订阅源自动同步");
+    expect(formatAuditDetail({ name: "央视", added: 2, removalHeld: true, heldCount: 80 })).toEqual([
+      "名称: 央视",
+      "新增: 2",
+      "触发骤减保护: 是",
+      "未移除条数: 80",
+    ]);
   });
 
   it("未知 action 显示原文（不译不猜）", () => {

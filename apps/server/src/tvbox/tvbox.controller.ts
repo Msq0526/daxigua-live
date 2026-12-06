@@ -15,6 +15,7 @@ import {
 } from "./tvbox.service";
 import { JsonImportService } from "./json-import.service";
 import { TxtImportService } from "./txt-import.service";
+import { SourceSyncService } from "./source-sync.service";
 
 /** 本地 JSON 导入上传限制：内存存储 20MB（测活 results.json 实测 <2MB，留余量） */
 const JSON_IMPORT_LIMITS = { fileSize: 20 * 1024 * 1024, files: 2 };
@@ -46,6 +47,7 @@ export class TvboxController {
     private readonly tvbox: TvboxService,
     private readonly jsonImport: JsonImportService,
     private readonly txtImport: TxtImportService,
+    private readonly sourceSync: SourceSyncService,
   ) {}
 
   private async render(
@@ -149,12 +151,31 @@ export class TvboxController {
     return result;
   }
 
-  /** 订阅列表 */
+  /** 订阅列表（来自源目录的订阅带定时同步的状态） */
   @Get("subs")
   @AdminPerm("content.read")
   @UseGuards(RequireAdminGuard, AdminPermGuard)
   listSubs() {
     return this.tvbox.listSubs();
+  }
+
+  /** 源目录自动同步的状态：目录路径、文件数、同步间隔、读取错误 */
+  @Get("subs/auto-sync")
+  @AdminPerm("content.read")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
+  autoSyncStatus() {
+    return this.sourceSync.getStatus();
+  }
+
+  /** 立即同步一个来自源目录的订阅（平时按间隔自动同步）。force=true：管理员确认源确实缩水，不再拦骤减保护 */
+  @Post("subs/sync")
+  @AdminPerm("content.import")
+  @UseGuards(RequireAdminGuard, AdminPermGuard)
+  async syncSubNow(@Req() req: AuthedRequest, @Body() body: { id: string; force?: boolean }) {
+    const id = (body?.id ?? "").trim();
+    if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
+    // 审计日志在 SourceSyncService.syncSub 里写（带这次同步的计数）
+    return this.sourceSync.syncNow(id, req.user!.sub, body?.force === true);
   }
 
   /**
@@ -246,7 +267,7 @@ export class TvboxController {
     return result;
   }
 
-  /** 删除订阅：连同其生成的 redirect 房间一起删 */
+  /** 删除订阅：连同其生成的 redirect 房间一起删。来自源目录的：源文件还留在目录里的话，下一次扫描会重新登记 */
   @Delete("subs")
   @AdminPerm("content.import")
   @UseGuards(RequireAdminGuard, AdminPermGuard)
@@ -254,6 +275,7 @@ export class TvboxController {
     const id = (body?.id ?? "").trim();
     if (!id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
     const r = await this.tvbox.deleteSub(id);
+    if (r.sourceFile) this.sourceSync.forgetSource(r.sourceFile);
     await writeAdminAuditLog("tvbox.sub_delete", req.user!.sub, {
       id,
       removedRooms: r.removedRooms,
@@ -268,6 +290,7 @@ export class TvboxController {
   async deleteSubsBatch(@Req() req: AuthedRequest, @Body() body: { ids: string[] }) {
     const ids = Array.isArray(body?.ids) ? body.ids : [];
     const r = await this.tvbox.deleteSubsBatch(ids);
+    for (const file of r.sourceFiles) this.sourceSync.forgetSource(file);
     await writeAdminAuditLog("tvbox.sub_delete_batch", req.user!.sub, {
       ids: (ids as string[]).map((s) => String(s ?? "").trim()).filter(Boolean),
       removed: r.removed,

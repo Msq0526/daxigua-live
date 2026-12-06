@@ -136,8 +136,15 @@ describe("vod-store 列表排序与投影", () => {
     expect(row.id).toBe("vod_test1");
     expect(db.exec).toHaveBeenCalled();
     const args = db.exec.mock.calls[0][1] as unknown[];
-    // 缺省分类=电视剧、sort=0
-    expect(args).toEqual(["vod_test1", "X", "https://a/x.m3u8", null, "电视剧", 0, expect.any(Number)]);
+    // 缺省分类=电视剧、sort=0；手动添加的不记来源订阅（sub_id 为空）
+    expect(args).toEqual(["vod_test1", "X", "https://a/x.m3u8", null, "电视剧", 0, expect.any(Number), null]);
+  });
+
+  it("createVodSource 由源目录同步带入时记下是哪条订阅（sub_id），删除订阅时据此级联", async () => {
+    db.q1.mockResolvedValue({ id: "vod_test2", name: "Y", url: "https://a/y.mp4", cover: null, category: "电视剧", sort: 0, created_at: 1 });
+    await createVodSource({ name: "Y", url: "https://a/y.mp4", subId: "sub_abc" });
+    const args = db.exec.mock.calls[0][1] as unknown[];
+    expect(args.at(-1)).toBe("sub_abc");
   });
 
   it("updateVodSource 不存在的 id 返回 null", async () => {

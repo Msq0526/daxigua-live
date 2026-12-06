@@ -24,6 +24,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   tvbox_sub_ingest: "TVBox 订阅源摄入",
   tvbox_sub_delete: "TVBox 订阅源删除",
   tvbox_sub_delete_batch: "TVBox 订阅源批量删除",
+  // 源目录自动同步（定时 / 后台「立即同步」都记这一条，detail 的 ok 区分成败）
+  tvbox_sub_sync: "订阅源自动同步",
+  "tvbox.sub_sync": "订阅源自动同步",
   "external.source_delete": "删除免费直播源",
   "external.source_delete_batch": "批量删除免费直播源",
   room_health_round: "死链健康探测（自动）",
@@ -131,6 +134,22 @@ const FIELD_LABELS: Record<string, string> = {
   durationMs: "耗时(ms)",
   fileName: "文件名",
   size: "大小(字节)",
+  // 订阅源自动同步的结果
+  ok: "成功",
+  forced: "确认移除",
+  error: "错误信息",
+  format: "识别格式",
+  parsed: "解析条数",
+  added: "新增",
+  updated: "更新地址",
+  kept: "未变化",
+  duplicated: "重复跳过",
+  truncated: "超上限截掉",
+  vodAdded: "影视新增",
+  vodRemoved: "影视移除",
+  removalHeld: "触发骤减保护",
+  heldCount: "未移除条数",
+  linkFailed: "订阅链接失败数",
 };
 
 /** 布尔/枚举值中文化 */

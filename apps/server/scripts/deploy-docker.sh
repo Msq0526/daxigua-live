@@ -294,6 +294,8 @@ echo "── 3. 构建镜像并启动 ──────────────
 echo "   首次要构建应用镜像（装依赖 + 编译），约 3~8 分钟…"
 # 构建的完整输出留一份：判断失败原因要用到，排障时也能回头看
 mkdir -p logs
+# 源目录自动同步：这个目录要在（compose 把它只读挂进 app 容器）；旧版本升级上来时还没有它
+mkdir -p sources
 BUILD_LOG="$PROJECT_DIR/logs/docker-build.log"
 build_and_up() {
   # 拉 / 校验基础镜像时的瞬时网络错误（Docker Hub 令牌接口 EOF、超时）很常见：这种自动重试，最多 3 次；
@@ -421,6 +423,7 @@ cat <<EOF
 
 ✅ 部署完成
   平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${REG_HINT}
+  源目录： ${PROJECT_DIR}/sources   （把源文件放进去，平台自动识别、拉取、探活并定时同步；说明见 sources/README.md）
   状态：   docker compose ps
   日志：   docker compose logs -f app
   升级：   git pull && bash deploy.sh docker      （数据在数据卷里，不会丢）
