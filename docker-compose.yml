@@ -221,6 +221,9 @@ services:
       SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-30}
       SUANCAIHU_URL: ${SUANCAIHU_URL:-https://live.suancaihu.eu.org/}
       SUANCAIHU_PASSWORD: ${SUANCAIHU_PASSWORD:-ghs}
+      # 聚合站登录 cookie（可选）：自己电脑的浏览器登录后复制（约 24 小时过期，过期后更新它再 up -d sync）。
+      # 填了机器人就不在容器里起浏览器，直接带 cookie 调接口
+      SUANCAIHU_COOKIE: ${SUANCAIHU_COOKIE:-}
       CHROME_PATH: /usr/bin/chromium
       CHROME_NO_SANDBOX: "1"
       # 出站代理（可选）：容器里访问不了外网时，在 .env 配 HTTPS_PROXY=http://宿主机IP:端口

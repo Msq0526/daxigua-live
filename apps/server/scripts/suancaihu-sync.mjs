@@ -2,9 +2,12 @@
  * 聚合站（live.suancaihu.eu.org）自动同步脚本——监控 122 平台主播，自动同步到直播广场。
  *
  * 工作原理：
- * 1. puppeteer-core 驱动本机 Chrome（持久 profile，headed 窗口）打开站点，
- *    自动填访问密码（Turnstile 人机验证在正常浏览器环境自动通过）保持登录态；
- * 2. 每 SYNC_INTERVAL_MINUTES 分钟在页面上下文抓取全部平台主播流地址（带站点登录 cookie）；
+ * 1. 拿聚合站的登录态，两种方式按顺序来：
+ *    - 配了 SUANCAIHU_COOKIE（人自己登录后复制的 cookie）：直接带 cookie 调站点接口，不启动浏览器；
+ *    - 没配、或者 cookie 不可用：puppeteer-core 驱动本机 Chrome（持久 profile，headed 窗口）打开站点，
+ *      自动填访问密码，等 Turnstile 人机验证自己通过后保持登录态。登录页的人机验证是给人做的，
+ *      这个脚本不会去伪装或者自动点它——验证不让过时（云服务器上常见）就用 cookie 方式。
+ * 2. 每 SYNC_INTERVAL_MINUTES 分钟抓取全部平台主播流地址；
  * 3. 与上一轮快照对比：地址有变化 → 删除旧「聚合站同步」订阅（连带删旧频道房）
  *    → 把当前清单作为 TXT 走统一导入管道（探活过滤死链 → 建房上架直播广场）；
  * 4. 无变化则跳过本轮。
@@ -19,11 +22,16 @@
  * 配置（.env 或环境变量）：
  *   SUANCAIHU_URL        站点地址（默认 https://live.suancaihu.eu.org/）
  *   SUANCAIHU_PASSWORD   访问密码（默认 ghs）
+ *   SUANCAIHU_COOKIE     站点登录 cookie（可选）：自己电脑的浏览器登录后，从开发者工具里复制请求头里的 Cookie。
+ *                        填了就不启动浏览器、直接带 cookie 调接口（见 suancaihu-fetch.mjs）；约 24 小时过期，
+ *                        日志提示「不认这个 cookie」后重新登录、重新填
  *   SYNC_INTERVAL_MINUTES 同步间隔分钟（默认 30）
  *   PLATFORM_URL         平台地址（默认 http://localhost:3000）
  *   SYNC_BOT_USER / SYNC_BOT_PASS  平台同步机器人账号（默认 sync-bot）
  *   CHROME_PATH          Chrome 可执行路径（默认自动探测：Windows/Linux 常见路径）
  *   HEADLESS             true = 无头模式（默认 false；Linux 下配合 xvfb-run 保持有头）
+ *   HTTPS_PROXY / HTTP_PROXY / NO_PROXY   出站代理（可选）：服务器连不上聚合站时配。浏览器方式由 Chromium 读，
+ *                        cookie 方式由 suancaihu-fetch.mjs 读；平台地址（PLATFORM_URL）记得写进 NO_PROXY
  */
 
 import puppeteer from "puppeteer-core";
@@ -31,6 +39,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { describeCookieFailure, fetchChannelsWithCookie } from "./suancaihu-fetch.mjs";
 
 // ── 读取项目根 .env（与 server 同源配置） ──
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -50,6 +59,9 @@ try {
 
 const SITE_URL = process.env.SUANCAIHU_URL || "https://live.suancaihu.eu.org/";
 const SITE_PASSWORD = process.env.SUANCAIHU_PASSWORD || "ghs";
+// 登录 cookie（可选）：人自己登录聚合站后复制出来的。配了就优先直接带 cookie 调接口（见 suancaihu-fetch.mjs）；
+// 日志里任何地方都不打它的值
+const SITE_COOKIE = (process.env.SUANCAIHU_COOKIE || "").trim();
 const INTERVAL_MIN = Number(process.env.SYNC_INTERVAL_MINUTES || 30);
 const PLATFORM_URL = (process.env.PLATFORM_URL || "http://localhost:3000").replace(/\/+$/, "");
 const BOT_USER = process.env.SYNC_BOT_USER || "sync-bot";
@@ -215,12 +227,31 @@ async function ensureLogin(page) {
   return false;
 }
 
-async function syncOnce(page) {
-  // 1. 确保站点登录态
-  if (!(await ensureLogin(page))) return { ok: false, reason: "site-login" };
+async function syncOnce(getPage) {
+  // 1. 拿站点清单：配了 cookie 就直接调接口；没配、或者 cookie 不可用，再走浏览器
+  let channels = null;
+  if (SITE_COOKIE) {
+    const r = await fetchChannelsWithCookie({ siteUrl: SITE_URL, cookie: SITE_COOKIE });
+    if (r.ok) {
+      channels = r.channels;
+      log(
+        `cookie 方式抓取完成：${channels.length} 个唯一流地址（${r.platforms} 个平台${
+          r.unavailablePlatforms ? `，其中 ${r.unavailablePlatforms} 个平台源站暂时拉不到数据` : ""
+        }${r.failedPlatforms ? `，${r.failedPlatforms} 个没拉到数据已跳过` : ""}）`,
+      );
+    } else {
+      const { reason, hint } = describeCookieFailure(r);
+      log(`⚠️ cookie 方式不可用：${reason}。`);
+      log(`   ${hint}`);
+    }
+  }
+  if (!channels) {
+    // 浏览器方式：先确保站点登录态（人机验证自己通过才算登录上）
+    if (!(await ensureLogin(await getPage()))) return { ok: false, reason: "site-login" };
 
-  // 2. 抓全量
-  const channels = await scrapeAll(page);
+    // 抓全量
+    channels = await scrapeAll(await getPage());
+  }
   if (channels.length === 0) {
     return { ok: false, reason: "抓取 0 条（登录态可能失效，下轮重走登录）" };
   }
@@ -297,42 +328,56 @@ function clearStaleProfileLock(profileDir) {
 }
 
 async function main() {
-  const chromePath = findChrome();
-  log(`启动 Chrome（${HEADLESS ? "无头" : "有头"}）：${chromePath}`);
-  const profileDir = path.join(ROOT, "logs", "chrome-profile");
-  fs.mkdirSync(profileDir, { recursive: true });
   fs.mkdirSync(path.join(ROOT, "logs"), { recursive: true });
-  clearStaleProfileLock(profileDir);
+  // 浏览器按需启动：配了可用的 cookie 时整轮都用不到它
+  let browser = null;
+  let page = null;
+  const getPage = async () => {
+    if (page) return page;
+    const chromePath = findChrome();
+    log(`启动 Chrome（${HEADLESS ? "无头" : "有头"}）：${chromePath}`);
+    const profileDir = path.join(ROOT, "logs", "chrome-profile");
+    fs.mkdirSync(profileDir, { recursive: true });
+    clearStaleProfileLock(profileDir);
 
-  // Linux 上以 root 运行时 Chrome 强制要求 --no-sandbox（服务器部署常见 root）；
-  // 容器里以普通用户运行但没有用户命名空间权限时，用 CHROME_NO_SANDBOX=1 关闭沙箱
-  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-  const noSandbox = isRoot || process.env.CHROME_NO_SANDBOX === "1";
-  const browser = await puppeteer.launch({
-    executablePath: chromePath,
-    headless: HEADLESS ? "new" : false,
-    userDataDir: profileDir,
-    args: [
-      "--window-size=1100,760",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-blink-features=AutomationControlled",
-      ...(noSandbox ? ["--no-sandbox"] : []),
-    ],
-    defaultViewport: null,
-    // 等浏览器起来：默认只给 30 秒，机器负载高时（比如同时在编 APK、CPU 被占满）会超时直接启动失败。
-    // 放宽到 90 秒；真起不来照样报错退出，由容器的重启策略再试。
-    timeout: 90000,
-  });
-  const page = (await browser.pages())[0] || (await browser.newPage());
-  await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+    // Linux 上以 root 运行时 Chrome 强制要求 --no-sandbox（服务器部署常见 root）；
+    // 容器里以普通用户运行但没有用户命名空间权限时，用 CHROME_NO_SANDBOX=1 关闭沙箱
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    const noSandbox = isRoot || process.env.CHROME_NO_SANDBOX === "1";
+    browser = await puppeteer.launch({
+      executablePath: chromePath,
+      headless: HEADLESS ? "new" : false,
+      userDataDir: profileDir,
+      args: [
+        "--window-size=1100,760",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-blink-features=AutomationControlled",
+        ...(noSandbox ? ["--no-sandbox"] : []),
+      ],
+      defaultViewport: null,
+      // 等浏览器起来：默认只给 30 秒，机器负载高时（比如同时在编 APK、CPU 被占满）会超时直接启动失败。
+      // 放宽到 90 秒；真起不来照样报错，下一轮再试。
+      timeout: 90000,
+    });
+    const page_ = (await browser.pages())[0] || (await browser.newPage());
+    await page_.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+    page = page_;
+    return page;
+  };
+  const closeBrowser = async () => {
+    const b = browser;
+    browser = null;
+    page = null;
+    if (b) await b.close().catch(() => undefined);
+  };
 
   let running = false;
   const tick = async () => {
     if (running) return;
     running = true;
     try {
-      const r = await syncOnce(page);
+      const r = await syncOnce(getPage);
       if (r.reason) log(`本轮未同步：${r.reason}`);
       return !r.ok ? false : true;
     } catch (e) {
@@ -346,11 +391,11 @@ async function main() {
   // 单轮模式（--once）：同步一轮后退出——给 cron/调度器用
   if (ONCE) {
     const ok = await tick();
-    await browser.close().catch(() => undefined);
+    await closeBrowser();
     process.exit(ok ? 0 : 1);
   }
 
-  log(`同步机器人启动：每 ${INTERVAL_MIN} 分钟同步一次（Ctrl+C 退出）`);
+  log(`同步机器人启动：每 ${INTERVAL_MIN} 分钟同步一次（${SITE_COOKIE ? "优先 cookie 方式" : "浏览器方式"}；Ctrl+C 退出）`);
   await tick(); // 启动即同步一轮
   const timer = setInterval(() => void tick(), INTERVAL_MIN * 60_000);
   timer.unref?.();
@@ -359,8 +404,8 @@ async function main() {
   // 注意容器里要让 node 直接接到停止信号（入口脚本不能套 xvfb-run 那样的壳，否则信号到不了这里）；
   // 真没接到的情形（强杀、崩溃）由启动时的 clearStaleProfileLock 兜底。
   const shutdown = async () => {
-    log("收到退出信号，关闭浏览器…");
-    await browser.close().catch(() => undefined);
+    if (browser) log("收到退出信号，关闭浏览器…");
+    await closeBrowser();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
