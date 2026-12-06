@@ -313,8 +313,13 @@ export interface LoginResult {
 export const authApi = {
   login: (account: string, password: string) =>
     api.post<LoginResult>("/auth/login", { account, password }, false),
-  register: (username: string, password: string, email?: string, emailCode?: string) =>
-    api.post<LoginResult>("/auth/register", { username, password, email, emailCode }, false),
+  /** 注册；inviteCode 选填（后台生成了邀请码、注册界面出了这一栏才传） */
+  register: (username: string, password: string, email?: string, emailCode?: string, inviteCode?: string) =>
+    api.post<LoginResult>(
+      "/auth/register",
+      { username, password, email, emailCode, inviteCode: inviteCode?.trim() || undefined },
+      false,
+    ),
   sendEmailCode: (email: string) =>
     api.post<{ ok: boolean; expireMinutes: number; devCode?: string }>(
       "/auth/send-code",
@@ -678,9 +683,13 @@ export const systemApi = {
       vipDurationHours?: number;
       paidRoomEnabled?: boolean;
     }>("/system/config", false),
-  /** 功能开关（公开）：注册开关、注册要不要邮箱验证码等，admin 只读配置卡 / 注册页用 */
+  /** 功能开关（公开）：注册开关、注册要不要邮箱验证码、注册出不出邀请码栏等，admin 只读配置卡 / 注册页用 */
   features: () =>
-    api.get<{ registrationEnabled?: boolean; emailVerifyRequired?: boolean }>("/system/features", false),
+    api.get<{
+      registrationEnabled?: boolean;
+      emailVerifyRequired?: boolean;
+      inviteCodeEnabled?: boolean;
+    }>("/system/features", false),
 };
 
 /* ---------------- 排行榜 ---------------- */

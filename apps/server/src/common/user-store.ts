@@ -79,14 +79,16 @@ export async function createUser(input: {
   email?: string;
   passwordHash: string;
   name?: string;
+  /** 注册时填的邀请码（已经是规范化后的大写，见 invite-store）；没填不传 */
+  inviteCode?: string;
 }): Promise<UserRecord> {
   const id = genId("u_");
   const now = Date.now();
   const name = input.name ?? input.username;
   await exec(
-    `INSERT INTO users (id, username, name, email, password_hash, banned, muted, is_super_admin, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
-    [id, input.username, name, input.email ?? null, input.passwordHash, now, now],
+    `INSERT INTO users (id, username, name, email, password_hash, banned, muted, is_super_admin, created_at, updated_at, invite_code)
+     VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+    [id, input.username, name, input.email ?? null, input.passwordHash, now, now, input.inviteCode ?? null],
   );
   return {
     id,

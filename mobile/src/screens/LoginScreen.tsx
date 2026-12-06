@@ -15,13 +15,22 @@ import { api, loadLastAccount, systemApi } from "../api/client";
 import ServerScreen from "./ServerScreen";
 
 /**
- * 注册要不要邮箱验证码：问服务器（部署方的 .env 里 EMAIL_VERIFY_REQUIRED）。
- * 关着时注册只要用户名和密码，不出邮箱和验证码栏。老版本服务器不下发这一项、或者没问到 → 按要验证处理
- * （服务端才是准的，界面只是跟着它走）。
+ * 注册界面跟服务器走的两件事（都在 /system/features 里）：
+ *   needVerify 注册要不要邮箱验证码（部署方的 .env 里 EMAIL_VERIFY_REQUIRED）。关着时注册只要用户名和密码，
+ *            不出邮箱和验证码栏。没问到 / 老版本服务器不下发 → 按要验证处理；
+ *   inviteOn  出不出「邀请码（选填）」栏（后台的功能开关）。没问到 / 老版本服务器不下发 → 不出这一栏
+ *            （那种服务器也记不了邀请码，填了白填）。
  */
-async function fetchNeedVerify(): Promise<boolean> {
+interface RegisterFeatures {
+  needVerify: boolean;
+  inviteOn: boolean;
+}
+async function fetchRegisterFeatures(): Promise<RegisterFeatures> {
   const f = await systemApi.features().catch(() => null);
-  return f ? f.emailVerifyRequired !== false : true;
+  return {
+    needVerify: f ? f.emailVerifyRequired !== false : true,
+    inviteOn: f?.inviteCodeEnabled === true,
+  };
 }
 
 export default function LoginScreen() {
@@ -35,6 +44,9 @@ export default function LoginScreen() {
   const [email, setEmail] = useState("");
   const [emailCode, setEmailCode] = useState("");
   const [needVerify, setNeedVerify] = useState<boolean | null>(null);
+  // 注册时的邀请码（选填；服务器开了这一栏才出、才传）
+  const [inviteCode, setInviteCode] = useState("");
+  const [inviteOn, setInviteOn] = useState(false);
   const [sending, setSending] = useState(false);
   const [countdown, setCountdown] = useState(0);
   const [devCode, setDevCode] = useState("");
@@ -54,12 +66,14 @@ export default function LoginScreen() {
     };
   }, []);
 
-  // 进入注册模式时问一次服务器要不要邮箱验证（换了服务器再进来会重新问）
+  // 进入注册模式时问一次服务器（换了服务器再进来会重新问）
   useEffect(() => {
     if (mode !== "register") return;
     let alive = true;
-    void fetchNeedVerify().then((v) => {
-      if (alive) setNeedVerify(v);
+    void fetchRegisterFeatures().then((f) => {
+      if (!alive) return;
+      setNeedVerify(f.needVerify);
+      setInviteOn(f.inviteOn);
     });
     return () => {
       alive = false;
@@ -112,11 +126,19 @@ export default function LoginScreen() {
       setError("请填写账号和密码");
       return;
     }
-    // 这次注册要不要邮箱验证：还没问到服务器（刚切到注册就点了按钮）就现问一次
+    // 这次注册要不要邮箱验证 / 出不出邀请码栏：还没问到服务器（刚切到注册就点了按钮）就现问一次
     let verify = false;
+    let withInvite = inviteOn;
     if (mode === "register") {
-      verify = needVerify === null ? await fetchNeedVerify() : needVerify;
-      if (verify !== needVerify) setNeedVerify(verify);
+      let verifyNow = needVerify;
+      if (verifyNow === null) {
+        const f = await fetchRegisterFeatures();
+        setNeedVerify(f.needVerify);
+        setInviteOn(f.inviteOn);
+        verifyNow = f.needVerify;
+        withInvite = f.inviteOn;
+      }
+      verify = verifyNow === true;
       if (verify) {
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
           setError("请输入正确的邮箱（必填）");
@@ -132,8 +154,16 @@ export default function LoginScreen() {
     setError("");
     try {
       if (mode === "login") await login(account.trim(), password);
-      // 不要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）
-      else await register(account.trim(), password, verify ? email.trim() : undefined, verify ? emailCode.trim() : undefined);
+      // 不要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）；邀请码栏没开时邀请码也不传
+      else {
+        await register(
+          account.trim(),
+          password,
+          verify ? email.trim() : undefined,
+          verify ? emailCode.trim() : undefined,
+          withInvite ? inviteCode.trim() : undefined,
+        );
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -205,6 +235,19 @@ export default function LoginScreen() {
           value={password}
           onChangeText={setPassword}
         />
+        {/* 注册模式下服务器开了才出：邀请码选填，不填也能注册；填了必须是后台生成的有效码 */}
+        {mode === "register" && inviteOn ? (
+          <TextInput
+            style={styles.input}
+            placeholder="邀请码（选填）"
+            placeholderTextColor="#7c8794"
+            autoCapitalize="none"
+            maxLength={32}
+            value={inviteCode}
+            onChangeText={setInviteCode}
+            testID="register-invite"
+          />
+        ) : null}
 
         {error ? <Text style={styles.error}>{error}</Text> : null}
 

@@ -9,6 +9,8 @@ import { signJwt } from "../common/jwt";
 import { invalidateAdminContext, resolveAdmin } from "../common/admin";
 import { getUserPermKeys } from "../common/user-perms";
 import { emailFormatOk, genCode, hashCode, mailerReady, sendVerifyCode } from "../common/mailer";
+import { getInviteCode, INVITE_CODE_RE, normalizeInviteCode } from "../common/invite-store";
+import type { RegisterInput } from "./register-input";
 import {
   createUser,
   getUserByEmail,
@@ -75,7 +77,7 @@ export class AuthService {
     try {
       // M5：首装创建超管是内部引导流程，不走邮箱验证码（emailVerifyRequired=true 时
       // 注册要求验证码会让 setup 死锁——首装时既无账号也无邮箱验证码渠道）
-      const created = await this.register({ ...input, skipEmailVerify: true });
+      const created = await this.registerWith({ ...input }, { skipEmailVerify: true });
       await exec("UPDATE users SET is_super_admin = 1, role_id = 'super_admin' WHERE id = ?", [
         created.id,
       ]);
@@ -147,14 +149,19 @@ export class AuthService {
     };
   }
 
-  async register(input: {
-    username: string;
-    password: string;
-    email?: string;
-    emailCode?: string;
-    /** 内部引导（setupAdmin 首装超管）跳过邮箱验证码——不暴露给任何外部路由参数 */
-    skipEmailVerify?: boolean;
-  }): Promise<{ id: string; username: string }> {
+  /**
+   * 对外注册（POST /api/auth/register）。入参只能是请求体里的注册字段——控制器用
+   * pickRegisterInput 取，这里没有「跳过邮箱验证码」之类的内部开关。
+   */
+  async register(input: RegisterInput): Promise<{ id: string; username: string }> {
+    return this.registerWith(input, { skipEmailVerify: false });
+  }
+
+  /** 注册流程本体。skipEmailVerify 只有首装向导（setupAdmin）在服务端内部传 true */
+  private async registerWith(
+    input: RegisterInput,
+    opts: { skipEmailVerify: boolean },
+  ): Promise<{ id: string; username: string }> {
     // 维护门禁：维护期间暂停注册（防绕过登录门禁新建账号）
     const maintenance = await redis().hget(Keys.systemFeatures, "maintenanceEnabled");
     if (maintenance === "true" || maintenance === "1") {
@@ -169,8 +176,8 @@ export class AuthService {
     const email = (input.email ?? "").trim().toLowerCase() || undefined;
     // 部署方关了邮箱验证（.env 的 EMAIL_VERIFY_REQUIRED=false）时：邮箱选填、不校验验证码，注册只要用户名和密码
     const emailRequired = config.emailVerifyRequired;
-    // 这次注册要不要校验邮箱验证码（M5：首装引导 skipEmailVerify=true 时不校验——setupAdmin 内部创建超管不走验证码）
-    const verifyCode = emailRequired && !input.skipEmailVerify;
+    // 这次注册要不要校验邮箱验证码（首装引导 skipEmailVerify=true 时不校验——setupAdmin 内部创建超管不走验证码）
+    const verifyCode = emailRequired && !opts.skipEmailVerify;
 
     if (!/^[a-zA-Z0-9_\u4e00-\u9fa5]{2,20}$/.test(username)) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "用户名需 2-20 位字符");
@@ -191,6 +198,20 @@ export class AuthService {
       if (await getUserByEmail(email)) {
         throw new BizException(ErrorCode.INVALID_AMOUNT, "邮箱已被占用");
       }
+    }
+    // 邀请码（选填）：填了就必须是后台生成的、没停用的码。功能开关关着时界面不出这一栏，这里也不记。
+    // 不存在 / 已停用 / 格式不对都报同一句话，不区分是哪一种。
+    let inviteCode: string | undefined;
+    const rawInvite = typeof input.inviteCode === "string" ? input.inviteCode.trim() : "";
+    if (rawInvite) {
+      const flag = await redis().hget(Keys.systemFeatures, "inviteCodeEnabled");
+      const code = normalizeInviteCode(rawInvite);
+      const invite =
+        flag !== "false" && flag !== "0" && INVITE_CODE_RE.test(code) ? await getInviteCode(code) : null;
+      if (!invite || invite.disabled) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "邀请码无效");
+      }
+      inviteCode = invite.code;
     }
     // 邮箱验证码校验（防烂注册）：必须先获取验证码，且码正确、未过期、错误次数未超限
     if (verifyCode) {
@@ -222,7 +243,7 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(input.password, 10);
-    const user = await createUser({ username, email, passwordHash });
+    const user = await createUser({ username, email, passwordHash, ...(inviteCode ? { inviteCode } : {}) });
     // 注册成功即消费验证码：该邮箱不能再用同一条验证码二次注册
     if (email) await exec("DELETE FROM verify_codes WHERE email = ?", [email]);
     return { id: user.id, username: user.username };

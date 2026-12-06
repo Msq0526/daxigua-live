@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import Modal from "../../components/Modal";
 import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
 import { get, post } from "../../lib/api";
@@ -20,6 +21,8 @@ interface AdminUser {
   isSuperAdmin: boolean;
   coins: number;
   createdAt: number;
+  /** 注册时填的邀请码；没填是空串 */
+  inviteCode?: string;
 }
 
 interface Tx {
@@ -310,7 +313,8 @@ export default function AdminUsers() {
         (u) =>
           u.name?.toLowerCase().includes(kw) ||
           u.username?.toLowerCase().includes(kw) ||
-          u.email?.toLowerCase().includes(kw),
+          u.email?.toLowerCase().includes(kw) ||
+          (u.inviteCode ?? "").toLowerCase().includes(kw),
       )
     : users;
   const pageCount = pageCountOf(shown.length, PAGE_SIZE);
@@ -324,7 +328,7 @@ export default function AdminUsers() {
           <input
             className="input"
             style={{ width: 220 }}
-            placeholder="🔍 搜索用户名 / 邮箱…"
+            placeholder="🔍 搜索用户名 / 邮箱 / 邀请码…"
             value={keyword}
             onChange={(e) => {
               setKeyword(e.target.value);
@@ -337,12 +341,13 @@ export default function AdminUsers() {
             onClick={() =>
               downloadCsv(
                 `users_${new Date().toISOString().slice(0, 10)}.csv`,
-                ["ID", "昵称", "用户名", "邮箱", "余额(SC)", "封禁", "禁言", "注册时间"],
+                ["ID", "昵称", "用户名", "邮箱", "邀请码", "余额(SC)", "封禁", "禁言", "注册时间"],
                 shown.map((u) => [
                   u.id,
                   u.name,
                   u.username,
                   u.email,
+                  u.inviteCode ?? "",
                   u.coins,
                   u.banned ? "是" : "否",
                   u.muted ? "是" : "否",
@@ -390,6 +395,7 @@ export default function AdminUsers() {
             </th>
             <th>用户</th>
             <th>邮箱</th>
+            <th>邀请码</th>
             <th>余额</th>
             <th>角色</th>
             <th>权限</th>
@@ -401,7 +407,7 @@ export default function AdminUsers() {
         <tbody>
           {shown.length === 0 && (
             <tr>
-              <td className="table-empty" colSpan={9}>
+              <td className="table-empty" colSpan={10}>
                 没有匹配的用户
               </td>
             </tr>
@@ -428,6 +434,19 @@ export default function AdminUsers() {
                 </div>
               </td>
               <td className="muted">{u.email || "—"}</td>
+              <td>
+                {u.inviteCode ? (
+                  <Link
+                    to={`/admin/invites?code=${encodeURIComponent(u.inviteCode)}`}
+                    className="badge"
+                    title="到「邀请统计」看这个码注册的账号"
+                  >
+                    {u.inviteCode}
+                  </Link>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
               <td>⭐ {u.coins}</td>
               <td>
                 {userRoles[u.id] ? (

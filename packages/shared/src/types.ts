@@ -196,6 +196,8 @@ export interface SystemFeatures {
   registrationEnabled: boolean;
   /** 注册是否必须邮箱验证码（.env 的 EMAIL_VERIFY_REQUIRED；false = 只需用户名和密码，客户端据此隐藏验证码栏） */
   emailVerifyRequired: boolean;
+  /** 注册界面出不出「邀请码（选填）」一栏；关掉后注册接口收到邀请码也不记 */
+  inviteCodeEnabled: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;

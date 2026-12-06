@@ -284,3 +284,154 @@ describe("Admin 统计：gift-stats 聚合排序 + overview-v2 字段齐全", ()
     ]);
   });
 });
+
+describe("AdminService 邀请码", () => {
+  interface Row {
+    code: string;
+    remark: string;
+    created_by: string | null;
+    disabled: number;
+    created_at: number;
+    updated_at: number;
+  }
+  let codes: Map<string, Row>;
+  const row = (code: string, over: Partial<Row> = {}): Row => ({
+    code,
+    remark: "",
+    created_by: "u_admin",
+    disabled: 0,
+    created_at: 1,
+    updated_at: 1,
+    ...over,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    codes = new Map();
+    db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const s = String(sql);
+      if (s.includes("FROM invite_codes WHERE code")) return codes.get(String(params[0])) ?? null;
+      if (s.includes("invite_code IS NULL")) return { n: "7" };
+      return null;
+    });
+    db.q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes("FROM invite_codes ORDER BY")) return [...codes.values()];
+      if (s.includes("GROUP BY u.invite_code")) {
+        return [
+          {
+            code: "PROMO2026",
+            users: "3",
+            payers: "1",
+            paid_fen: "990",
+            paid_coins: "990",
+            spend: "40",
+            refund: "5",
+            income: "0",
+            balance: "955",
+          },
+        ];
+      }
+      return [];
+    });
+  });
+
+  it("新建：统一存大写，记审计", async () => {
+    const rec = await svc().createInviteCode({ code: "  promo2026 ", remark: " 地推 " }, "u_admin");
+
+    expect(rec).toMatchObject({ code: "PROMO2026", remark: "地推", createdBy: "u_admin", disabled: false });
+    const [sql, params] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("INSERT INTO invite_codes");
+    expect(params.slice(0, 3)).toEqual(["PROMO2026", "地推", "u_admin"]);
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith("invite_create", "u_admin", {
+      code: "PROMO2026",
+      remark: "地推",
+    });
+  });
+
+  it("格式不对 / 已存在：拒绝，不写库、不记审计", async () => {
+    await expect(svc().createInviteCode({ code: "有中文" }, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+    });
+    codes.set("PROMO2026", row("PROMO2026"));
+    await expect(svc().createInviteCode({ code: "promo2026" }, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+    });
+    expect(db.exec).not.toHaveBeenCalled();
+    expect(audit.writeAdminAuditLog).not.toHaveBeenCalled();
+  });
+
+  it("两个管理员同时建同一个码：数据库主键冲突也报「已存在」", async () => {
+    db.exec.mockRejectedValueOnce(Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" }));
+    await expect(svc().createInviteCode({ code: "PROMO2026" }, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+    });
+  });
+
+  it("停用：不存在的码 404；停用写 disabled = 1、记审计，返回改后的记录（备注不变）", async () => {
+    await expect(svc().updateInviteCode("NOPE", { disabled: true }, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+    });
+
+    codes.set("PROMO2026", row("PROMO2026", { remark: "旧" }));
+    const rec = await svc().updateInviteCode("promo2026", { disabled: true }, "u_admin");
+
+    const [sql, params] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("disabled = ?");
+    expect(params[0]).toBe(1);
+    expect(rec).toMatchObject({ code: "PROMO2026", disabled: true, remark: "旧" });
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith("invite_update", "u_admin", {
+      code: "PROMO2026",
+      disabled: true,
+    });
+  });
+
+  it("没有任何要改的内容：拒绝，不写库", async () => {
+    codes.set("PROMO2026", row("PROMO2026"));
+    await expect(svc().updateInviteCode("PROMO2026", {}, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+    });
+    expect(db.exec).not.toHaveBeenCalled();
+  });
+
+  it("列表：邀请码表 + 每个码的汇总 + 没填码的账号数；数字统一转成 number", async () => {
+    codes.set("PROMO2026", row("PROMO2026"));
+    codes.set("OLDCODE", row("OLDCODE", { disabled: 1 }));
+
+    const out = await svc().listInviteCodes();
+
+    expect(out.uncoded).toBe(7);
+    expect(out.items).toHaveLength(2);
+    expect(out.items[0]).toMatchObject({
+      code: "PROMO2026",
+      users: 3,
+      payers: 1,
+      paidFen: 990,
+      paidCoins: 990,
+      spend: 40,
+      refund: 5,
+      income: 0,
+      balance: 955,
+    });
+    expect(out.items[1]).toMatchObject({ code: "OLDCODE", disabled: true, users: 0, payers: 0, paidFen: 0, spend: 0 });
+  });
+
+  it("账号明细：传了码就按大写去查，不传查全部", async () => {
+    await svc().listInviteUsers(" promo2026 ");
+    expect(db.q.mock.calls[0][1]).toEqual(["PROMO2026", "PROMO2026"]);
+
+    db.q.mockClear();
+    await svc().listInviteUsers();
+    expect(db.q.mock.calls[0][1]).toEqual([]);
+  });
+
+  it("用户列表带上注册时填的邀请码（没填是空串）", async () => {
+    db.q.mockResolvedValueOnce([
+      { id: "u_1", name: "A", username: "a", created_at: "1", invite_code: "PROMO2026" },
+      { id: "u_2", name: "B", username: "b", created_at: "2", invite_code: null },
+    ]);
+    const users = await svc().listUsers();
+    expect(users.map((u) => u.inviteCode)).toEqual(["PROMO2026", ""]);
+    expect(String(db.q.mock.calls[0][0])).toContain("u.invite_code");
+  });
+});

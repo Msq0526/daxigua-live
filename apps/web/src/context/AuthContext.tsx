@@ -33,7 +33,8 @@ interface AuthContextValue {
   hasUserPerm: (perm: string) => boolean;
   refresh: () => Promise<void>;
   login: (account: string, password: string) => Promise<void>;
-  register: (username: string, password: string, email?: string, emailCode?: string) => Promise<void>;
+  /** 注册；inviteCode 选填（后台生成了邀请码、注册界面出了这一栏才传） */
+  register: (username: string, password: string, email?: string, emailCode?: string, inviteCode?: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -72,8 +73,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const register = useCallback(
-    async (username: string, password: string, email?: string, emailCode?: string) => {
-      const r = await post<{ user: User }>("/auth/register", { username, password, email, emailCode });
+    async (username: string, password: string, email?: string, emailCode?: string, inviteCode?: string) => {
+      const r = await post<{ user: User }>("/auth/register", {
+        username,
+        password,
+        email,
+        emailCode,
+        inviteCode: inviteCode?.trim() || undefined,
+      });
       setUser(r.user);
       // 同 login：注册响应缺 isSuperAdmin/permissions，补拉一次
       try {

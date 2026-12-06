@@ -2,7 +2,7 @@
   "expo": {
     "name": "大西瓜直播",
     "slug": "starlive",
-    "version": "1.5.1",
+    "version": "1.5.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -19,7 +19,7 @@
       "predictiveBackGestureEnabled": false,
       "package": "cn.starlive.app",
       "allowBackup": false,
-      "versionCode": 6,
+      "versionCode": 7,
       "blockedPermissions": [
         "android.permission.SYSTEM_ALERT_WINDOW",
         "android.permission.READ_EXTERNAL_STORAGE",

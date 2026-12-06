@@ -103,7 +103,7 @@
 |---|---|---|---|
 | GET | `/api/auth/setup-status` | 公开 | 是否需要初始化，`data.needsSetup` |
 | POST | `/api/auth/setup` | 公开（仅未初始化时） | 创建超级管理员，返回 `{user, token}` 并写 Cookie |
-| POST | `/api/auth/register` | 公开 | 注册并自动登录，限流 5/300s/IP。邮箱验证开着（默认）：`email`、`emailCode` 必填；关着（`.env` 里 `EMAIL_VERIFY_REQUIRED=false`）：只要用户名和密码，邮箱选填、不校验验证码 |
+| POST | `/api/auth/register` | 公开 | 注册并自动登录，限流 5/300s/IP。邮箱验证开着（默认）：`email`、`emailCode` 必填；关着（`.env` 里 `EMAIL_VERIFY_REQUIRED=false`）：只要用户名和密码，邮箱选填、不校验验证码。可选 `inviteCode`：填了必须是后台生成的、没停用的邀请码，否则报「邀请码无效」 |
 | POST | `/api/auth/login` | 公开 | 账号密码登录，限流 10/60s/IP |
 | POST | `/api/auth/logout` | 公开 | 清除 `session` Cookie |
 | GET | `/api/auth/me` | 可选 | 当前用户；未登录 `data.user=null` |
@@ -124,8 +124,10 @@
 { "username": "admin", "password": "强密码", "email": "admin@example.com" }
 
 // POST /api/auth/register（EMAIL_VERIFY_REQUIRED=true：email、emailCode 必填，验证码先走 /auth/send-code；
-//                        false：只要 username、password，email 可不传）
-{ "username": "alice", "password": "强密码", "email": "a@example.com", "emailCode": "123456" }
+//                        false：只要 username、password，email 可不传。
+//                        inviteCode 选填：后台「邀请统计」里生成的邀请码，不分大小写；
+//                        填了必须存在且没停用，否则返回「邀请码无效」、不建账号。请求体里的其他字段一律忽略）
+{ "username": "alice", "password": "强密码", "email": "a@example.com", "emailCode": "123456", "inviteCode": "PROMO2026" }
 
 // POST /api/auth/login（account 支持用户名或邮箱）
 { "account": "alice", "password": "强密码" }
@@ -495,6 +497,36 @@
 | POST | `/api/admin/user-password` | 管理员 | 重置用户密码 |
 | GET | `/api/admin/user-transactions?userId=&limit=20` | 管理员 | 用户资金流水 |
 | POST | `/api/admin/balance-adjust` | 管理员 | 手工调整余额（正负均可，写审计） |
+| GET | `/api/admin/invites/codes` | 管理员 | 邀请码列表，每个码带汇总：`users` 注册人数、`payers` 充值人数、`paidFen` 充值金额（分）、`paidCoins`、`spend`、`refund`、`income`、`balance`；另有 `uncoded` = 没填邀请码的账号数（权限 `users.read`） |
+| GET | `/api/admin/invites/users?code=PROMO2026` | 管理员 | 账号明细：某个邀请码注册的账号，每个带充值 / 消费 / 收入汇总；不传 `code` = 全部账号（权限 `users.read`） |
+| POST | `/api/admin/invite-create` | 管理员 | 新建邀请码（权限 `users.invite`）；统一存大写，重复返回 409 |
+| POST | `/api/admin/invite-update` | 管理员 | 改备注 / 停用或启用（权限 `users.invite`）；停用后不能再用来注册，已注册的照常统计 |
+
+```jsonc
+// POST /api/admin/invite-create（邀请码 2–32 位，字母 / 数字 / 下划线 / 连字符）
+{ "code": "promo2026", "remark": "地推" }
+
+// POST /api/admin/invite-update（两项都可选）
+{ "code": "PROMO2026", "remark": "新备注", "disabled": true }
+
+// GET /api/admin/invites/users 的一行。金额单位：充值金额是「分」，其余都是「币」
+{
+  "id": "u_xxx", "username": "alice", "name": "alice", "email": "a@example.com",
+  "inviteCode": "PROMO2026",        // null = 注册时没填
+  "createdAt": 1733500000000, "banned": false,
+  "coins": 20,                      // 当前余额
+  "orderCount": 2, "paidFen": 1980, "paidCoins": 1980,   // 已核账的充值订单
+  "spend": 100,                     // 花出去的币（没减退款）
+  "refund": 0,                      // 没花成退回来的币（红包 / 连麦 / 私密通话退款）
+  "income": 5,                      // 收礼、抢红包等别人给的钱
+  "withdrawal": 0, "adminAdjust": 0,
+  "spendByType": { "gift_send": 80, "redpacket_send": 0, "mic_pay": 0, "pv_pay": 0, "vip_pay": 20, "room_fee": 0, "lottery_fee": 0 },
+  "lastSpendAt": 1733500123456      // 最后一次消费的时间；没消费过是 null
+}
+```
+
+邀请统计的口径：「消费」= 花出去的币（送礼、发红包、连麦、私密通话、会员、付费房、抽奖）减去退回，即 `spend - refund`；
+「充值」= 已核账的充值订单（`payment_orders.status = 'paid'`）；管理员调整和提现单列，都不算消费。
 
 ```jsonc
 // POST /api/admin/user-flag
@@ -663,7 +695,7 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/system/features` | 公开 | 功能开关（维护模式、开放注册、邮箱验证、录制、抽奖等） |
+| GET | `/api/system/features` | 公开 | 功能开关（维护模式、开放注册、邮箱验证、邀请码栏、录制、抽奖等） |
 | GET | `/api/system/announcement` | 公开 | 全站公告 |
 | GET | `/api/system/config` | 公开 | 前端展示配置，不含密钥 |
 | GET | `/api/system/app-latest` | 公开 | 最新 App 安装包（版本 / 相对下载地址 / 大小 / 更新时间）；服务器上没有安装包时四项为 `null` |
@@ -676,6 +708,7 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
   "maintenanceMessage": "",
   "registrationEnabled": true,
   "emailVerifyRequired": true,
+  "inviteCodeEnabled": true,
   "recordingEnabled": false,
   "transcodingEnabled": false,
   "lotteryEnabled": true,
@@ -685,6 +718,7 @@ admin（超管）进任意直播间免全部限制：付费房免票、免费房
 
 - `emailVerifyRequired`：注册是否必须邮箱验证码。只跟 `.env` 的 `EMAIL_VERIFY_REQUIRED` 走（后台「系统设置」的功能开关改不了它）；
   网页和 App 据此决定注册界面出不出邮箱和验证码栏。
+- `inviteCodeEnabled`：注册界面出不出「邀请码（选填）」一栏（后台「系统设置 → 功能开关」可关，默认开）。关掉后注册接口收到 `inviteCode` 也报「邀请码无效」（不给「填了却没记」的错觉），不填照常注册。
 
 `GET /api/system/config` 返回：
 

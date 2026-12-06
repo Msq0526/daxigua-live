@@ -171,6 +171,38 @@ export class AdminController {
     return this.admin.adminBalanceAdjust(body.userId, Number(body.delta), body.reason ?? "", req.user!.sub);
   }
 
+  /** 邀请码列表 + 每个码的汇总（后台「邀请统计」上半张表） */
+  @Get("invites/codes")
+  @AdminPerm("users.read")
+  inviteCodes() {
+    return this.admin.listInviteCodes();
+  }
+
+  /** 账号明细（下半张表）：某个邀请码注册的账号，不传 code = 全部账号 */
+  @Get("invites/users")
+  @AdminPerm("users.read")
+  inviteUsers(@Query("code") code?: string) {
+    return this.admin.listInviteUsers(code);
+  }
+
+  @Post("invite-create")
+  @AdminPerm("users.invite")
+  inviteCreate(
+    @Req() req: AuthedRequest,
+    @Body() body: { code?: string; remark?: string },
+  ) {
+    return this.admin.createInviteCode(body ?? {}, req.user!.sub);
+  }
+
+  @Post("invite-update")
+  @AdminPerm("users.invite")
+  inviteUpdate(
+    @Req() req: AuthedRequest,
+    @Body() body: { code?: string; remark?: string; disabled?: boolean },
+  ) {
+    return this.admin.updateInviteCode(body?.code ?? "", body ?? {}, req.user!.sub);
+  }
+
   @Get("rooms")
   @AdminPerm("rooms.read")
   rooms() {

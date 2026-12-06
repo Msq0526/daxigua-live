@@ -17,6 +17,7 @@ import { ErrorCode } from "@starlive/shared";
 import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guards";
 import { assertRateLimit, clientIp } from "../common/rate-limit";
 import { AuthService } from "./auth.service";
+import { pickRegisterInput } from "./register-input";
 
 function setSessionCookie(res: Response, token: string): void {
   res.cookie(config.sessionCookie, token, {
@@ -61,19 +62,16 @@ export class AuthController {
   @Post("register")
   async register(
     @Req() req: Request,
-    @Body() body: {
-      username: string;
-      password: string;
-      email?: string;
-      emailCode?: string;
-    },
+    @Body() body: unknown,
     @Res({ passthrough: true }) res: Response,
   ) {
     await assertRateLimit(`register:${clientIp(req)}`, 5, 300, "注册太频繁，请稍后再试");
-    const created = await this.auth.register(body);
+    // 请求体只取注册用的字段，不能原样透传给服务层（见 pickRegisterInput）
+    const input = pickRegisterInput(body);
+    const created = await this.auth.register(input);
     const { token } = await this.auth.login({
       account: created.username,
-      password: body.password,
+      password: input.password,
     });
     setSessionCookie(res, token);
     return { user: created, token };

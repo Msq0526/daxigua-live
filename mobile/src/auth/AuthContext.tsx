@@ -25,11 +25,13 @@ interface AuthState {
   /** 「服务器设置」保存后调用：重新判断地址，并按新服务器重新校验登录态 */
   recheckServer: () => Promise<void>;
   login: (account: string, password: string) => Promise<void>;
+  /** 注册；inviteCode 选填（注册界面出了邀请码栏才传） */
   register: (
     username: string,
     password: string,
     email?: string,
     emailCode?: string,
+    inviteCode?: string,
   ) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -114,8 +116,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const register = useCallback(
-    async (username: string, password: string, email?: string, emailCode?: string) => {
-      const r = await authApi.register(username, password, email, emailCode);
+    async (username: string, password: string, email?: string, emailCode?: string, inviteCode?: string) => {
+      const r = await authApi.register(username, password, email, emailCode, inviteCode);
       await saveToken(r.token);
       await saveUser(r.user);
       try {

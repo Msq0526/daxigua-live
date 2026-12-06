@@ -55,6 +55,10 @@ describe("audit-labels", () => {
       "触发骤减保护: 是",
       "未移除条数: 80",
     ]);
+    // 邀请码（AdminService 的 createInviteCode / updateInviteCode 写的）
+    expect(auditActionLabel("invite_create")).toBe("新增邀请码");
+    expect(auditActionLabel("invite_update")).toBe("修改邀请码");
+    expect(formatAuditDetail({ code: "PROMO2026", disabled: true })).toEqual(["邀请码: PROMO2026", "已停用: 是"]);
   });
 
   it("未知 action 显示原文（不译不猜）", () => {
@@ -119,6 +123,8 @@ describe("permission-labels", () => {
     expect(permissionLabel("moderation.*")).toBe("内容治理（封禁/禁言）");
     expect(permissionLabel("rooms.ban")).toBe("直播间管理");
     expect(permissionLabel("content.upload")).toBe("内容管理 › 上传视频 / 视频库");
+    expect(permissionLabel("users.invite")).toBe("用户管理 › 邀请码（新建 / 改备注 / 停用）");
+    expect(hasAdminPerm(["users.*"], "users.invite")).toBe(true);
     expect(hasAdminPerm(["content.*"], "content.upload")).toBe(true);
     expect(hasAdminPerm(["content.import"], "content.upload")).toBe(false);
     expect(permissionLabel("unknown.perm")).toBe("unknown.perm");

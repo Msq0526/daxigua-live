@@ -6,6 +6,18 @@ import { genId, writeAdminAuditLog } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
 import { exec, q, q1, tx } from "../common/mysql";
+import {
+  countUsersWithoutInviteCode,
+  createInviteCode as insertInviteCode,
+  getInviteCode,
+  inviteCodeStats,
+  INVITE_CODE_RE,
+  listInviteCodes as listInviteCodeRows,
+  listInviteUsers,
+  normalizeInviteCode,
+  updateInviteCode as updateInviteCodeRow,
+  type InviteCodeRecord,
+} from "../common/invite-store";
 import { getPaymentOrder, getWithdrawal } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
@@ -283,9 +295,10 @@ export class AdminService {
       is_super_admin: number;
       created_at: string | number;
       coins: string | number | null;
+      invite_code: string | null;
     }>(
       `SELECT u.id, u.name, u.username, u.email, u.avatar_url, u.banned, u.muted, u.disabled,
-              u.role_id, u.is_super_admin, u.created_at, w.coins AS coins
+              u.role_id, u.is_super_admin, u.created_at, w.coins AS coins, u.invite_code
        FROM users u
        LEFT JOIN wallets w ON w.user_id = u.id
        ORDER BY u.created_at DESC`,
@@ -302,7 +315,95 @@ export class AdminService {
       isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
       coins: Number(r.coins ?? 0),
       createdAt: Number(r.created_at ?? 0),
+      /** 注册时填的邀请码；没填是空串 */
+      inviteCode: r.invite_code ?? "",
     }));
+  }
+
+  /** 邀请码列表 + 每个码的注册 / 充值 / 消费汇总（GET /api/admin/invites/codes） */
+  async listInviteCodes() {
+    const [codes, stats, uncoded] = await Promise.all([
+      listInviteCodeRows(),
+      inviteCodeStats(),
+      countUsersWithoutInviteCode(),
+    ]);
+    const byCode = new Map(stats.map((s) => [s.code, s]));
+    const num = (v: unknown) => Number(v ?? 0) || 0;
+    return {
+      /** 没填邀请码的账号数 */
+      uncoded,
+      items: codes.map((c) => {
+        const s = byCode.get(c.code);
+        return {
+          ...c,
+          users: num(s?.users),
+          payers: num(s?.payers),
+          paidFen: num(s?.paid_fen),
+          paidCoins: num(s?.paid_coins),
+          spend: num(s?.spend),
+          refund: num(s?.refund),
+          income: num(s?.income),
+          balance: num(s?.balance),
+        };
+      }),
+    };
+  }
+
+  /** 新建邀请码（POST /api/admin/invite-create）：统一存大写；重复的拒掉 */
+  async createInviteCode(
+    input: { code?: unknown; remark?: unknown },
+    adminId: string,
+  ): Promise<InviteCodeRecord> {
+    const code = normalizeInviteCode(input.code);
+    if (!INVITE_CODE_RE.test(code)) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "邀请码需 2–32 位，可用字母、数字、下划线和连字符");
+    }
+    const remark = typeof input.remark === "string" ? input.remark.trim().slice(0, 200) : "";
+    if (await getInviteCode(code)) {
+      throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
+    }
+    let created: InviteCodeRecord;
+    try {
+      created = await insertInviteCode({ code, remark, createdBy: adminId });
+    } catch (e) {
+      // 两个管理员同时建同一个码：数据库主键兜底
+      if ((e as { code?: string }).code === "ER_DUP_ENTRY") {
+        throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
+      }
+      throw e;
+    }
+    await writeAdminAuditLog("invite_create", adminId, { code, remark });
+    return created;
+  }
+
+  /** 改备注 / 停用或启用（POST /api/admin/invite-update）。停用后不能再用来注册，已注册的照常统计 */
+  async updateInviteCode(
+    codeRaw: string,
+    patch: { remark?: unknown; disabled?: unknown },
+    adminId: string,
+  ): Promise<InviteCodeRecord> {
+    const code = normalizeInviteCode(codeRaw);
+    const existing = await getInviteCode(code);
+    if (!existing) {
+      throw new BizException(ErrorCode.NOT_FOUND, "邀请码不存在");
+    }
+    const next: { remark?: string; disabled?: boolean } = {};
+    if (patch.remark !== undefined) {
+      next.remark = typeof patch.remark === "string" ? patch.remark.trim().slice(0, 200) : "";
+    }
+    if (patch.disabled !== undefined) next.disabled = patch.disabled === true;
+    if (Object.keys(next).length === 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "没有要修改的内容");
+    }
+    await updateInviteCodeRow(code, next);
+    await writeAdminAuditLog("invite_update", adminId, { code, ...next });
+    return { ...existing, ...next, updatedAt: Date.now() };
+  }
+
+  /** 账号明细（GET /api/admin/invites/users）：某个邀请码注册的账号，不传 = 全部账号 */
+  async listInviteUsers(code?: string) {
+    const normalized = normalizeInviteCode(code);
+    return listInviteUsers(normalized || undefined);
   }
 
   /**

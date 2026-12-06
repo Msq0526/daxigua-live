@@ -6,6 +6,8 @@ interface Features {
   maintenanceEnabled: boolean;
   maintenanceMessage?: string;
   registrationEnabled: boolean;
+  /** 注册界面出不出「邀请码（选填）」一栏 */
+  inviteCodeEnabled: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;
@@ -916,6 +918,7 @@ export default function AdminSettings() {
               [
                 ["maintenanceEnabled", "维护模式"],
                 ["registrationEnabled", "开放注册"],
+                ["inviteCodeEnabled", "注册可填邀请码"],
                 ["recordingEnabled", "录播"],
                 ["transcodingEnabled", "转码"],
                 ["lotteryEnabled", "抽奖"],

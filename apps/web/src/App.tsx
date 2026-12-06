@@ -34,6 +34,7 @@ const TvChannels = lazy(() => import("./pages/TvChannels"));
 const AdminLayout = lazy(() => import("./pages/admin/AdminLayout"));
 const AdminOverview = lazy(() => import("./pages/admin/AdminOverview"));
 const AdminUsers = lazy(() => import("./pages/admin/AdminUsers"));
+const AdminInvites = lazy(() => import("./pages/admin/AdminInvites"));
 const AdminRooms = lazy(() => import("./pages/admin/AdminRooms"));
 const AdminWithdrawals = lazy(() => import("./pages/admin/AdminWithdrawals"));
 const AdminOrders = lazy(() => import("./pages/admin/AdminOrders"));
@@ -160,6 +161,7 @@ function Shell() {
           <Route path="/admin" element={<AdminLayout />}>
             <Route index element={<AdminOverview />} />
             <Route path="users" element={<AdminUsers />} />
+            <Route path="invites" element={<AdminInvites />} />
             <Route path="rooms" element={<AdminRooms />} />
             <Route path="withdrawals" element={<AdminWithdrawals />} />
             <Route path="orders" element={<AdminOrders />} />

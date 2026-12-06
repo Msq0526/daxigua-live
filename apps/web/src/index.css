@@ -3302,6 +3302,23 @@ code {
   min-width: 640px;
 }
 
+/* 可排序的表头（后台「邀请统计」）：看着还是表头文字，点一下切换升降序 */
+.th-sort {
+  border: 0;
+  background: none;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.th-sort:hover,
+.th-sort.active {
+  color: var(--accent);
+}
+
 /* 抽奖卡片 */
 .lottery-card {
   background: linear-gradient(135deg, rgba(255, 94, 58, 0.09), rgba(255, 196, 0, 0.05));

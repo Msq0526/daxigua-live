@@ -59,6 +59,7 @@ export class SeedService implements OnApplicationBootstrap {
     const features = await r.hgetall(Keys.systemFeatures);
     const defaults: Record<string, string> = {
       maintenanceEnabled: "false",
+      inviteCodeEnabled: "true",
       recordingEnabled: "false",
       transcodingEnabled: "false",
       lotteryEnabled: "true",

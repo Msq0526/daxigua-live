@@ -10,6 +10,7 @@ const DEFAULT_FEATURES: SystemFeatures = {
   registrationEnabled: true,
   // 这一项不取 Redis：实际值见 getFeatures（只认 .env）
   emailVerifyRequired: true,
+  inviteCodeEnabled: true,
   recordingEnabled: false,
   transcodingEnabled: false,
   lotteryEnabled: true,
@@ -33,6 +34,7 @@ export class SystemService {
       // 注册要不要邮箱验证码只认 .env 的 EMAIL_VERIFY_REQUIRED（部署方决定，后台的功能开关改不了它）；
       // 公开给网页 / App：关着时注册界面不出邮箱和验证码栏
       emailVerifyRequired: config.emailVerifyRequired,
+      inviteCodeEnabled: toBool(raw.inviteCodeEnabled, DEFAULT_FEATURES.inviteCodeEnabled),
       recordingEnabled: toBool(raw.recordingEnabled, DEFAULT_FEATURES.recordingEnabled),
       transcodingEnabled: toBool(raw.transcodingEnabled, DEFAULT_FEATURES.transcodingEnabled),
       lotteryEnabled: toBool(raw.lotteryEnabled, DEFAULT_FEATURES.lotteryEnabled),

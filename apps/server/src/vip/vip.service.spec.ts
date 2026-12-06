@@ -416,14 +416,16 @@ describe("VipService.heartbeat", () => {
     expect(redisMock.expire).toHaveBeenCalledWith("paid:u_1:room_1", 7200);
   });
 
-  it("付费房满 60 秒：观众→房主 room_fee 结算一次，计数减 60", async () => {
+  it("付费房满 60 秒：观众→房主 room_fee 结算一次，计数回到 0（本次心跳的 10 秒算进下一个周期）", async () => {
     roomStore.getRoom.mockResolvedValue({
       id: "room_1",
       ownerId: "u_owner",
       isPaid: true,
       pricePerMinCoins: 3,
     });
-    redisMock.incrby.mockResolvedValueOnce(60); // 恰好满一分钟
+    // 用一个真的会累加的计数器：已经看了 50 秒，这次心跳 +10 正好满一分钟
+    let counter = 50;
+    redisMock.incrby.mockImplementation(async (_key: string, n: number) => String((counter += n)));
     const res = await svc().heartbeat("room_1", "u_1");
 
     expect(res).toEqual(WITH_SID("paid"));
@@ -439,8 +441,25 @@ describe("VipService.heartbeat", () => {
     ]);
     const incrCalls = redisMock.incrby.mock.calls;
     expect(incrCalls).toContainEqual(["paid:u_1:room_1", 10]);
-    expect(incrCalls).toContainEqual(["paid:u_1:room_1", -10]); // 先回退本 tick
-    expect(incrCalls).toContainEqual(["paid:u_1:room_1", -60]); // 再减整周期
+    expect(incrCalls).toContainEqual(["paid:u_1:room_1", -60]);
+    // 以前是「先回退 10 秒、再减 60」，结算后计数落在 -10 → 观众每 70 秒才扣一次钱
+    expect(incrCalls).not.toContainEqual(["paid:u_1:room_1", -10]);
+    expect(counter).toBe(0);
+  });
+
+  it("付费房满 60 秒连续两轮：每 6 次心跳扣一次，不会越扣越慢", async () => {
+    roomStore.getRoom.mockResolvedValue({
+      id: "room_1",
+      ownerId: "u_owner",
+      isPaid: true,
+      pricePerMinCoins: 3,
+    });
+    let counter = 0;
+    redisMock.incrby.mockImplementation(async (_key: string, n: number) => String((counter += n)));
+    // 一共 13 次心跳 = 130 秒：第 6 次、第 12 次各扣一次；剩下的 10 秒留在计数里
+    for (let i = 0; i < 13; i++) await svc().heartbeat("room_1", "u_1");
+    expect(wallet.transferCoins).toHaveBeenCalledTimes(2);
+    expect(counter).toBe(10);
   });
 
   it("付费房余额不足 → 402 insufficient_balance，计数保留待重试", async () => {
@@ -461,10 +480,24 @@ describe("VipService.heartbeat", () => {
     expect(httpBody(e)).toEqual({ code: 402, data: { ok: false, reason: "insufficient_balance" } });
     // 余额不足：凭据被吊销，流随后中断
     expect(play.revoke).toHaveBeenCalledWith("sid_paid");
-    // 回退了本 tick（-10），但没有减整周期（-60）
+    // 回退了本 tick（-10），但没有减整周期（-60）：下个心跳满 60 再试
     const incrCalls = redisMock.incrby.mock.calls;
     expect(incrCalls).toContainEqual(["paid:u_1:room_1", -10]);
     expect(incrCalls).not.toContainEqual(["paid:u_1:room_1", -60]);
+  });
+
+  it("付费房扣费时数据库出错 → 原样上抛（500），同样回退本次心跳，下个心跳重试", async () => {
+    roomStore.getRoom.mockResolvedValue({
+      id: "room_1",
+      ownerId: "u_owner",
+      isPaid: true,
+      pricePerMinCoins: 1,
+    });
+    redisMock.incrby.mockResolvedValueOnce(60);
+    wallet.transferCoins.mockRejectedValueOnce(Object.assign(new Error("db down"), { code: "ER_BAD_FIELD_ERROR" }));
+    await expect(svc().heartbeat("room_1", "u_1")).rejects.toThrow("db down");
+    expect(redisMock.incrby.mock.calls).toContainEqual(["paid:u_1:room_1", -10]);
+    expect(redisMock.incrby.mock.calls).not.toContainEqual(["paid:u_1:room_1", -60]);
   });
 
   it("VIP 不豁免付费房：付费房内 VIP 仍走计费", async () => {

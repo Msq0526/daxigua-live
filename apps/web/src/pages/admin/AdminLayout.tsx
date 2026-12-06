@@ -9,6 +9,7 @@ import { hasAdminPerm } from "./permission-labels";
 const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }> = [
   { to: "/admin", label: "📊 概览", end: true, perms: ["stats.read"] },
   { to: "/admin/users", label: "👤 用户管理", perms: ["users.read"] },
+  { to: "/admin/invites", label: "🎟️ 邀请统计", perms: ["users.read", "users.invite"] },
   { to: "/admin/rooms", label: "📺 房间管理", perms: ["rooms.read"] },
   { to: "/admin/withdrawals", label: "💸 提现管理", perms: ["withdrawals.read"] },
   { to: "/admin/orders", label: "🧾 订单管理", perms: ["orders.read"] },

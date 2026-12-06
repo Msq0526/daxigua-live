@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { get, post } from "../lib/api";
 
 export default function Register() {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const [search] = useSearchParams();
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -18,14 +19,19 @@ export default function Register() {
   // 注册要不要邮箱验证码：跟服务器的配置（.env 的 EMAIL_VERIFY_REQUIRED）走。关着时不出邮箱和验证码栏，
   // 只要用户名和密码。拿不到配置 / 老版本服务器不下发这一项 → 按要验证处理
   const [needVerify, setNeedVerify] = useState(true);
+  // 邀请码一栏（选填）：后台的功能开关管；老版本服务器不下发这一项 → 不出这一栏（它也记不了邀请码）。
+  // 从邀请链接进来（/register?invite=码）时先填好
+  const [inviteOn, setInviteOn] = useState(false);
+  const [inviteCode, setInviteCode] = useState(() => search.get("invite")?.trim().slice(0, 32) ?? "");
   const [countdown, setCountdown] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    get<{ registrationEnabled: boolean; emailVerifyRequired?: boolean }>("/system/features")
+    get<{ registrationEnabled: boolean; emailVerifyRequired?: boolean; inviteCodeEnabled?: boolean }>("/system/features")
       .then((f) => {
         setRegOpen(f.registrationEnabled !== false);
         setNeedVerify(f.emailVerifyRequired !== false);
+        setInviteOn(f.inviteCodeEnabled === true);
       })
       .catch(() => undefined);
   }, []);
@@ -83,8 +89,14 @@ export default function Register() {
     setBusy(true);
     setError("");
     try {
-      // 不需要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）
-      await register(username, password, needVerify ? email.trim() : undefined, needVerify ? code.trim() : undefined);
+      // 不需要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）；邀请码一栏没开时也不传
+      await register(
+        username,
+        password,
+        needVerify ? email.trim() : undefined,
+        needVerify ? code.trim() : undefined,
+        inviteOn ? inviteCode.trim() : undefined,
+      );
       navigate("/");
     } catch (err) {
       setError((err as Error).message);
@@ -186,6 +198,22 @@ export default function Register() {
               required
             />
           </div>
+          {inviteOn && (
+            <div className="field">
+              <label>邀请码（选填）</label>
+              <input
+                className="input"
+                name="inviteCode"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={32}
+                placeholder="有邀请码就填，没有可以留空"
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                data-testid="register-invite"
+              />
+            </div>
+          )}
           <button className="btn btn-primary" style={{ width: "100%" }} disabled={busy}>
             {busy ? "注册中…" : "注册"}
           </button>

@@ -36,9 +36,10 @@ Currency economy · Paid mic · VIP membership · Recharge levels · Email-verif
 ### 账号与治理
 | 功能 | 说明 |
 |---|---|
-| 注册 | **邮箱验证码必验**（防烂注册）：hash 存储、错 5 次作废、60s 限发、IP 限流；SMTP 可配 |
+| 注册 | **邮箱验证码必验**（防烂注册）：hash 存储、错 5 次作废、60s 限发、IP 限流；SMTP 可配；部署方可关成「只要用户名和密码」 |
+| 邀请码 | 注册时可选填邀请码（后台生成、可停用，填了必须有效）；后台「邀请统计」按邀请码看注册账号的充值 / 消费 / 收入明细，可筛选、排序、导出 CSV |
 | 开播权限 | **管理员审批制**：申请 → 审批 → 发权限，未审批不能开播（Web/App 双端一致） |
-| 管理后台 | 11 个管理页：用户/权限 RBAC/开播审批/订单/提现/房间/录播/审计/公告/收款码/系统设置 |
+| 管理后台 | 12 个管理页：用户/邀请统计/权限 RBAC/开播审批/订单/提现/房间/录播/审计/公告/收款码/系统设置 |
 | 收款码管理 | 后台上传多张收款码、健康检查、故障自动切换 |
 | 分区 / 排行 / 搜索 | 娱乐直播 / 免费直播两分区（config 驱动）、三榜排行（房间/用户/VIP）、实时搜索 |
 
@@ -112,7 +113,7 @@ bash mobile/scripts/build-apk.sh                                          # Linu
 powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windows PowerShell
 ```
 
-版本号取 `mobile/app.json` 的 `version`（当前 **1.5.1**）。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
+版本号取 `mobile/app.json` 的 `version`（当前 **1.5.2**）。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
 
 ### 服务器一键部署 · Docker（推荐，换机器最省事）
 

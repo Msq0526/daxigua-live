@@ -310,11 +310,11 @@ export class VipService {
       return { ok: true, mode: "paid" };
     }
 
-    // 先回退本 tick 的 10 秒：结算成功再减整周期，失败则下个心跳重试（不丢不重）
-    await redis().incrby(key, -HEARTBEAT_SECONDS);
     try {
-        await transferCoins(userId, ownerId, pricePerMin, "room_fee", "room_fee", roomId);
+      await transferCoins(userId, ownerId, pricePerMin, "room_fee", "room_fee", roomId);
     } catch (e) {
+      // 没扣成（余额不足 / 数据库出错）：回退本次心跳的 10 秒，下个心跳再试，本周期的计数还在
+      await redis().incrby(key, -HEARTBEAT_SECONDS);
       const code = (e as Error & { code?: string }).code;
       if (code === "INSUFFICIENT_BALANCE") {
         paymentRequired("insufficient_balance");
@@ -322,6 +322,8 @@ export class VipService {
       // 其他错误上抛 → 500（本周期计数仍在，稍后重试结算）
       throw e;
     }
+    // 扣成了：从「含本次心跳」的计数里减掉一个周期，本次心跳的 10 秒算进下一个周期，计数正好回到 0。
+    // 不能先回退 10 秒再减 60：那样每次结算后计数落在 -10，观众实际每 70 秒才扣一次钱
     await redis().incrby(key, -PAID_BILLING_CYCLE);
     return { ok: true, mode: "paid" };
   }

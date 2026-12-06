@@ -42,6 +42,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   user_banned_false: "解封用户",
   user_muted_true: "禁言用户",
   user_muted_false: "解除禁言",
+  invite_create: "新增邀请码",
+  invite_update: "修改邀请码",
 
   // 订单与提现
   admin_order_complete: "充值订单入账",
@@ -150,6 +152,10 @@ const FIELD_LABELS: Record<string, string> = {
   removalHeld: "触发骤减保护",
   heldCount: "未移除条数",
   linkFailed: "订阅链接失败数",
+  // 邀请码
+  code: "邀请码",
+  remark: "备注",
+  disabled: "已停用",
 };
 
 /** 布尔/枚举值中文化 */
