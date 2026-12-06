@@ -113,6 +113,17 @@ async function settle(ms = 600) {
   await new Promise((r) => setTimeout(r, ms + 20));
 }
 
+/**
+ * 等后台的遍历 / 批量导入跑完再断言。以前是固定等 0.7～0.9 秒，机器忙的时候（比如同时开着 Docker）
+ * 任务还没跑完就断言，会偶发失败；现在轮询到状态离开 running 为止（上限 8 秒）。
+ */
+async function waitFinished(svc: ExternalService, taskId: string) {
+  for (let i = 0; i < 80; i++) {
+    if (svc.getAutoImportStatus(taskId)?.state !== "running") return;
+    await settle(80);
+  }
+}
+
 describe("ExternalService 多平台一键遍历", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -141,7 +152,7 @@ describe("ExternalService 多平台一键遍历", () => {
     };
     const createSpy = vi.spyOn(svc, "create").mockResolvedValue(created);
     const { taskId } = svc.startAutoImport("huya", "u_admin", {});
-    await settle(700);
+    await waitFinished(svc, taskId);
     const p = svc.getAutoImportStatus(taskId)!;
     expect(p.state).toBe("done");
     expect(p.platform).toBe("huya");
@@ -173,7 +184,7 @@ describe("ExternalService 多平台一键遍历", () => {
     const svc = makeService();
     const createSpy = vi.spyOn(svc, "create");
     const { taskId } = svc.startAutoImport("huya", "u_admin", {});
-    await settle(700);
+    await waitFinished(svc, taskId);
     const p = svc.getAutoImportStatus(taskId)!;
     expect(p.skipped).toBe(1);
     expect(p.added).toBe(0);
@@ -186,7 +197,7 @@ describe("ExternalService 多平台一键遍历", () => {
     );
     const svc = makeService();
     const { taskId } = svc.startAutoImport("douyin", "u_admin", {});
-    await settle(100);
+    await waitFinished(svc, taskId);
     const p = svc.getAutoImportStatus(taskId)!;
     expect(p.state).toBe("error");
     expect(p.error).toContain("抖音无公开列表接口");
@@ -212,7 +223,7 @@ describe("ExternalService 多平台一键遍历", () => {
       "https://live.douyin.com/111",
       "https://live.douyin.com/222",
     ]);
-    await settle(900);
+    await waitFinished(svc, taskId);
     const p = svc.getAutoImportStatus(taskId)!;
     expect(p.state).toBe("done");
     expect(p.platform).toBe("douyin");
