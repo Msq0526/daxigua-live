@@ -5,6 +5,7 @@
 #   bash deploy.sh docker --domain live.example.com,backup.example.com --email you@example.com
 #   bash deploy.sh docker --domain live.example.com --nav-domain nav.example.com   # 另配一个域名导航页（见 --nav-domain）
 #   bash deploy.sh docker                          # 不带域名：纯 HTTP，先跑起来
+#   bash deploy.sh docker --domain a.com --data-dir /data/daxigua   # 数据全部放到数据盘（见 --data-dir）
 #
 # 自动完成：
 #   1. 检查 Docker 与 compose
@@ -22,6 +23,10 @@
 # 数据都在数据卷里（docker volume ls 里 daxigua-live_*），不会丢。
 #
 # 可选参数：
+#   --data-dir 目录    数据盘：数据库、录像、视频、上传的文件、安装包、封面、同步机器人数据、构建缓存
+#                      全部放到这个目录下（以后新生成的也在那里），系统盘上只留镜像本身。
+#                      已经部署过的：第一次带上它时，脚本会先停服务，把系统盘上原有的数据复制过去、
+#                      核对无误后再用新位置启动；任何一步不对都停在原地，原数据不动。
 #   --nav-domain 域名  域名导航页：用这个域名打开首页时，先显示「首用 / 备用 / 收藏域名」导航页
 #                      （60 秒无操作自动进首用域名），其余域名照常直接进业务；备用 / 收藏域名在后台维护
 #   --with-sync      同时启用聚合站同步机器人（COMPOSE_PROFILES 加 sync）
@@ -34,6 +39,7 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_DIR"
 
 DOMAINS=""; NAV_DOMAINS=""; NAV_GIVEN=0; EMAIL=""; WITH_SYNC=0; DO_APK=1; TLS_INTERNAL=""
+DATA_DIR=""; DATA_DIR_GIVEN=0; DATA_OLD_VOLUMES=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     docker)              shift ;; # 由根目录 deploy.sh 转发进来时带的子命令
@@ -44,6 +50,7 @@ while [ "$#" -gt 0 ]; do
     --with-sync)         WITH_SYNC=1; shift ;;
     --no-apk)            DO_APK=0; shift ;;
     --tls-internal)      TLS_INTERNAL=1; shift ;;
+    --data-dir)          DATA_DIR="${2:-}"; DATA_DIR_GIVEN=1; shift 2 ;;
     -y|--yes)            shift ;;
     -h|--help)           sed -n '2,/^# ====/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：$1（--help 查看用法）" >&2; exit 2 ;;
@@ -54,7 +61,8 @@ fail() { echo "❌ $*" >&2; exit 1; }
 rand_hex() { # rand_hex 字节数：不依赖 openssl（Docker 主机不一定装了）
   od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'
 }
-env_of() { grep -E "^$1=" .env 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r'; }
+# .env 里没有这一项时回空串（grep 找不到会返回非零，脚本开着 set -e，不兜住的话升级上来的旧 .env 缺哪一项就无声退出）
+env_of() { { grep -E "^$1=" .env 2>/dev/null || true; } | tail -n1 | cut -d= -f2- | tr -d '\r'; }
 set_env() { # set_env KEY VALUE：.env 里有这一项就改，没有就追加（值按字面量写入）
   K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
     { if (index($0, k "=") == 1) { print k "=" v; done = 1 } else print }
@@ -122,7 +130,10 @@ export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-daxigua-live}"
 echo "── 2. 配置（.env）──────────────────────────"
 PUB_IP="$(public_ip)"
 LAN_IP="$(lan_ip)"
+# .env 是这一次刚生成的 = 全新安装（数据库密码等密钥都是新的），后面「搬旧数据」那一步据此决定搬不搬
+FRESH_ENV=0
 if [ ! -f .env ]; then
+  FRESH_ENV=1
   # 对外端口：首次生成时取环境变量里的值（没有就用默认），之后以 .env 为准
   RTMP_LINE="# RTMP_PORT=1935"; [ -n "${RTMP_PORT:-}" ] && RTMP_LINE="RTMP_PORT=${RTMP_PORT}"
   WRTC_LINE="# WEBRTC_PORT=8189"; [ -n "${WEBRTC_PORT:-}" ] && WRTC_LINE="WEBRTC_PORT=${WEBRTC_PORT}"
@@ -176,6 +187,22 @@ APT_MIRROR=
 # 构建 App 安装包（APK）时全程走国内镜像（Gradle 发行包 / Maven 依赖 / npm）。留空 = 官方源；
 # 部署脚本遇到「下载 Gradle / 依赖失败」会自动用镜像重试一次，重试成功的话建议在这里写上 1
 # APK_MIRROR=1
+
+# ── 数据盘（可选，由 deploy.sh docker --data-dir 写入；不用手改）──
+# 服务器有单独的数据盘时：bash deploy.sh docker --data-dir /数据盘/某个目录
+# 之后数据库 / 录像 / 视频 / 上传 / 安装包 / 封面 / 同步机器人数据 / 构建缓存都在那个目录下。
+# 下面 VOL_xxx 留空 = 用 Docker 数据卷（默认）。
+DATA_DIR=
+VOL_MYSQL=
+VOL_REDIS=
+VOL_UPLOADS=
+VOL_RECORDINGS=
+VOL_VIDEOS=
+VOL_DOWNLOADS=
+VOL_CADDY_DATA=
+VOL_CADDY_CONFIG=
+VOL_SYNC=
+VOL_GRADLE=
 
 # ── 可选 ───────────────────────────────────────
 # 同步机器人配置
@@ -290,6 +317,146 @@ fi
 set_env COMPOSE_PROFILES "$PROFILES"
 echo "   域名：${DOMAINS:-（未配置，纯 HTTP）}   导航页：${NAV_DOMAINS:-无}   可选组件：${PROFILES:-无}"
 
+echo "── 2b. 数据放哪 ────────────────────────────"
+if [ "$DATA_DIR_GIVEN" = "1" ]; then
+  case "$DATA_DIR" in
+    /*) ;;
+    *) fail "--data-dir 要填绝对路径（以 / 开头），例如  --data-dir /data/daxigua" ;;
+  esac
+  while [ "${DATA_DIR%/}" != "$DATA_DIR" ] && [ "$DATA_DIR" != "/" ]; do DATA_DIR="${DATA_DIR%/}"; done
+  [ "$DATA_DIR" != "/" ] || fail "--data-dir 不能直接用根目录，换一个专门放数据的目录"
+  case "$DATA_DIR" in
+    *[!a-zA-Z0-9_./-]*) fail "--data-dir 的路径里只能有字母、数字和 / _ . -（不能有空格和特殊字符）：$DATA_DIR" ;;
+  esac
+  mkdir -p "$DATA_DIR" 2>/dev/null || fail "建不了目录 $DATA_DIR（权限不够：用 sudo 执行，或者换一个你有写权限的目录）"
+  set_env DATA_DIR "$DATA_DIR"
+  echo "   数据盘：$DATA_DIR"
+else
+  DATA_DIR="$(env_of DATA_DIR)"
+  # 旧版本的 .env 里没有这一项：补上空的一行，和首次生成的 .env 保持一致
+  set_env DATA_DIR "$DATA_DIR"
+  [ -z "$DATA_DIR" ] || echo "   数据盘：$DATA_DIR（沿用 .env 里的设置）"
+fi
+if [ -n "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]; then
+  fail ".env 里的数据盘目录 $DATA_DIR 不存在：磁盘没挂上？挂好再执行；或者把 .env 里的 DATA_DIR 清空，改回用数据卷"
+fi
+
+# 每一项数据：数据卷名  数据盘上的子目录  .env 里的变量名（一行一项）。
+# VOL_xxx 留空 = 用 Docker 数据卷；填了路径 = 直接放在数据盘的目录里（docker-compose.yml 按 VOL_xxx 挂载）
+DATA_ITEMS="mysql_data mysql VOL_MYSQL
+redis_data redis VOL_REDIS
+uploads uploads VOL_UPLOADS
+recordings recordings VOL_RECORDINGS
+videos videos VOL_VIDEOS
+downloads downloads VOL_DOWNLOADS
+caddy_data caddy/data VOL_CADDY_DATA
+caddy_config caddy/config VOL_CADDY_CONFIG
+sync_data sync VOL_SYNC
+gradle_cache gradle VOL_GRADLE"
+
+while read -r vol sub var; do
+  [ -n "$vol" ] || continue
+  if [ -n "$DATA_DIR" ]; then
+    mkdir -p "$DATA_DIR/$sub" 2>/dev/null || fail "建不了目录 $DATA_DIR/$sub"
+    set_env "$var" "$DATA_DIR/$sub"
+  else
+    set_env "$var" ""
+  fi
+done <<DATA_ITEMS_EOF
+$DATA_ITEMS
+DATA_ITEMS_EOF
+
+if [ -n "$DATA_DIR" ]; then
+  # 应用 / 同步机器人容器里用的是 uid 1000（node）：它们要写的目录得归它。
+  # 数据库 / Redis 的容器启动时会自己改属主，证书那个容器本来就用 root，都不用管
+  chown_failed=0
+  for sub in uploads recordings videos downloads sync; do
+    chown -R 1000:1000 "$DATA_DIR/$sub" 2>/dev/null || chown_failed=1
+  done
+  if [ "$chown_failed" = "1" ]; then
+    echo "   ⚠️ 改不了这些目录的属主（当前不是 root）：应用可能写不进去。执行一次  sudo chown -R 1000:1000 $DATA_DIR  再重新部署"
+  fi
+else
+  echo "   数据位置：Docker 数据卷（默认）。服务器有数据盘的话用  --data-dir /数据盘/某个目录"
+fi
+
+# ── 把系统盘上原有的数据搬到数据盘（只在第一次带 --data-dir 时需要）──
+# 条件：数据卷里有东西，并且数据盘上对应的目录还是空的。
+# 只复制、不删除：原数据卷留着，等确认新位置一切正常后再手动删（脚本最后会给出命令）。
+migrate_to_data_dir() {
+  local project vol sub var src dst helper to_move="" moved=0 item touched="" copy_out copy_rc=0 copy_ok=0
+  project="${COMPOSE_PROJECT_NAME:-daxigua-live}"
+  helper="daxigua-live-app:local"
+  docker image inspect "$helper" >/dev/null 2>&1 || helper="alpine"
+  local copy_script="$PROJECT_DIR/apps/server/scripts/data-copy-check.sh"
+  while read -r vol sub var; do
+    [ -n "$vol" ] || continue
+    src="${project}_${vol}"; dst="$DATA_DIR/$sub"
+    docker volume inspect "$src" >/dev/null 2>&1 || continue # 没有这个数据卷（没用过的组件）
+    [ -z "$(ls -A "$dst" 2>/dev/null)" ] || continue          # 数据盘上已经有东西了：不覆盖
+    # 数据卷是空的就没什么可搬
+    if [ -z "$(docker run --rm -v "$src":/from:ro --entrypoint sh "$helper" -c 'ls -A /from 2>/dev/null | head -n 1' 2>/dev/null)" ]; then
+      continue
+    fi
+    to_move="${to_move:+$to_move }$src|$dst"
+  done <<DATA_ITEMS_EOF
+$DATA_ITEMS
+DATA_ITEMS_EOF
+  if [ -z "$to_move" ]; then
+    echo "   系统盘上没有要搬的数据（全新部署，或者之前已经搬过了）"
+    return 0
+  fi
+  if [ "$FRESH_ENV" = "1" ]; then
+    # 全新安装的 .env 是刚生成的：旧数据卷里的数据库用的是上一套密码，搬过来站点起不来，所以不搬
+    OLD_VOLS=""
+    for item in $to_move; do OLD_VOLS="$OLD_VOLS ${item%%|*}"; done
+    echo "   系统盘上有上一次安装留下的数据卷（${OLD_VOLS# }）。这次是全新安装（.env 是刚生成的，密码都是新的），不搬它们。"
+    echo "   确认不要旧数据了，删掉腾出系统盘：  docker volume rm${OLD_VOLS}"
+    return 0
+  fi
+  echo "   系统盘上有原来的数据：先停服务 → 搬过去 → 核对 → 再启动（这期间站点打不开）…"
+  dc down >/dev/null 2>&1 || dc down
+  for item in $to_move; do
+    src="${item%%|*}"; dst="${item##*|}"
+    # 这些目录搬之前都是空的：万一后面出错，把搬了一半的内容清掉、.env 改回去，下次再来还是干净的开始
+    touched="${touched:+$touched }$dst"
+    echo "   搬 $src → $dst"
+    # 搬运脚本从标准输入交给一次性容器，不挂载文件：挂单个文件时只要路径对不上，Docker 会悄悄塞一个空目录进来，
+    # sh 读到空内容照样「成功退出」，看着像搬完了、其实一个文件都没搬。所以只认脚本最后打出来的那一行 COPY-OK。
+    copy_out="$(docker run --rm -i --user 0 \
+        -v "$src":/from:ro -v "$dst":/to \
+        --entrypoint sh "$helper" -s < "$copy_script" 2>&1)" && copy_rc=0 || copy_rc=$?
+    # 成功标记只在搬运脚本真的跑到最后一行时才会打出来
+    printf '%s\n' "$copy_out" | grep '^COPY-OK ' >/dev/null && copy_ok=1 || copy_ok=0
+    if [ "$copy_rc" -ne 0 ] || [ "$copy_ok" -ne 1 ]; then
+      # 搬运脚本的输出原样转出来（没有输出时 grep 会返回非零，后面还接着 set -e，所以兜一下）
+      printf '%s\n' "$copy_out" | grep -v '^$' | sed 's/^/   /' >&2 || true
+      echo "" >&2
+      if [ "$copy_ok" -eq 1 ]; then
+        echo "❌ 搬 $src：数据已经复制过去并核对一致，但搬运命令没有正常结束（退出码 $copy_rc）。" >&2
+      elif [ -z "$(printf '%s\n' "$copy_out" | grep -v '^$')" ]; then
+        echo "❌ 搬 $src：搬运脚本没有任何输出（没看到成功标记 COPY-OK），按失败处理。" >&2
+      else
+        echo "❌ 搬 $src 失败，或者搬过去以后核对不上（文件个数 / 总大小不一致）。" >&2
+      fi
+      echo "   系统盘上的原数据一点没动：这次搬过来的半成品已经清掉，.env 也改回用数据卷了。" >&2
+      echo "   （先看看数据盘剩多少空间：df -h $DATA_DIR；解决后重新带 --data-dir 执行）" >&2
+      echo "   服务现在是停着的：重新执行部署脚本就会启动（不带 --data-dir 就还用原来的数据卷）。" >&2
+      # 清半成品 / 改 .env 每一步都不能因为出错半途停下：停下了 .env 就停在「指向数据盘」的状态
+      for d in $touched; do rm -rf "${d:?}" 2>/dev/null || true; mkdir -p "$d" 2>/dev/null || true; done
+      set_env DATA_DIR ""
+      while read -r vol sub var; do [ -n "$vol" ] && set_env "$var" ""; done <<DATA_ITEMS_EOF
+$DATA_ITEMS
+DATA_ITEMS_EOF
+      exit 1
+    fi
+    moved=$((moved + 1))
+  done
+  echo "   已搬 $moved 项，核对一致。"
+  DATA_OLD_VOLUMES="$to_move"
+}
+if [ -n "$DATA_DIR" ]; then migrate_to_data_dir; fi
+
 echo "── 3. 构建镜像并启动 ────────────────────────"
 echo "   首次要构建应用镜像（装依赖 + 编译），约 3~8 分钟…"
 # 构建的完整输出留一份：判断失败原因要用到，排障时也能回头看
@@ -394,6 +561,12 @@ if [ "$DO_APK" = "1" ]; then
 else
   echo "   跳过（--no-apk）"
 fi
+# 悬空的旧镜像（升级后留下的 <none>）顺手清掉；构建缓存只在真的编过安装包之后才清——
+# 编安装包的缓存有好几个 GB，留在系统盘上白占；不带 --no-apk 的升级不产生它，清了只会让下次重建更慢
+docker image prune -f >/dev/null 2>&1 || true
+if [ "$DO_APK" = "1" ] && docker builder prune -f >/dev/null 2>&1; then
+  echo "   已清理构建缓存（给系统盘腾地方）"
+fi
 
 echo "── 6. 完成 ──────────────────────────────────"
 # 站点地址以 .env 里生效的为准（探测不到公网 IP 时那里可能是手填的域名 / 内网地址）
@@ -414,18 +587,32 @@ case "$(env_of EMAIL_VERIFY_REQUIRED)" in
     fi
     ;;
 esac
+DATA_LINE=""
+if [ -n "$DATA_DIR" ]; then
+  DATA_LINE=$'\n  数据盘： '"$DATA_DIR"$'   （数据库 / 录像 / 视频 / 上传的文件 / 安装包 / 封面都在这里）'
+  if [ -n "${DATA_OLD_VOLUMES:-}" ]; then
+    OLD_VOLS=""
+    for item in $DATA_OLD_VOLUMES; do OLD_VOLS="$OLD_VOLS ${item%%|*}"; done
+    DATA_LINE+=$'\n  旧数据： 系统盘上原来的数据卷还留着（'"$OLD_VOLS"$' ）'
+    DATA_LINE+=$'\n           确认新位置一切正常后，删掉它们腾出系统盘空间：  docker volume rm'"$OLD_VOLS"
+  fi
+fi
 NAV_LINE=""
 if [ -n "$NAV_DOMAINS" ]; then
   NAV_LINE=$'\n  导航页： '"https://${NAV_DOMAINS%%,*}${HTTPS_SUFFIX}"$'   （打开先显示域名导航；备用 / 收藏域名在后台「站点与 OAuth 登录」维护）'
+fi
+DATA_NOTE="数据在数据卷里，不会丢"
+if [ -n "$DATA_DIR" ]; then
+  DATA_NOTE="数据在数据盘上，不会丢（地址见上面「数据盘」一行）"
 fi
 dc ps
 cat <<EOF
 
 ✅ 部署完成
-  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${REG_HINT}
+  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${DATA_LINE}${REG_HINT}
   源目录： ${PROJECT_DIR}/sources   （把源文件放进去，平台自动识别、拉取、探活并定时同步；说明见 sources/README.md）
   状态：   docker compose ps
   日志：   docker compose logs -f app
-  升级：   git pull && bash deploy.sh docker      （数据在数据卷里，不会丢）
+  升级：   git pull && bash deploy.sh docker      （${DATA_NOTE}）
   备份：   见 docs/部署指南.md「Docker 部署 → 备份与恢复」
 EOF

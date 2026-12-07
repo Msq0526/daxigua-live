@@ -21,10 +21,15 @@
 #   实测会把流服务器留在 exited 状态。放在一个容器里，怎么重启都是一起起来。
 #
 # 数据都在数据卷里（项目名固定为 daxigua-live，换目录也不会丢）：
-#   mysql_data  redis_data  uploads（收款码）  recordings（录播）  downloads（APK）
+#   mysql_data  redis_data  uploads（收款码）  recordings（录播，封面在它的 thumbnails/ 下）  downloads（APK）
 #   videos（后台上传的视频，体量大、不在每日备份里）  caddy_data（证书）  sync_data（浏览器登录态）
 #   gradle_cache（APK 构建缓存）
 # 容器随时可以删除重建；只有 `docker compose down -v` 才会删数据卷。
+#
+# 数据盘：服务器有单独的数据盘时，用  bash deploy.sh docker --data-dir /数据盘/某个目录  部署，
+# 上面这些数据就全部改成放在这个目录的子目录里（.env 里写的是 VOL_xxx=/数据盘/.../xxx），
+# 以后新生成的也都在那里；系统盘上只剩镜像。不设 VOL_xxx（默认）就是上面的数据卷。
+# 第一回带 --data-dir 部署时，部署脚本会把数据卷里已有的数据复制过去、核对无误后才改用新位置。
 #
 # 不在数据卷里、但同样要跟着走的本机文件：
 #   .env（密钥与配置）  sources/（你放进去的源文件：平台定时读取并同步，目录本身随项目目录走）
@@ -109,12 +114,12 @@ services:
       # ICE 的 UDP 监听端口与对外端口号保持一致（候选地址里写的是容器内的监听端口）
       MTX_WEBRTCLOCALUDPADDRESS: ":${WEBRTC_PORT:-8189}"
     volumes:
-      - uploads:/app/apps/server/uploads
-      - recordings:/app/recordings
+      - ${VOL_UPLOADS:-uploads}:/app/apps/server/uploads
+      - ${VOL_RECORDINGS:-recordings}:/app/recordings
       # 后台上传的视频（原文件 / 成品 / 封面）
-      - videos:/app/videos
+      - ${VOL_VIDEOS:-videos}:/app/videos
       # /app 下载页提供的 APK（前端产物目录；构建新 APK 后无需重建镜像）
-      - downloads:/app/apps/web/dist/downloads
+      - ${VOL_DOWNLOADS:-downloads}:/app/apps/web/dist/downloads
       # 源目录自动同步：把源文件放进项目的 sources/ 目录，平台自己识别、拉取、探活并定时同步（只读挂载）
       - ./sources:/app/sources:ro
     ports:
@@ -149,7 +154,7 @@ services:
       - --collation-server=utf8mb4_0900_ai_ci
       - --default-time-zone=+08:00
     volumes:
-      - mysql_data:/var/lib/mysql
+      - ${VOL_MYSQL:-mysql_data}:/var/lib/mysql
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 10s
@@ -164,7 +169,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
-      - redis_data:/data
+      - ${VOL_REDIS:-redis_data}:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -194,8 +199,8 @@ services:
       - "${HTTPS_PORT:-443}:443"
       - "${HTTPS_PORT:-443}:443/udp"
     volumes:
-      - caddy_data:/data
-      - caddy_config:/config
+      - ${VOL_CADDY_DATA:-caddy_data}:/data
+      - ${VOL_CADDY_CONFIG:-caddy_config}:/config
     depends_on:
       app:
         condition: service_started
@@ -236,7 +241,7 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       NO_PROXY: app,mysql,redis,127.0.0.1,localhost
     volumes:
-      - sync_data:/app/logs
+      - ${VOL_SYNC:-sync_data}:/app/logs
     depends_on:
       app:
         condition: service_healthy
@@ -267,8 +272,8 @@ services:
     cpus: "${APK_BUILD_CPUS:-8}"
     mem_limit: ${APK_BUILD_MEM:-12g}
     volumes:
-      - gradle_cache:/gradle
-      - downloads:/out
+      - ${VOL_GRADLE:-gradle_cache}:/gradle
+      - ${VOL_DOWNLOADS:-downloads}:/out
     stop_grace_period: 5m
     logging: *default-logging
 
