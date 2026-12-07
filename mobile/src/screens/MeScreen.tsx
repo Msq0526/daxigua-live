@@ -1350,7 +1350,7 @@ export default function MeScreen() {
           />
           <View style={styles.shotRow}>
             <Pressable style={styles.btnSmall} onPress={() => void pickShot()}>
-              <Text style={styles.btnSmallText}>{shotFile ? "重新选择付款截图" : "选择付款截图（可选）"}</Text>
+              <Text style={styles.btnSmallText}>{shotFile ? "重新选择付款截图" : "选择付款截图（上传后审核速度更快哟~）"}</Text>
             </Pressable>
             {shotFile ? (
               <Pressable

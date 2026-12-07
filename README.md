@@ -113,7 +113,7 @@ bash mobile/scripts/build-apk.sh                                          # Linu
 powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windows PowerShell
 ```
 
-版本号取 `mobile/app.json` 的 `version`（当前 **1.6.2**）。1.6.0 起安装包只编 arm64（真机），x86_64 模拟器装不上。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
+版本号取 `mobile/app.json` 的 `version`（当前 **1.6.3**）。1.6.0 起安装包只编 arm64（真机），x86_64 模拟器装不上。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
 
 ### 服务器一键部署 · Docker（推荐，换机器最省事）
 

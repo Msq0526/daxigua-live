@@ -516,7 +516,7 @@ export default function Recharge() {
                   onChange={(e) => setPayerNote(e.target.value)}
                 />
                 <div className="field" style={{ marginTop: 10 }}>
-                  <label>付款截图（可选，png/jpg/webp，最大 5MB）</label>
+                  <label>付款截图（上传后审核速度更快哟~，png/jpg/webp，最大 5MB）</label>
                   <input
                     className="input"
                     type="file"
@@ -727,7 +727,7 @@ export default function Recharge() {
             />
           </div>
           <div className="field">
-            <label>付款截图（可选，png/jpg/webp，最大 5MB）</label>
+            <label>付款截图（上传后审核速度更快哟~，png/jpg/webp，最大 5MB）</label>
             <input
               className="input"
               type="file"
