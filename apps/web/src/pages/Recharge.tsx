@@ -16,7 +16,7 @@ interface Msg {
 
 /** 渠道选择卡文案（与品牌：大西瓜直播 / 西瓜币） */
 const PROVIDER_META: Record<string, { icon: string; label: string; desc: string }> = {
-  epay: { icon: "💳", label: "易支付", desc: "第三方聚合支付，秒到账" },
+  epay: { icon: "💳", label: "易支付", desc: "快捷支付，秒到账" },
   alipay: { icon: "🅰️", label: "支付宝", desc: "官方扫码 / 跳转支付" },
   wechat: { icon: "🟢", label: "微信支付", desc: "官方扫码支付" },
   manual: { icon: "🧾", label: "收款码", desc: "手动转账备注，人工确认" },
@@ -371,7 +371,7 @@ export default function Recharge() {
                 );
               })}
               {providers.length === 0 && (
-                <span className="small muted">支付渠道加载中…（或管理员未启用任何渠道）</span>
+                <span className="small muted">支付方式加载中，请稍候</span>
               )}
             </div>
           </div>
@@ -395,7 +395,7 @@ export default function Recharge() {
                     {manual.coins} {manual.currencyName}
                   </strong>
                 </p>
-                <p className="small muted">转账备注请填写下面这串备注码，便于管理员核对</p>
+                <p className="small muted">转账时请备注下面这串备注码，以便尽快确认到账</p>
                 <div
                   style={{
                     fontSize: 26,
@@ -438,7 +438,7 @@ export default function Recharge() {
                   ) : null}
                   {!manual.qrAlipay && !manual.qrWechat && (
                     <div className="alert alert-error" style={{ textAlign: "left" }}>
-                      管理员还没上传收款码图片（后台 → 设置 → 支付宝/微信收款码）
+                      收款码暂未配置，请稍后再试或联系客服
                     </div>
                   )}
                 </div>
@@ -525,7 +525,7 @@ export default function Recharge() {
                 <p className="small muted">二维码生成中…</p>
               )}
               <p className="small muted" style={{ margin: "10px 0 0" }}>
-                订单号 {gatewayOrder.orderId} · 支付完成后每 10 秒自动查询到账，也可立即手动对账
+                订单号 {gatewayOrder.orderId} · 支付完成后会自动到账，也可点击下方按钮立即查询
               </p>
               <button
                 className="btn btn-primary"

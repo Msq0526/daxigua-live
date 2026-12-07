@@ -104,7 +104,7 @@ export default function PaidRoomCard({ roomId, compact = false }: { roomId?: str
       setMsg({
         text: same
           ? `已保存：付费直播${r.isPaid ? "已开启" : "已关闭"}，价格 ${r.pricePerMinCoins} 币/分钟`
-          : "已提交，但回读值与提交值不一致，请刷新页面确认",
+          : "已提交，请刷新页面确认是否生效",
         ok: same,
       });
     } catch (e) {

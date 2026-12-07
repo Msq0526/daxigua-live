@@ -100,7 +100,7 @@ export default function BroadcastPermPanel({ visible, onClose }: Props) {
             <View style={styles.statusCard}>
               <Text style={styles.statusEmoji}>⏳</Text>
               <Text style={styles.statusTitle}>审批中</Text>
-              <Text style={styles.statusText}>申请正在等待管理员处理，本面板每 5 秒自动刷新</Text>
+              <Text style={styles.statusText}>申请正在等待管理员处理</Text>
               {app?.note ? <Text style={styles.statusNote}>留言：{app.note}</Text> : null}
             </View>
           ) : status === "rejected" ? (

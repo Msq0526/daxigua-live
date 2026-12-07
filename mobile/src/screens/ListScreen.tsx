@@ -140,7 +140,6 @@ export default function ListScreen({ onOpenRoom }: Props) {
   const [loaded, setLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false); // 下拉刷新指示器（轮询不转圈）
   const [error, setError] = useState("");
-  const [degraded, setDegraded] = useState(false); // /room/plaza 不可用，已降级
   const [thumbRound, setThumbRound] = useState(0); // 列表刷新轮次：封面重试用完了的靠它换地址再试
   const [pollTick, setPollTick] = useState(0); // 下拉刷新时 +1：8 秒轮询从现在重新计时
   const reqId = useRef(0); // 竞态防护：切标签 / 改搜索词 / 下拉时过期响应丢弃
@@ -159,7 +158,6 @@ export default function ListScreen({ onOpenRoom }: Props) {
       if (pull) setRefreshing(true);
       try {
         let result: PlazaPage;
-        let degradedNow = false;
         if (query) {
           const list = await roomApi.list({ q: query });
           result = { rooms: sortRooms(list ?? []), hasMore: false, tags: [], tag: "" };
@@ -170,14 +168,12 @@ export default function ListScreen({ onOpenRoom }: Props) {
             // plaza 不可用（旧版服务端 / 出错）：降级 /room/list，按同样「自己开播的在前」排
             const list = await roomApi.list();
             result = { rooms: sortRooms(list ?? []), hasMore: false, tags: [], tag: "" };
-            degradedNow = true;
           }
         }
         if (myReq !== reqId.current) return; // 过期响应丢弃
         setRooms(result.rooms);
         setTags(result.tags);
         setActiveTag(result.tag);
-        setDegraded(degradedNow);
         setThumbRound((n) => n + 1);
       } catch (e) {
         if (myReq === reqId.current) setError((e as Error).message);
@@ -353,7 +349,6 @@ export default function ListScreen({ onOpenRoom }: Props) {
         </View>
       ) : null}
 
-      {degraded ? <Text style={styles.degradedTip}>广场服务升级中，已切换本地排序</Text> : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
 
       {!loaded ? (
@@ -413,7 +408,6 @@ const styles = StyleSheet.create({
   catTextActive: { color: "#fff", fontWeight: "600" },
   // 标签后的房间数：颜色跟外面的标签名走（选中跟着变白）
   catCount: { fontSize: 11, fontWeight: "400" },
-  degradedTip: { color: "#94a3b8", fontSize: 11, paddingHorizontal: 12, paddingTop: 6 },
   card: {
     flexDirection: "row",
     backgroundColor: "#141a24",

@@ -143,9 +143,9 @@ async function fetchWithTimeout(url: string, init: RequestInit): Promise<Respons
   const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
   try {
     return await fetch(url, { ...init, signal: ctrl.signal });
-  } catch (e) {
-    if (ctrl.signal.aborted) throw new ApiError("连接超时：请检查网络，或确认服务器地址和端口");
-    throw new ApiError(`网络错误：连不上服务器（${(e as Error).message}）`);
+  } catch {
+    if (ctrl.signal.aborted) throw new ApiError("网络连接超时，请检查网络后重试");
+    throw new ApiError("网络连接失败，请稍后重试");
   } finally {
     clearTimeout(timer);
   }

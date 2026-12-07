@@ -113,7 +113,6 @@ export default function LiveList() {
       <div className="page-head">
         <div>
           <h2 className="page-title">直播广场</h2>
-          <p className="page-sub">自己开播的直播间排在最前，下面是各标签里的导入频道；列表自动刷新</p>
         </div>
         <div className="page-actions">
           <SearchBox
@@ -183,8 +182,8 @@ export default function LiveList() {
               <div className="flex between" style={{ marginTop: 14 }}>
                 <span className="flex" style={{ gap: 6 }}>
                   {r.roomType === "redirect" ? (
-                    // 导入频道：显示它自己的标签（最多两个）；一个标签都没打的写「导入频道」
-                    (r.tags?.length ? r.tags.slice(0, 2) : ["导入频道"]).map((t) => (
+                    // 导入频道：显示它自己的标签（最多两个）；一个标签都没打的写「直播」
+                    (r.tags?.length ? r.tags.slice(0, 2) : ["直播"]).map((t) => (
                       <span key={t} className="badge">
                         {t}
                       </span>

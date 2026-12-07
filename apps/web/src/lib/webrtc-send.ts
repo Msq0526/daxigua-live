@@ -134,7 +134,7 @@ export async function startWhipSession(whipUrl: string, opts: WhipOptions): Prom
       body: pc.localDescription?.sdp ?? offer.sdp,
     });
     if (!resp.ok) {
-      const hint = resp.status === 401 || resp.status === 403 ? "推流凭据无效或通话已结束" : `流服务器返回 ${resp.status}`;
+      const hint = resp.status === 401 || resp.status === 403 ? "推流凭据无效或通话已结束" : "连接直播服务失败，请重试";
       throw new Error(`推流失败：${hint}`);
     }
     sessionUrl = resp.headers.get("Location") ?? "";

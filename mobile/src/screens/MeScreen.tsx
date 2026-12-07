@@ -511,7 +511,7 @@ export default function MeScreen() {
           const url = pr.type === "form" ? formToGetUrl(pr.payload) : pr.payload;
           if (!url || !/^https?:\/\//i.test(url)) {
             setMsgWarn(true);
-            setMsg("渠道返回参数无法解析，请改用其它支付方式");
+            setMsg("支付暂时不可用，请换一种支付方式");
             await load();
             return;
           }
@@ -722,7 +722,7 @@ export default function MeScreen() {
           <View style={{ width: 52 }} />
         </View>
         <Text style={styles.sessSub}>
-          共 {sessionTotal} 场直播 · 每场礼物总收入 / 礼物笔数（服务端按开始时间倒序）
+          共 {sessionTotal} 场直播 · 每场礼物总收入 / 礼物笔数（按开始时间排序）
         </Text>
 
         {sessionLoading ? (
@@ -988,7 +988,7 @@ export default function MeScreen() {
             }}
           >
             <Text style={styles.sub}>
-              {providersFailed ? "支付渠道加载失败，点此重试" : "管理员还没有开通任何支付渠道"}
+              {providersFailed ? "支付方式加载失败，点此重试" : "支付功能暂未开通，请稍后再试"}
             </Text>
           </Pressable>
         ) : (
@@ -1062,7 +1062,7 @@ export default function MeScreen() {
               ))}
             </View>
           ) : (
-            <Text style={styles.msgWarn}>没有拿到收款码图片，请换一个通道充值</Text>
+            <Text style={styles.msgWarn}>没有获取到收款码，请换一种支付方式</Text>
           )}
           {manualOrder.tip ? <Text style={styles.qrTip}>{manualOrder.tip}</Text> : null}
           <Pressable

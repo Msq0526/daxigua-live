@@ -518,7 +518,7 @@ export default function Player({
             pointerEvents: "none",
           }}
         >
-          {transport === "webrtc" ? "⚡ 低延迟 WebRTC" : "HLS"}
+          {transport === "webrtc" ? "⚡ 低延迟" : "流畅"}
         </div>
       )}
 
@@ -527,7 +527,7 @@ export default function Player({
         <button className="vp-btn" onClick={togglePlay} aria-label={status === "paused" ? "播放" : "暂停"}>
           {status === "paused" ? "▶" : "⏸"}
         </button>
-        <button className="vp-btn" onClick={start} title="刷新拉流" aria-label="刷新">
+        <button className="vp-btn" onClick={start} title="刷新" aria-label="刷新">
           ↻
         </button>
 

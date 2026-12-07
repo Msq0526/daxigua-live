@@ -73,7 +73,7 @@ export default function Recordings() {
         <h3>🎞️ 录播列表</h3>
         {recordings.length === 0 ? (
           <div className="empty small" style={{ padding: "28px 0" }}>
-            📼 暂无录播 · 在管理后台开启录播功能后，直播会自动落盘
+            📼 暂无录播，直播回放会出现在这里
           </div>
         ) : (
           <table className="table">
@@ -120,7 +120,7 @@ export default function Recordings() {
           <table className="table">
             <thead>
               <tr>
-                <th>Token</th>
+                <th>分享码</th>
                 <th>有效期</th>
                 <th>操作</th>
               </tr>

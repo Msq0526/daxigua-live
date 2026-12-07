@@ -55,7 +55,7 @@ const ICE_WAIT_MS = 2000;
 /** 把 WHIP 失败翻译成用户能看懂的话 */
 function describeFailure(status: number): string {
   if (status === 401 || status === 403) return "推流被拒绝：推流凭据无效或已过期，请重新进入后再试";
-  if (status === 404) return "推流地址不存在：通话 / 连麦可能已经结束";
+  if (status === 404) return "通话 / 连麦可能已经结束";
   return `推流失败（HTTP ${status}）`;
 }
 

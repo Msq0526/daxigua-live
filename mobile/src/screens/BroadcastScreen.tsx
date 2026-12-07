@@ -107,7 +107,7 @@ function friendlyError(e: unknown): string {
   if (msg.includes("推流被拒绝")) return "推流被拒绝：推流凭据无效或已过期，请退出后重新进入开播页";
   if (msg.includes("WHIP 推流失败")) {
     const code = msg.match(/\d+/)?.[0];
-    return `推流失败：MediaMTX 未就绪或推流地址错误${code ? `（HTTP ${code}）` : ""}，请确认后端已启动`;
+    return `开播失败，请稍后重试${code ? `（错误码 ${code}）` : ""}；持续失败请联系客服`;
   }
   const lower = msg.toLowerCase();
   if (
@@ -124,7 +124,7 @@ function friendlyError(e: unknown): string {
     lower.includes("网络错误") ||
     lower.includes("network request")
   ) {
-    return "网络错误：无法连接服务器，请检查网络或后端地址";
+    return "网络连接失败，请检查网络后重试";
   }
   return msg;
 }
@@ -777,7 +777,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
           {phase === "connecting" ? (
             <View style={styles.overlay}>
               <ActivityIndicator color="#fbbf24" />
-              <Text style={styles.overlayText}>正在推流（WHIP）…</Text>
+              <Text style={styles.overlayText}>正在连接直播…</Text>
             </View>
           ) : (
             <View style={styles.liveBadge}>
@@ -940,7 +940,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
         </Pressable>
 
         <Text style={styles.meta} numberOfLines={1}>
-          {room?.title ?? roomId} · WHIP 推流
+          {room?.title ?? roomId} · 直播中
         </Text>
       </View>
     );
@@ -955,8 +955,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
         // 路由带房间 id：锁定该房间直接开播（无需选房/建房）
         <View>
           <Text style={styles.hint}>
-            房间 <Text style={styles.hintStrong}>{roomId}</Text>：点击下方按钮，摄像头画面会经
-            WHIP 推到 MediaMTX
+            房间 <Text style={styles.hintStrong}>{roomId}</Text>：点击下方按钮开始直播
           </Text>
         </View>
       ) : (

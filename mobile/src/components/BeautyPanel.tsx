@@ -137,7 +137,7 @@ export default function BeautyPanel({ params, onChange, supported }: Props) {
           <BeautySlider label="美白" field="white" />
           <BeautySlider label="红润" field="pink" />
           <Text style={styles.hint}>
-            预览与推流共用同一 GPU 滤镜 · 观众看到的与你一致
+            预览效果与观众看到的一致
           </Text>
         </View>
       ) : null}

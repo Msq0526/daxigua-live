@@ -789,7 +789,7 @@ export default function Room() {
     if (!room || resetting) return;
     if (
       !confirm(
-        "重置后将生成新的推流密钥和播放地址，OBS 需要重新配置。\n确认把该房间迁移到当前直播流服务？",
+        "重置后将生成新的推流密钥和播放地址，OBS 需要重新配置。\n确认重置推流？",
       )
     ) {
       return;
@@ -797,7 +797,7 @@ export default function Room() {
     setResetting(true);
     setResetMsg("");
     try {
-      const r = await post<{ provider: string; streamKey: string; playbackUrl: string }>(
+      await post<{ provider: string; streamKey: string; playbackUrl: string }>(
         "/room/stream-reset",
         { roomId },
       );
@@ -805,7 +805,7 @@ export default function Room() {
       // 只在本地替换 streamKey 会让推流地址仍指向旧路径
       await loadRoom(password);
       setRoom((r) => (r ? { ...r, provider: r.provider, status: "idle" } : r));
-      setResetMsg(`✅ 已迁移到 ${r.provider === "mux" ? "Mux" : "自建 MediaMTX"}，请用下方新密钥重新配置 OBS`);
+      setResetMsg("✅ 已重置推流，请用下方新密钥重新配置 OBS");
     } catch (e) {
       setResetMsg((e as Error).message);
     } finally {
@@ -1440,10 +1440,10 @@ export default function Room() {
             type="button"
             className="btn btn-ghost"
             disabled={resetting}
-            title="迁移到后台当前配置的直播流服务，推流密钥会更换"
+            title="重置推流，会更换新的推流密钥"
             onClick={onResetStream}
           >
-            {resetting ? "迁移中…" : "重置推流（迁移到后台当前配置的直播流服务）"}
+            {resetting ? "重置中…" : "重置推流（会更换新的推流密钥）"}
           </button>
           {resetMsg && (
             <p className="small" style={{ margin: "8px 0 0" }}>

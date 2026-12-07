@@ -21,12 +21,12 @@ function fmtSize(bytes: number): string {
 
 const FEATURES = [
   { icon: "🛡️", title: "私密通话防录屏", desc: "通话页开启系统级防截屏防录屏；Web 端画面带溯源水印" },
-  { icon: "🔁", title: "多域名自动切换", desc: "主域名打不开时 App 自动切到备用域名，不用重新安装" },
+  { icon: "🔁", title: "线路自动切换", desc: "主线路打不开时 App 自动换到备用线路，不用重新安装" },
   { icon: "📞", title: "私密通话", desc: "一对一视频通话，画面只有你们两人可见，可自选是否开麦 / 开摄像头" },
   { icon: "🎙️", title: "付费连麦", desc: "申请即上麦，主播托管收费；VIP 每月还有免费连麦次数" },
   { icon: "👑", title: "充值等级", desc: "VIP1~10 水果勋章按月点亮，福利逐级递增" },
-  { icon: "💬", title: "实时弹幕", desc: "WebSocket 全房广播，礼物特效与进场提示即时同步" },
-  { icon: "⚡", title: "低延迟观看", desc: "WebRTC 秒开优先，HLS 兜底，弱网也能流畅看播" },
+  { icon: "💬", title: "实时弹幕", desc: "弹幕与礼物特效实时同步" },
+  { icon: "⚡", title: "低延迟观看", desc: "秒开播放，弱网也能流畅看播" },
 ];
 
 const STEPS = [

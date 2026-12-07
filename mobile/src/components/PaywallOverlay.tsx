@@ -49,7 +49,7 @@ export default function PaywallOverlay({
     ? `本直播间 ${pricePerMinCoins ?? 0} 币/分钟，余额不足，请先充值`
     : `免费试看已结束，${vipText}`;
   const hint = balance
-    ? "充值入口在「我的」页面，到账由后台人工核对"
+    ? "充值入口在「我的」页面，到账需人工核对"
     : "试看额度在所有直播间累计，换房间不会重新计时；西瓜币不够可退出后在「我的」页充值";
   return (
     <View style={styles.overlay}>

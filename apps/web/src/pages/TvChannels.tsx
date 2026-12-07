@@ -185,7 +185,7 @@ export default function TvChannels() {
       >
         <span style={{ fontSize: 20 }}>📡</span>
         <span>
-          电视频道模式为会员专享 · 个人专属配置地址见下方（token 30 天有效）
+          电视频道模式为会员专享 · 个人专属地址见下方（30 天内有效）
         </span>
       </div>
 

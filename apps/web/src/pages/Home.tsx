@@ -95,8 +95,8 @@ function LiveNow() {
               <div className="flex between" style={{ marginTop: 14 }}>
                 <span className="flex" style={{ gap: 6 }}>
                   {r.roomType === "redirect" ? (
-                    // 导入频道：显示它自己的标签（最多两个）；一个标签都没打的写「导入频道」
-                    (r.tags?.length ? r.tags.slice(0, 2) : ["导入频道"]).map((t) => (
+                    // 导入频道：显示它自己的标签（最多两个）；一个标签都没打的写「直播」
+                    (r.tags?.length ? r.tags.slice(0, 2) : ["直播"]).map((t) => (
                       <span key={t} className="badge">
                         {t}
                       </span>
@@ -122,12 +122,12 @@ function LiveNow() {
 }
 
 const FEATURES = [
-  { icon: "🎬", title: "高清直播", desc: "自建推流分发，HLS 低延迟播放" },
-  { icon: "💬", title: "实时弹幕", desc: "WebSocket 全房广播，畅聊无延迟" },
+  { icon: "🎬", title: "高清直播", desc: "画质清晰，播放流畅不卡顿" },
+  { icon: "💬", title: "实时弹幕", desc: "边看边聊，弹幕实时送达" },
   { icon: "🎁", title: "礼物打赏", desc: "西瓜币打赏，全房特效同步" },
   { icon: "🧧", title: "红包抽奖", desc: "红包雨 + 幸运转盘，活跃互动" },
-  { icon: "💰", title: "西瓜币经济", desc: "多支付网关充值，收益可提现" },
-  { icon: "🛡️", title: "内容治理", desc: "房管 + 敏感词 + 举报，安全可控" },
+  { icon: "💰", title: "西瓜币经济", desc: "多种方式充值，收益可提现" },
+  { icon: "🛡️", title: "内容治理", desc: "房管值守，举报有回应" },
 ];
 
 export default function Home() {
@@ -180,7 +180,7 @@ export default function Home() {
               <span className="grad">自己说了算。</span>
             </h1>
             <p className="hero-sub">
-              推流、弹幕、礼物、红包、提现——整套西瓜币经济，都跑在大西瓜直播上。
+              开播、弹幕、礼物、红包、提现——在大西瓜直播一站玩转。
             </p>
             <div className="flex" style={{ justifyContent: "center" }}>
               <Link className="btn btn-primary btn-lg" to="/register">

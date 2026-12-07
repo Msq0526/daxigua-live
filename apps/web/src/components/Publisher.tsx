@@ -96,7 +96,9 @@ export default function Publisher({
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => "");
-        throw new Error(`WHIP ${res.status}: ${txt.slice(0, 120)}`);
+        // 详细原因只进控制台，不弹给用户
+        console.warn(`[Publisher] WHIP ${res.status}: ${txt.slice(0, 200)}`);
+        throw new Error("推流连接失败，请重试");
       }
       const answerSdp = await res.text();
       await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });

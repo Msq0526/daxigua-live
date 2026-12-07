@@ -286,7 +286,7 @@ export default function WhepPlayer({
         <VideoPlayer src={blocked ? undefined : hlsUrl} live={live} paused={blocked} controls={controls} />
         {mode === "connecting" && !blocked ? (
           <View style={styles.overlay}>
-            <Text style={styles.overlayText}>⚡ 正在连接低延迟 WebRTC…</Text>
+            <Text style={styles.overlayText}>⚡ 正在连接直播…</Text>
           </View>
         ) : null}
       </View>
@@ -304,7 +304,7 @@ export default function WhepPlayer({
         />
       ) : (
         <View style={[base, styles.center]}>
-          <Text style={styles.tip}>正在接收 WebRTC 流…</Text>
+          <Text style={styles.tip}>正在加载画面…</Text>
         </View>
       )}
       {error ? <Text style={styles.errSmall}>{error}</Text> : null}

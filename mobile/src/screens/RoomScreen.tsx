@@ -331,7 +331,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         if (!cancelled) setOdUrl(r.playUrl);
       })
       .catch((e: unknown) => {
-        if (!cancelled) setOdError((e as Error).message || "转推启动失败");
+        if (!cancelled) setOdError((e as Error).message || "频道加载失败，请稍后重试");
       });
     return () => {
       cancelled = true;
@@ -1352,7 +1352,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         {/* 链路角标 */}
         {transport ? (
           <View style={[styles.transportBadge, transport === "webrtc" ? styles.transportWebrtc : styles.transportHls]}>
-            <Text style={styles.transportText}>{transport === "webrtc" ? "⚡ WebRTC" : "HLS"}</Text>
+            <Text style={styles.transportText}>{transport === "webrtc" ? "⚡ 低延迟" : "流畅"}</Text>
           </View>
         ) : null}
         {/* 全站试看倒计时（服务端按账号在所有直播间累计） */}

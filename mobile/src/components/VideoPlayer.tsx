@@ -231,7 +231,7 @@ export default function VideoPlayer({ src, live, paused = false, controls = true
   if (!src) {
     return (
       <View style={[styles.box, styles.center]}>
-        <Text style={styles.tip}>{live ? "拉流地址缺失" : "主播尚未开播"}</Text>
+        <Text style={styles.tip}>{live ? "直播源暂时不可用，请稍后重试" : "主播尚未开播"}</Text>
         <Text style={styles.sub}>开播后这里会自动播放</Text>
       </View>
     );

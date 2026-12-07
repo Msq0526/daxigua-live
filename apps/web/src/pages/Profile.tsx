@@ -231,7 +231,7 @@ export default function Profile() {
           <h3 style={{ fontSize: 16 }}>🔑 修改密码</h3>
           <form onSubmit={changePwd}>
             <div className="field">
-              <label>当前密码（OAuth 账号首次设置可留空）</label>
+              <label>当前密码（第三方账号首次设置可留空）</label>
               <input
                 className="input"
                 type="password"

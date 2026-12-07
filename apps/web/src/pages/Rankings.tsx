@@ -242,7 +242,7 @@ export default function Rankings() {
       <div className="page-head">
         <div>
           <h2 className="page-title">排行榜</h2>
-          <p className="page-sub">房间人气 / 用户消费 / VIP 会员，看看谁是星耀之星</p>
+          <p className="page-sub">房间人气 / 用户消费 / VIP 会员，看看谁是本周之星</p>
         </div>
         <div className="page-actions chips" role="tablist" aria-label="榜单类型">
           {TABS.map((t) => (
