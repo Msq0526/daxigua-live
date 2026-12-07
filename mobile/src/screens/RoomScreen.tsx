@@ -41,6 +41,7 @@ import {
   normalizeMediaUrl,
   normalizeStreamUrl,
   normalizeWhep,
+  platformStreamUrl,
   socketBase,
   withPlayToken,
 } from "../config";
@@ -1137,7 +1138,13 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
             // redirect 内容源房（外部拉流/B站/TVBox）跳过 WHEP 直接 HLS
             // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙）；第三方直链原样
             whepUrl={room.roomType === "redirect" ? undefined : withPlayToken(normalizeWhep(room.whepUrl), playSid)}
-            hlsUrl={withPlayToken(normalizeMediaUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl), playSid)}
+            hlsUrl={
+              // 自己开播的房间、按需转推的输出：确定是平台的流，服务端拼的主机名和 App 里填的对不上也照样能看；
+              // 导入频道的地址走通用判断（旧版服务端下发的可能是第三方直链，凭据不能带给别人）
+              room.roomType === "redirect" && !(isFlvRoom && odUrl)
+                ? withPlayToken(normalizeMediaUrl(room.playbackUrl), playSid)
+                : platformStreamUrl(normalizeMediaUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl), playSid)
+            }
             live={room.status === "active"}
             // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙
             blocked={paywall !== null}
@@ -1163,7 +1170,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
               <View key={s.id} style={styles.pip}>
                 <WhepPlayer
                   whepUrl={withPlayToken(normalizeStreamUrl(s.whepUrl), playSid)}
-                  hlsUrl={withPlayToken(normalizeStreamUrl(s.playbackUrl), playSid)}
+                  hlsUrl={platformStreamUrl(normalizeStreamUrl(s.playbackUrl), playSid)}
                   live
                   controls={false}
                   style={styles.pipVideo}

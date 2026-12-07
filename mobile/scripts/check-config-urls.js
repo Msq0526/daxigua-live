@@ -1,7 +1,7 @@
 /**
  * App 配置模块的地址拼接检查（不需要手机 / 模拟器）。
  * 把真实的 src/config.ts 编译后在 Node 里跑（替换掉 react-native 依赖），断言各种服务器地址下
- * API 地址 / 流地址（WHEP、HLS）/ 静态资源地址都拼得对。
+ * API 地址 / 流地址（WHEP、HLS）/ 静态资源地址都拼得对，播放凭据只给平台自己的流带。
  *
  * 背景：App 没有测试框架，而「服务器地址带端口时流地址被拼成 192.168.1.104:3000:8889」这种错误
  * 类型检查抓不到，直到真机开播才暴露（MalformedURLException）。改过 config.ts 就跑一下：
@@ -110,6 +110,49 @@ const check = (name, actual, expected) => {
   check("只写主机名+端口：API", loadConfig("1.2.3.4:3000").apiBase(), "http://1.2.3.4:3000/api");
   check("只写主机名：API 补 3000", loadConfig("1.2.3.4").apiBase(), "http://1.2.3.4:3000/api");
   check("只写主机名：mediaSecure", loadConfig("1.2.3.4").mediaSecure(), false);
+
+  // 7) 播放凭据只给平台自己的流带（判断规则与网页端 lib/play-token.ts 的 isPlatformStreamUrl 一致）。
+  // 以前只看路径是不是 /hls/ 开头：第三方的 m3u8 也常常带 /hls/ 路径，我们的播放凭据就这样发给了别人的服务器。
+  // 主画面没有固定前缀，光看地址分不清平台还是第三方：跨源的一律按第三方处理，不带凭据。
+  await cfg.setServerUrl("http://192.168.1.104:3000");
+  check("播放凭据：相对 /hls/ 路径（已有查询串用 &）", cfg.withPlayToken("/hls/room_1/index.m3u8?_HLS_msn=3", "SID"), "/hls/room_1/index.m3u8?_HLS_msn=3&tok=SID");
+  check("播放凭据：第三方 m3u8 带 /hls/ 路径不带（凭据不外泄）", cfg.withPlayToken("https://third.example.com/hls/live_1000/index.m3u8", "SID"), "https://third.example.com/hls/live_1000/index.m3u8");
+  check("播放凭据：第三方的 /hls/ 直链带查询串也不带", cfg.withPlayToken("https://third.example.com/hls/abc.m3u8?sign=1", "SID"), "https://third.example.com/hls/abc.m3u8?sign=1");
+  check("播放凭据：跨源的主画面地址不带（按第三方处理）", cfg.withPlayToken("http://live.example.com/hls/room_1/index.m3u8", "SID"), "http://live.example.com/hls/room_1/index.m3u8");
+  check("播放凭据：流服务器端口上不是信令路径的不带", cfg.withPlayToken("http://192.168.1.104:8889/something/else", "SID"), "http://192.168.1.104:8889/something/else");
+  check("播放凭据：服务端自管的流（外部源转推）在任何主机名下都是平台的，改成站点源再带", cfg.withPlayToken("http://live.example.com/hls/ext_9/index.m3u8", "SID"), "http://192.168.1.104:3000/hls/ext_9/index.m3u8?tok=SID");
+  check("播放凭据：服务端自管的流（按需转推）", cfg.withPlayToken("http://live.example.com/hls/od_room_od/index.m3u8", "SID"), "http://192.168.1.104:3000/hls/od_room_od/index.m3u8?tok=SID");
+  check("播放凭据：服务端自管的流（混流）", cfg.withPlayToken("http://live.example.com/hls/mix_room_1/index.m3u8?x=1", "SID"), "http://192.168.1.104:3000/hls/mix_room_1/index.m3u8?x=1&tok=SID");
+  check("播放凭据：127.0.0.1 的 /hls/ 是服务器自己，换成站点源再带", cfg.withPlayToken("http://127.0.0.1:3000/hls/room_1/index.m3u8?v=2", "SID"), "http://192.168.1.104:3000/hls/room_1/index.m3u8?v=2&tok=SID");
+  check("播放凭据：localhost 的 /hls/ 是服务器自己，换成站点源再带", cfg.withPlayToken("http://localhost:3000/hls/a/index.m3u8", "SID"), "http://192.168.1.104:3000/hls/a/index.m3u8?tok=SID");
+  check("播放凭据：WHEP 地址原样带（它连的是流服务器的端口，不改成站点源）", cfg.withPlayToken("http://localhost:8889/room_1/whep", "SID"), "http://localhost:8889/room_1/whep?tok=SID");
+  check("播放凭据：没有凭据不带", cfg.withPlayToken("/hls/a/index.m3u8", undefined), "/hls/a/index.m3u8");
+  check("播放凭据：凭据为 null 不带", cfg.withPlayToken("/hls/a/index.m3u8", null), "/hls/a/index.m3u8");
+  check("播放凭据：没有地址", cfg.withPlayToken(undefined, "SID"), undefined);
+  check("播放凭据：凭据做 URL 编码", cfg.withPlayToken("/hls/a/index.m3u8", "a b&c"), "/hls/a/index.m3u8?tok=a%20b%26c");
+  // 开播房的主画面：调用方确定它是平台的流。服务端按后台「站点地址」拼的主机名和 App 里填的不一样时也要能看
+  check("主画面：跨源的主机名 → 改成站点源再带", cfg.platformStreamUrl("http://live.example.com/hls/room_1/index.m3u8?v=2", "SID"), "http://192.168.1.104:3000/hls/room_1/index.m3u8?v=2&tok=SID");
+  check("主画面：127.0.0.1 的也改成站点源", cfg.platformStreamUrl("http://127.0.0.1:3000/hls/room_1/index.m3u8", "SID"), "http://192.168.1.104:3000/hls/room_1/index.m3u8?tok=SID");
+  check("主画面：WHEP 地址走通用规则", cfg.platformStreamUrl("http://localhost:8889/room_1/whep", "SID"), "http://localhost:8889/room_1/whep?tok=SID");
+  check("主画面：已有凭据不重复", cfg.platformStreamUrl("http://live.example.com/hls/room_1/index.m3u8?tok=OLD", "SID"), "http://192.168.1.104:3000/hls/room_1/index.m3u8?tok=OLD");
+  check("主画面：没有凭据不带，主机名照样改成站点源（App 能访问的是这个）", cfg.platformStreamUrl("http://live.example.com/hls/room_1/index.m3u8", undefined), "http://192.168.1.104:3000/hls/room_1/index.m3u8");
+
+  // 8) HTTPS 部署：WHEP 信令经反向代理与站点同域（https://域名/<流路径>/whep），只认 /hls/ 的话它不带凭据 → 被拒
+  await cfg.setServerUrl("https://live.example.com");
+  check("同源 WHEP：带凭据", cfg.withPlayToken("https://live.example.com/room_1/whep", "SID"), "https://live.example.com/room_1/whep?tok=SID");
+  check("相对的 WHEP 路径：带凭据", cfg.withPlayToken("/mic_1/whep", "SID"), "/mic_1/whep?tok=SID");
+  check("同源但不是流路径：不带", cfg.withPlayToken("https://live.example.com/api/room/get", "SID"), "https://live.example.com/api/room/get");
+  check("同源 /hls/：带凭据", cfg.withPlayToken("https://live.example.com/hls/room_1/index.m3u8", "SID"), "https://live.example.com/hls/room_1/index.m3u8?tok=SID");
+  check("同源（地址里写了默认端口）：算同源", cfg.withPlayToken("https://live.example.com:443/room_1/whep", "SID"), "https://live.example.com:443/room_1/whep?tok=SID");
+  check("同源（主机名大小写不同）：算同源", cfg.withPlayToken("https://LIVE.example.com/room_1/whep", "SID"), "https://LIVE.example.com/room_1/whep?tok=SID");
+  await cfg.setServerUrl("https://live.example.com:18443");
+  check("非默认端口的同源 WHEP：带凭据", cfg.withPlayToken("https://live.example.com:18443/room_1/whep", "SID"), "https://live.example.com:18443/room_1/whep?tok=SID");
+  check("端口不同就是跨源：/hls/ 主画面不带", cfg.withPlayToken("https://live.example.com/hls/room_1/index.m3u8", "SID"), "https://live.example.com/hls/room_1/index.m3u8");
+  check("跨源的 WHEP 路径：带凭据", cfg.withPlayToken("https://live.example.com:8443/room_1/whep", "SID"), "https://live.example.com:8443/room_1/whep?tok=SID");
+
+  // 没配置服务器地址：相对 /hls/ 路径不依赖站点源，照样带
+  await cfg.setServerUrl(null);
+  check("未配置：相对 /hls/ 路径带凭据", cfg.withPlayToken("/hls/a/index.m3u8", "SID"), "/hls/a/index.m3u8?tok=SID");
 
   console.log(`${failed} FAIL`);
   process.exit(failed ? 1 : 0);

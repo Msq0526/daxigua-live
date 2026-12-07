@@ -1,6 +1,12 @@
-import { MediaStream, RTCPeerConnection, RTCView, registerGlobals } from "react-native-webrtc";
+import {
+  MediaStream,
+  RTCPeerConnection,
+  RTCView,
+  registerGlobals,
+  type MediaStreamTrack,
+} from "react-native-webrtc";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { AppState, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import VideoPlayer from "./VideoPlayer";
 
 // 原生模块在非 Expo Go 的裸工程里需手动挂到全局（幂等，可重复调用）
@@ -30,6 +36,11 @@ interface Props {
   objectFit?: "contain" | "cover";
 }
 
+type Timer = ReturnType<typeof setTimeout>;
+
+/** 播放链路：webrtc 已连上 / hls（回落，或本来就没有 WHEP 地址）/ connecting 建立中 */
+type Mode = "webrtc" | "hls" | "connecting";
+
 const ICE_TIMEOUT_MS = 1500;
 /**
  * 流还没上来时 WHEP 返回 404——麦位刚通过审批、通话刚接通、主播刚开播的那几秒都是这样。
@@ -39,10 +50,23 @@ const ICE_TIMEOUT_MS = 1500;
 const NOT_READY_RETRIES = 14;
 const NOT_READY_RETRY_MS = 2500;
 
+/**
+ * 连上之后再断要回落 HLS——以前只管「建立失败」，连上以后再断就是一直黑屏。
+ * 每隔 WHEP_WATCH_MS 看一眼连接状态和远端视频轨道，下面三种情况持续得够久就回落：
+ * - 连接 disconnected：多数是网络抖动，几秒内会自己恢复，恢复不了再回落
+ *   （手机网络比宽带抖得多，比网页端的 3 秒多等一会）；failed / closed 直接连不上了，立刻回落。
+ * - 画面不动：react-native-webrtc 的远端视频轨道约 1.5~3 秒收不到帧会标成 muted，重新收到帧再取消。
+ * - 拿到了 answer 但 ICE 一直连不上 / 一直没有轨道。
+ */
+const WHEP_WATCH_MS = 2000;
+const WHEP_DISCONNECT_MS = 5000;
+const WHEP_FROZEN_MS = 5000;
+const WHEP_CONNECT_MS = 8000;
+
 class StreamNotReady extends Error {}
 
 /**
- * 直播间播放器：WHEP(WebRTC) 低延迟优先，失败/不支持自动回落 HLS。
+ * 直播间播放器：WHEP(WebRTC) 低延迟优先，失败/不支持/连上后断流自动回落 HLS。
  * 逻辑与 web 端 Player.tsx 的 startWhep 一致：
  *  addTransceiver(recvonly) → createOffer → 等 ICE complete(≤1.5s)
  *  → POST SDP 到 whepUrl → setRemoteDescription(answer) → ontrack 绑 RTCView。
@@ -60,16 +84,18 @@ export default function WhepPlayer({
 }: Props) {
   const [stream, setStream] = useState<string | null>(null);
   const base = fill ? styles.fill : styles.wrap;
-  const [mode, setMode] = useState<"webrtc" | "hls" | "connecting">(
-    whepUrl ? "connecting" : "hls",
-  );
+  const [mode, setMode] = useState<Mode>(whepUrl ? "connecting" : "hls");
   const [error, setError] = useState("");
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const sessionRef = useRef(0);
   /** WHEP 会话地址：断开时 DELETE 一下，流服务器立刻释放这一路（不等 ICE 超时） */
   const sessionUrlRef = useRef("");
+  /** 连上之后的巡检定时器（见 startWhep） */
+  const watchRef = useRef<Timer | null>(null);
 
   const closeSession = useCallback(() => {
+    if (watchRef.current) clearInterval(watchRef.current);
+    watchRef.current = null;
     const pc = pcRef.current;
     pcRef.current = null;
     pc?.close();
@@ -90,8 +116,71 @@ export default function WhepPlayer({
 
       const pc = new RTCPeerConnection({ iceServers: [] });
       pcRef.current = pc;
-      pc.addTransceiver("video", { direction: "recvonly" });
-      pc.addTransceiver("audio", { direction: "recvonly" });
+      /** 建立成功的时刻（0 = 还没成功）：建立过程中的失败走下面的 catch，不归巡检管 */
+      let establishedAt = 0;
+      let gotTrack = false;
+      let videoTrack: MediaStreamTrack | null = null;
+
+      /** 这次连接还作数吗：建立成功过、会话没被换掉、也不是我们自己关的 */
+      const isCurrent = () => establishedAt > 0 && sessionRef.current === sid && pcRef.current === pc;
+
+      /** 连上以后断了 → 回落 HLS */
+      const dead = (reason: string) => {
+        if (!isCurrent()) return;
+        // 日志里不打完整地址：地址里带着播放凭据
+        console.warn("[WhepPlayer] WHEP 连接已断，回落 HLS", reason);
+        setError(reason);
+        closeSession();
+        setStream(null);
+        setMode("hls");
+      };
+
+      /**
+       * 巡检：读的是连接 / 轨道的当前状态，不是靠事件计时。退到后台、或者 JS 被系统冻住过
+       * （两次检查之间隔得太远）的那段时间里连接和画面停是正常的，不算断流，从回到前台起重新数。
+       */
+      let lostAt = 0;
+      let frozenAt = 0;
+      let checkedAt = 0;
+      let everConnected = false;
+      const check = () => {
+        if (!isCurrent()) return;
+        const now = Date.now();
+        if (AppState.currentState === "background" || now - checkedAt > WHEP_WATCH_MS * 3) {
+          lostAt = 0;
+          frozenAt = 0;
+          checkedAt = now;
+          return;
+        }
+        checkedAt = now;
+
+        const st = pc.connectionState;
+        if (st === "failed" || st === "closed") return dead(`连接断开（${st}）`);
+        // 没连上（disconnected 断开 / connecting 重连中）从第一次发现起数，连上就清零——
+        // 一次断网里这两个状态会来回切，不能一切就重新数
+        if (st === "connected") {
+          everConnected = true;
+          lostAt = 0;
+        } else if (!lostAt) {
+          lostAt = now;
+        }
+        // 拿到了 answer，但 ICE 一直连不上 / 一直没有轨道：等这么久还没动静就不等了
+        if (!everConnected || !gotTrack) {
+          if (now - establishedAt >= WHEP_CONNECT_MS) dead("迟迟连不上");
+          return;
+        }
+        if (st !== "connected") {
+          // 断开期间画面肯定也停了，只数这一项
+          if (now - lostAt >= WHEP_DISCONNECT_MS) dead("连接丢失");
+          return;
+        }
+        if (videoTrack?.muted) {
+          if (!frozenAt) frozenAt = now;
+          if (now - frozenAt >= WHEP_FROZEN_MS) dead("画面停住了");
+        } else {
+          frozenAt = 0;
+        }
+      };
 
       pc.ontrack = (ev) => {
         if (sessionRef.current !== sid) return;
@@ -99,6 +188,9 @@ export default function WhepPlayer({
         const streams = (ev as unknown as { streams?: MediaStream[] }).streams;
         const ms = streams?.[0];
         if (ms) setStream(ms.toURL());
+        gotTrack = true;
+        const track = (ev as unknown as { track?: MediaStreamTrack | null }).track;
+        if (track?.kind === "video") videoTrack = track;
       };
 
       const offer = await pc.createOffer();
@@ -124,12 +216,8 @@ export default function WhepPlayer({
         body: pc.localDescription?.sdp ?? offer.sdp,
       });
       if (!res.ok) {
-        // 401/403 = 播放凭据无效 / 过期 / 已被吊销：这是「不给看」，不是链路问题——不回落 HLS（同样会被拒）
-        if (res.status === 401 || res.status === 403) {
-          const e = new Error("denied") as Error & { denied?: boolean };
-          e.denied = true;
-          throw e;
-        }
+        // 401/403 = 播放凭据无效 / 过期 / 已被吊销。照样回落 HLS：真被拒时 HLS 用同一个凭据也会被拒，
+        // 由观看心跳 / 付费墙去处理；但流服务器自己的鉴权出问题时（WHEP 这条路报 401、HLS 其实能看），画面还在
         if (res.status === 404) throw new StreamNotReady("whep 404");
         throw new Error(`whep ${res.status}`);
       }
@@ -137,14 +225,16 @@ export default function WhepPlayer({
       const answer = await res.text();
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
       // 远程轨道经 ontrack 绑定后即开始渲染
+      establishedAt = Date.now();
       setMode("webrtc");
+      watchRef.current = setInterval(check, WHEP_WATCH_MS);
     },
-    [whepUrl],
+    [whepUrl, closeSession],
   );
 
   useEffect(() => {
     if (blocked) {
-      // 被拦停：断掉 WebRTC 会话，HLS 也不再给地址（VideoPlayer 收到空地址会暂停）
+      // 被拦停：断掉 WebRTC 会话；HLS 也不再给地址（下面的 VideoPlayer 收到空地址会停住）
       sessionRef.current++;
       setStream(null);
       closeSession();
@@ -163,9 +253,9 @@ export default function WhepPlayer({
 
     setMode("connecting");
     let attempts = 0;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimer: Timer | null = null;
     const attempt = () => {
-      startWhep(sid).catch((e: Error & { denied?: boolean }) => {
+      startWhep(sid).catch((e: Error) => {
         if (sessionRef.current !== sid) return;
         closeSession();
         // 流还没上来：等一会儿再试（只在房间确实在播时；没开播直接走 HLS 的「未开播」占位）
@@ -174,7 +264,7 @@ export default function WhepPlayer({
           retryTimer = setTimeout(attempt, NOT_READY_RETRY_MS);
           return;
         }
-        // 日志里不打完整地址：地址里带着播放凭据
+        // 其余失败（建立不了 / 凭据被拒）都回落 HLS。日志里不打完整地址：地址里带着播放凭据
         console.warn("[WhepPlayer] WHEP 失败，回落 HLS", e.message);
         setError(e.message);
         setMode("hls");
@@ -189,11 +279,11 @@ export default function WhepPlayer({
     };
   }, [whepUrl, startWhep, blocked, closeSession, live]);
 
-  // WHEP 未建立时回落 HLS（无 whepUrl 或建立失败）；被拦停时暂停
+  // WHEP 未建立时回落 HLS（无 whepUrl / 建立失败 / 连上后断流）；被拦停时不给地址
   if (mode !== "webrtc") {
     return (
       <View style={[base, style]}>
-        <VideoPlayer src={hlsUrl} live={live} paused={blocked} controls={controls} />
+        <VideoPlayer src={blocked ? undefined : hlsUrl} live={live} paused={blocked} controls={controls} />
         {mode === "connecting" && !blocked ? (
           <View style={styles.overlay}>
             <Text style={styles.overlayText}>⚡ 正在连接低延迟 WebRTC…</Text>
