@@ -177,6 +177,14 @@ function builtInOrigin(): string {
   return /:\d+$/.test(v) ? `http://${v}` : `http://${v}:3000`;
 }
 
+/**
+ * 安装包里有没有写死站点地址（部署脚本打出来的包有；从源码自己编的通用包没有）。
+ * 写死了地址的包不显示「服务器」入口：地址是运营方的配置，不该给普通用户看（维护者走登录页长按 Logo 的隐藏入口）。
+ */
+export function hasBuiltInServer(): boolean {
+  return !!builtInOrigin();
+}
+
 /** 站点源（协议 + 主机 + 端口）：「服务器设置」里的地址；没配置时用打包默认，再没有按开发宿主机 + 默认端口拼 */
 function siteOrigin(): string {
   return serverBaseUrl() ?? builtInOrigin() ?? `http://${detectHost()}:3000`;

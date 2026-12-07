@@ -696,15 +696,12 @@ export const systemApi = {
       currencyName: string;
       currencySymbol: string;
       coinRatio: number;
-      manualQrAlipay: string;
-      manualQrWechat: string;
-      manualPayTip: string;
       /** 客服 QQ 号（可选）：App 客服悬浮球弹窗展示二维码用 */
       customerServiceQq?: string;
-      /** 广场分区（可选，后端未就绪时前端用默认分区） */
-      categories?: string[];
-      /** 以下为公开配置里的展示字段（admin 只读配置卡用） */
+      // 收款码图片地址和提示不在这里：1.6.0 起用下单返回里的（见 api/payment.ts）；广场分区服务端已不再下发
+      /** 以下为公开配置里的展示字段（admin 只读配置卡 / 开播页用） */
       vipEnabled?: boolean;
+      /** 服务端的单档会员价格（没配档位时的兜底；配了档位以 vipApi.packages() 为准） */
       vipPriceCoins?: number;
       vipDurationHours?: number;
       paidRoomEnabled?: boolean;

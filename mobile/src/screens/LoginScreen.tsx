@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { useAuth } from "../auth/AuthContext";
 import { api, loadLastAccount, systemApi } from "../api/client";
+import { hasBuiltInServer } from "../config";
 import ServerScreen from "./ServerScreen";
 
 /**
@@ -32,6 +33,9 @@ async function fetchRegisterFeatures(): Promise<RegisterFeatures> {
     inviteOn: f?.inviteCodeEnabled === true,
   };
 }
+
+/** 长按 Logo 多久打开服务器设置（维护者的隐藏入口） */
+const SERVER_LONG_PRESS_MS = 6000;
 
 export default function LoginScreen() {
   const { login, register, recheckServer } = useAuth();
@@ -177,7 +181,10 @@ export default function LoginScreen() {
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <View style={styles.card}>
-        <Text style={styles.logo}>🍉 大西瓜直播</Text>
+        {/* 维护者的隐藏入口：长按 Logo 6 秒打开服务器设置（写死了服务器地址的包不显示下面的「服务器设置」） */}
+        <Pressable delayLongPress={SERVER_LONG_PRESS_MS} onLongPress={() => setServerOpen(true)}>
+          <Text style={styles.logo}>🍉 大西瓜直播</Text>
+        </Pressable>
         <Text style={styles.sub}>
           {mode === "login" ? "登录你的账号" : needVerify ? "注册新账号（需邮箱验证）" : "注册新账号"}
         </Text>
@@ -264,9 +271,12 @@ export default function LoginScreen() {
             {mode === "login" ? "没有账号？去注册" : "已有账号？去登录"}
           </Text>
         </Pressable>
-        <Pressable style={styles.serverLink} onPress={() => setServerOpen(true)}>
-          <Text style={styles.serverLinkText}>⚙ 服务器设置</Text>
-        </Pressable>
+        {/* 写死了服务器地址的包不显示这个入口（维护者长按 Logo 进）；从源码自己编的通用包照旧显示 */}
+        {!hasBuiltInServer() ? (
+          <Pressable style={styles.serverLink} onPress={() => setServerOpen(true)}>
+            <Text style={styles.serverLinkText}>⚙ 服务器设置</Text>
+          </Pressable>
+        ) : null}
       </View>
       <ServerScreen
         visible={serverOpen}

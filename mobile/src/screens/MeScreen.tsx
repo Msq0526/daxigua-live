@@ -4,38 +4,41 @@ import {
   Alert,
   Image,
   Linking,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { encode as qrEncode } from "uqr";
-import { api, sessionApi, systemApi, vipApi, walletApi, type LiveSessionItem, type VipStatus } from "../api/client";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  serverNow,
+  sessionApi,
+  systemApi,
+  vipApi,
+  walletApi,
+  type LiveSessionItem,
+  type VipStatus,
+} from "../api/client";
+import {
+  parseManualInfo,
+  paymentApi,
+  pendingTransfers,
+  pickProvider,
+  providerLabel,
+  type ManualPayInfo,
+  type PaymentOrder,
+} from "../api/payment";
 import { APP_VERSION } from "../api/app-update";
-import { absoluteUrl } from "../config";
+import { absoluteUrl, hasBuiltInServer } from "../config";
 import { useAuth } from "../auth/AuthContext";
 import { useAppUpdate } from "../update/AppUpdateContext";
 import ProfileScreen from "./ProfileScreen";
 import ServerScreen from "./ServerScreen";
-
-interface Order {
-  orderId: string;
-  /** 金额（元） */
-  amount: number;
-  coins: number;
-  status: string;
-  remarkCode: string;
-  createdAt?: number;
-  provider: string;
-}
-
-/** create-order 返回的渠道支付参数：epay/alipay=form（自动提交表单）、wechat=qrcode（Native code_url） */
-interface PayResult {
-  type: "form" | "url" | "qrcode";
-  payload: string;
-}
 
 /** 等待支付的网关订单 */
 interface GatewayOrder {
@@ -48,6 +51,19 @@ interface GatewayOrder {
   target: string;
 }
 
+/** 收款码面板里的订单：下单返回的信息 + 下单时间 */
+type ManualOrder = ManualPayInfo & { createdAt: number };
+
+/** 收款码面板里的一张码（地址已补全成绝对地址） */
+interface QrItem {
+  key: string;
+  label: string;
+  uri: string;
+}
+
+/** 面板里收款码缩略图的高度上限（宽度上限按屏宽算，见 qrMaxW） */
+const QR_MAX_H = 200;
+
 const STATUS_TEXT: Record<string, string> = {
   pending: "待转账",
   created: "待转账",
@@ -56,13 +72,7 @@ const STATUS_TEXT: Record<string, string> = {
   paid: "已完成",
   failed: "已驳回",
   expired: "已过期",
-};
-
-const PROV_TEXT: Record<string, string> = {
-  epay: "易支付",
-  alipay: "支付宝",
-  wechat: "微信",
-  manual: "收款码",
+  refunded: "已退款",
 };
 
 /** 快捷金额（元） */
@@ -89,14 +99,42 @@ function fmtSessionDuration(startedAt: number, endedAt: number | null): string {
   return `${m}分钟`;
 }
 
-type RechargeChannel = "epay" | "alipay" | "wechat" | "manual";
+/** 订单下单时间（毫秒时间戳）→ 「MM-DD HH:mm」；待转账的订单都在两小时内，不带年份 */
+function fmtOrderTime(ms: number | undefined): string {
+  if (!ms || Number.isNaN(new Date(ms).getTime())) return "--";
+  const d = new Date(ms);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
-const CHANNELS: { key: RechargeChannel; label: string }[] = [
-  { key: "epay", label: "易支付" },
-  { key: "alipay", label: "支付宝" },
-  { key: "wechat", label: "微信" },
-  { key: "manual", label: "收款码" },
-];
+/** 会员档位（/vip/packages） */
+type VipPkg = { days: number; coins: number; permanent?: boolean; label?: string };
+
+/**
+ * 管理员配置卡「会员」一行的文字，跟网页后台概览的徽标一致（去掉开头的「会员 ·」）：
+ * 开 · 3 档 · 最低 100 币；只有一个档位时把时长和价格写全：开 · 30 天 500 币。
+ * 档位一个都没有（老版本服务端）时退回旧的单档写法；连开关都没拿到返回空串（界面显示 --）。
+ */
+function vipTierText(cfg: {
+  vipEnabled?: boolean;
+  vipPkgs?: VipPkg[];
+  vipPriceCoins?: number;
+  vipDurationHours?: number;
+} | null): string {
+  if (!cfg || cfg.vipEnabled === undefined) return "";
+  const list = (cfg.vipPkgs ?? []).filter((p) => Number(p.coins) > 0);
+  if (!cfg.vipEnabled) return list.length > 0 ? `关 · ${list.length} 档` : "关";
+  if (list.length === 0) {
+    return cfg.vipPriceCoins !== undefined ? `开 · ${cfg.vipPriceCoins} 币 / ${cfg.vipDurationHours ?? 24} 小时` : "开";
+  }
+  const min = Math.min(...list.map((p) => Number(p.coins)));
+  if (list.length === 1) {
+    const p = list[0];
+    const duration = p.permanent || p.days <= 0 ? "永久会员" : `${p.days} 天`;
+    return `开 · ${duration} ${min} 币`;
+  }
+  return `开 · ${list.length} 档 · 最低 ${min} 币`;
+}
 
 function decodeEntities(s: string): string {
   return s
@@ -194,6 +232,63 @@ function QrMatrix({ text, size }: { text: string; size: number }) {
   );
 }
 
+/**
+ * 图片宽高比（宽 / 高）→ 在 maxW × maxH 的框里等比放进，整张图都在框里。
+ * ratio 还不知道（图片没加载完）时先按正方形占位；尺寸取整，免得二维码的边缘落在半个像素上发虚。
+ */
+function fitRatio(ratio: number | undefined, maxW: number, maxH: number): { width: number; height: number } {
+  const side = Math.min(maxW, maxH);
+  if (!(ratio && ratio > 0)) return { width: side, height: side };
+  if (maxW / ratio <= maxH) return { width: Math.round(maxW), height: Math.round(maxW / ratio) };
+  return { width: Math.round(maxH * ratio), height: Math.round(maxH) };
+}
+
+/**
+ * 收款码图片：加载完按图片的真实宽高比定尺寸，整张图都在框里（以前是固定 180×180 的方框，不跟着图片的比例走）。
+ * 宽高比由调用方按地址记着（见 MeScreen 的 qrSizes），放大层里的同一张图不用再等一次加载。
+ */
+function QrImage({
+  uri,
+  ratio,
+  maxW,
+  maxH,
+  onSize,
+  onPress,
+}: {
+  uri: string;
+  /** 宽 / 高；图片加载完才有 */
+  ratio?: number;
+  maxW: number;
+  maxH: number;
+  /** 加载完回调图片的真实宽高 */
+  onSize: (uri: string, width: number, height: number) => void;
+  /** 传了就能点（放大查看） */
+  onPress?: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const box = (
+    <View style={[styles.qr, fitRatio(ratio, maxW, maxH)]}>
+      {failed ? (
+        <Text style={styles.qrFailed}>图片加载失败</Text>
+      ) : (
+        <Image
+          source={{ uri }}
+          style={StyleSheet.absoluteFill}
+          resizeMode="contain"
+          onLoad={(e) => onSize(uri, e.nativeEvent.source.width, e.nativeEvent.source.height)}
+          onError={() => setFailed(true)}
+        />
+      )}
+    </View>
+  );
+  if (!onPress) return box;
+  return (
+    <Pressable onPress={onPress} accessibilityRole="imagebutton" accessibilityLabel="放大收款码">
+      {box}
+    </Pressable>
+  );
+}
+
 export default function MeScreen() {
   const { user, logout, refresh, recheckServer } = useAuth();
   /** 服务器设置弹窗：换了服务器后当前登录态作废（属于原服务器），退出登录 */
@@ -202,17 +297,30 @@ export default function MeScreen() {
   const isAdmin = user?.isSuperAdmin === true;
   const [showProfile, setShowProfile] = useState(false);
   const [coins, setCoins] = useState<number | null>(null);
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [orders, setOrders] = useState<PaymentOrder[]>([]);
   const [sys, setSys] = useState<{
     currencyName: string;
     currencySymbol: string;
     coinRatio: number;
-    manualQrAlipay: string;
-    manualQrWechat: string;
-    manualPayTip: string;
   } | null>(null);
   const [yuan, setYuan] = useState("5");
-  const [channel, setChannel] = useState<RechargeChannel>("epay");
+  /** 可用的充值通道：服务端 /payment/providers 给的 id（只含已配置且已启用的）；null = 还没拿到 */
+  const [providers, setProviders] = useState<string[] | null>(null);
+  /** 通道列表没拉到（网络错误）：提示里给「点此重试」，别让人以为后台一个通道都没开 */
+  const [providersFailed, setProvidersFailed] = useState(false);
+  /** 当前选的通道 id；通道列表到了以后默认选收款码，没有就选第一个（见 pickProvider） */
+  const [channel, setChannel] = useState("");
+  /**
+   * 收款码订单面板：下单返回的备注码 + 两张收款码 + 提示。收款码只在下单时下发，订单列表里没有，
+   * 所以关掉面板不清订单：在本次使用期间，还能从「待转账订单」里点「看收款码」再打开
+   */
+  const [manualOrder, setManualOrder] = useState<ManualOrder | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  /** 收款码图片的宽高比（地址 → 宽 / 高）：图片加载完记下，面板和放大层共用 */
+  const [qrSizes, setQrSizes] = useState<Record<string, number>>({});
+  /** 正在放大看的收款码；zoomVisible 单独管弹层开合，关的时候图片留在原处淡出 */
+  const [zoomQr, setZoomQr] = useState<QrItem | null>(null);
+  const [zoomVisible, setZoomVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [msgWarn, setMsgWarn] = useState(false);
@@ -220,19 +328,22 @@ export default function MeScreen() {
   const [syncing, setSyncing] = useState(false);
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [vip, setVip] = useState<VipStatus | null>(null);
-  const [pvPkgs, setPkgs] = useState<{ days: number; coins: number; permanent?: boolean; label?: string }[]>([]);
+  const [pvPkgs, setPkgs] = useState<VipPkg[]>([]);
   const [pkgPicked, setPkgPicked] = useState(0);
   const [vipBusy, setVipBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [vipMsg, setVipMsg] = useState("");
-  /** admin 只读：公开系统配置（/system/config + /system/features） */
+  /** admin 只读：公开系统配置（/system/config + /system/features + /vip/packages） */
   const [adminCfg, setAdminCfg] = useState<{
     currencyName: string;
     coinRatio: number;
+    /** 会员开关 + 档位（「会员」一行按档位显示） */
+    vipEnabled?: boolean;
+    vipPkgs: VipPkg[];
+    /** 旧的单档价格 / 时长：档位一个都没有（老版本服务端）时「会员」一行退回这个写法 */
     vipPriceCoins?: number;
     vipDurationHours?: number;
     paidRoomEnabled?: boolean;
-    categories?: string[];
     registrationEnabled?: boolean;
   } | null>(null);
   /** 直播收益：入口切换 + 场次分页列表（my-sessions，snake_case 字段原样使用） */
@@ -248,6 +359,9 @@ export default function MeScreen() {
   const update = useAppUpdate();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const checkingUpdateRef = useRef(false);
+  /** 收款码面板和放大层量尺寸用；放大层盖到状态栏下面，上下要留出安全区的位置 */
+  const { width: winW, height: winH } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
 
   /** 场次列表首页（进收益页时拉取） */
   const loadSessions = useCallback(async () => {
@@ -289,10 +403,10 @@ export default function MeScreen() {
   const load = useCallback(async () => {
     const [w, o, s, v, pkgs] = await Promise.all([
       walletApi.balance().catch(() => null),
-      api.get<Order[]>("/payment/orders").catch(() => [] as Order[]),
+      paymentApi.orders().catch(() => [] as PaymentOrder[]),
       systemApi.config().catch(() => null),
       vipApi.status().catch(() => null), // 后端 VIP 接口未就绪时容错不崩
-      vipApi.packages().then((r) => r.packages ?? []).catch(() => [] as { days: number; coins: number }[]),
+      vipApi.packages().then((r) => r.packages ?? []).catch(() => [] as VipPkg[]),
     ]);
     if (w) setCoins(w.coins);
     setOrders(o);
@@ -305,22 +419,42 @@ export default function MeScreen() {
     return w;
   }, []);
 
-  /** admin 只读配置：单独拉公开配置 + 功能开关，失败置 null 显示加载失败 */
+  /** 可用通道：只显示服务端「已配置且已启用」的，默认选收款码（没有就选第一个），跟网页一致 */
+  const loadProviders = useCallback(async () => {
+    try {
+      const r = await paymentApi.providers();
+      const list = Array.isArray(r?.providers)
+        ? r.providers.filter((x): x is string => typeof x === "string" && !!x)
+        : [];
+      setProviders(list);
+      setProvidersFailed(false);
+      // 当前选的通道后台关掉了的话，这里顺手换成能用的
+      setChannel((cur) => pickProvider(list, cur));
+    } catch {
+      // 没拉到：先按「没有通道」处理（下单按钮不可点），提示里给重试
+      setProviders((prev) => prev ?? []);
+      setProvidersFailed(true);
+    }
+  }, []);
+
+  /** admin 只读配置：单独拉公开配置 + 功能开关 + 会员档位，失败置 null 显示加载失败 */
   const loadAdminCfg = useCallback(async () => {
     if (!isAdmin) return;
-    const [cfg, feats] = await Promise.all([
+    const [cfg, feats, vipPkg] = await Promise.all([
       systemApi.config().catch(() => null),
       systemApi.features().catch(() => null),
+      vipApi.packages().catch(() => null),
     ]);
     setAdminCfg(
       cfg
         ? {
             currencyName: cfg.currencyName,
             coinRatio: cfg.coinRatio,
+            vipEnabled: vipPkg?.vipEnabled,
+            vipPkgs: vipPkg?.packages ?? [],
             vipPriceCoins: cfg.vipPriceCoins,
             vipDurationHours: cfg.vipDurationHours,
             paidRoomEnabled: cfg.paidRoomEnabled,
-            categories: cfg.categories,
             registrationEnabled: feats?.registrationEnabled,
           }
         : null,
@@ -329,18 +463,24 @@ export default function MeScreen() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadProviders();
+  }, [load, loadProviders]);
 
   useEffect(() => {
     void loadAdminCfg();
   }, [loadAdminCfg]);
 
-  /** 下单：网关渠道（epay/alipay/wechat）→ 解析 payResult 进入等待支付；manual → 走原收款码流程 */
+  /** 下单：收款码 → 面板里展示备注码 + 两张收款码；网关渠道（易支付 / 支付宝 / 微信…）→ 解析 payResult 进入等待支付 */
   const createOrder = async () => {
     const amount = Number(yuan);
     if (!Number.isFinite(amount) || amount <= 0) {
       setMsgWarn(true);
       setMsg("充值金额不合法");
+      return;
+    }
+    if (!channel) {
+      setMsgWarn(true);
+      setMsg("请选择支付方式");
       return;
     }
     setBusy(true);
@@ -350,44 +490,50 @@ export default function MeScreen() {
       const ratio = sys?.coinRatio ?? 100;
       const coins = Math.max(1, Math.round(amount * ratio));
       // 后端 create-order 收的是币数，不是金额
-      const r = await api.post<{ orderId: string; amount: number; coins: number; remarkCode: string; payResult?: PayResult }>(
-        "/payment/create-order",
-        { coins, provider: channel },
-      );
-      if (channel === "manual" || !r.payResult) {
+      const r = await paymentApi.createOrder(coins, channel);
+      if (channel === "manual") {
+        // 收款码：备注码、两张收款码、提示都在 payResult.payload 里。下单时间先记一个，订单列表到了以后用服务端记的
+        setGatewayOrder(null);
+        setManualOrder({ ...parseManualInfo(r), createdAt: serverNow() });
+        setManualOpen(true);
+      } else if (!r.payResult) {
         setMsg("下单成功：¥" + r.amount.toFixed(2) + " = " + r.coins + " 币，备注码 " + r.remarkCode);
-        await load();
-        return;
-      }
-      const pr = r.payResult;
-      if (pr.type === "qrcode") {
-        // 微信 Native：应用内展示二维码，扫码支付
-        setGatewayOrder({ orderId: r.orderId, amount: r.amount, coins: r.coins, provider: channel, kind: "qrcode", target: pr.payload });
-        setMsg("请用微信扫码支付");
-        setMsgWarn(false);
       } else {
-        // epay/alipay：表单（转 GET 跳转）或 url → 系统浏览器支付，付完手动返回 App
-        const url = pr.type === "url" ? pr.payload : formToGetUrl(pr.payload);
-        if (!url) {
-          setMsgWarn(true);
-          setMsg("渠道返回参数无法解析，请改用收款码渠道");
-          await load();
-          return;
-        }
-        setGatewayOrder({ orderId: r.orderId, amount: r.amount, coins: r.coins, provider: channel, kind: "redirect", target: url });
-        setMsg("正在打开支付页…");
-        setMsgWarn(false);
-        try {
-          await Linking.openURL(url);
-        } catch {
-          setMsgWarn(true);
-          setMsg("无法打开浏览器，请手动复制链接支付");
+        const pr = r.payResult;
+        if (pr.type === "qrcode") {
+          // 微信 Native：应用内展示二维码，扫码支付
+          setManualOrder(null);
+          setGatewayOrder({ orderId: r.orderId, amount: r.amount, coins: r.coins, provider: channel, kind: "qrcode", target: pr.payload });
+          setMsg("请用微信扫码支付");
+          setMsgWarn(false);
+        } else {
+          // form（易支付 / 支付宝）转成 GET 跳转，url（Stripe 等）直接用 → 系统浏览器支付，付完手动返回 App
+          const url = pr.type === "form" ? formToGetUrl(pr.payload) : pr.payload;
+          if (!url || !/^https?:\/\//i.test(url)) {
+            setMsgWarn(true);
+            setMsg("渠道返回参数无法解析，请改用其它支付方式");
+            await load();
+            return;
+          }
+          setManualOrder(null);
+          setGatewayOrder({ orderId: r.orderId, amount: r.amount, coins: r.coins, provider: channel, kind: "redirect", target: url });
+          setMsg("正在打开支付页…");
+          setMsgWarn(false);
+          try {
+            await Linking.openURL(url);
+          } catch {
+            setMsgWarn(true);
+            setMsg("无法打开浏览器，请手动复制链接支付");
+          }
         }
       }
       await load();
     } catch (e) {
       setMsgWarn(true);
       setMsg((e as Error).message);
+      // 下单失败不动原来的面板（收款码只在下单时下发，面板关了就找不回来）。
+      // 报的可能是「该支付方式不可用」（后台刚把这个通道关了）：刷新通道列表，顺手换成能用的
+      void loadProviders();
     } finally {
       setBusy(false);
     }
@@ -402,7 +548,7 @@ export default function MeScreen() {
     setMsg("");
     setMsgWarn(false);
     try {
-      const r = await api.post<{ status: string; coins?: number }>("/payment/order-sync", { orderId });
+      const r = await paymentApi.syncOrder(orderId);
       if (r.status === "paid") {
         setMsgWarn(false);
         setMsg("支付成功，到账 " + (r.coins ?? expectCoins) + " 币");
@@ -433,12 +579,16 @@ export default function MeScreen() {
     return syncOrderInternal(orderId, o?.coins ?? 0);
   };
 
+  /** 收款码订单「我已转账」：订单进入待核对，等管理员确认入账（面板里和「待转账订单」列表里都能点） */
   const claim = async (orderId: string) => {
     setBusy(true);
     try {
-      await api.post("/payment/claim", { orderId });
+      const r = await paymentApi.claim(orderId);
       setMsgWarn(false);
-      setMsg("已提交，等管理员核对到账");
+      // 已经入账的单再点「我已转账」：服务端原样返回已支付，照实说，别让人以为还在等核对
+      setMsg(r?.status === "paid" ? "这个订单已经到账了" : "已提交，等管理员核对到账");
+      // 在面板里提交的：这张单已经不是「待转账」了，面板收起
+      setManualOrder((prev) => (prev?.orderId === orderId ? null : prev));
       await load();
     } catch (e) {
       setMsgWarn(true);
@@ -447,6 +597,18 @@ export default function MeScreen() {
       setBusy(false);
     }
   };
+
+  /** 记下收款码图片的真实宽高比；同一张图只记一次（加载时反复回调也不多渲染） */
+  const rememberQrSize = useCallback((uri: string, width: number, height: number) => {
+    const ratio = width / height;
+    setQrSizes((prev) => (prev[uri] === ratio ? prev : { ...prev, [uri]: ratio }));
+  }, []);
+
+  const openZoom = (q: QrItem) => {
+    setZoomQr(q);
+    setZoomVisible(true);
+  };
+  const closeZoom = () => setZoomVisible(false);
 
   const vipActive = vip?.active === true;
   const vipPrice = vip?.priceCoins;
@@ -474,8 +636,25 @@ export default function MeScreen() {
     }
   };
 
-  const manualQr = channel === "alipay" ? sys?.manualQrAlipay : sys?.manualQrWechat;
-  const pending = orders.filter((o) => o.status === "pending" || o.status === "created");
+  /** 待转账订单：普通用户只列当前所选通道里没过期的，新的在前；admin 没有通道选择，看全部通道的 */
+  const pending = pendingTransfers(orders, isAdmin ? undefined : channel);
+
+  /** 收款码面板的下单时间：订单列表里有服务端记的值就用它（面板里存的是下单那一刻记的时间） */
+  const manualCreatedAt =
+    orders.find((o) => o.orderId === manualOrder?.orderId)?.createdAt ?? manualOrder?.createdAt;
+
+  /** 收款码面板里的两张码：支付宝、微信各一张（后台没上传的不列），点开放大 */
+  const manualQrs = manualOrder
+    ? [
+        { key: "alipay", label: "支付宝", uri: absoluteUrl(manualOrder.qrAlipay) },
+        { key: "wechat", label: "微信", uri: absoluteUrl(manualOrder.qrWechat) },
+      ].filter((q): q is QrItem => !!q.uri)
+    : [];
+  /** 面板里缩略图的宽度上限：两张并排时平分一行（屏宽减去页面边距、卡片内边距和两张之间的间距），只有一张时放宽 */
+  const qrMaxW = manualQrs.length > 1 ? Math.floor((winW - 32 - 28 - 20) / 2) : Math.min(220, winW - 32 - 28);
+  /** 放大层的图片尺寸上限：宽度占满（左右各留 12），高度扣掉上下安全区和标题、关闭按钮的位置 */
+  const zoomMaxW = winW - 24;
+  const zoomMaxH = Math.max(160, winH - insets.top - insets.bottom - 150);
 
   /** 更新入口的文案：检查更新 / 正在下载 / 安装新版本（调起过安装器后是「重新安装」） */
   const upd = update.state;
@@ -640,9 +819,12 @@ export default function MeScreen() {
         >
           <Text style={styles.link}>刷新</Text>
         </Pressable>
-        <Pressable hitSlop={8} style={styles.headerLink} onPress={() => setServerOpen(true)}>
-          <Text style={styles.link}>服务器</Text>
-        </Pressable>
+        {/* 写死了服务器地址的包不显示「服务器」入口：地址是运营方的配置，不该给用户看（维护者走登录页长按 Logo） */}
+        {!hasBuiltInServer() ? (
+          <Pressable hitSlop={8} style={styles.headerLink} onPress={() => setServerOpen(true)}>
+            <Text style={styles.link}>服务器</Text>
+          </Pressable>
+        ) : null}
         <Text style={styles.headerChevron}>›</Text>
       </Pressable>
       <ServerScreen
@@ -684,23 +866,10 @@ export default function MeScreen() {
                 <Text style={styles.adminKey}>充值汇率</Text>
                 <Text style={styles.adminVal}>1 元 = {adminCfg.coinRatio} 币</Text>
               </View>
+              {/* 会员按档位显示，跟网页后台概览的徽标一个口径（档位来自 /vip/packages） */}
               <View style={styles.adminRow}>
-                <Text style={styles.adminKey}>VIP 价格</Text>
-                <Text style={styles.adminVal}>
-                  {adminCfg.vipPriceCoins !== undefined ? adminCfg.vipPriceCoins + " 币" : "--"}
-                </Text>
-              </View>
-              <View style={styles.adminRow}>
-                <Text style={styles.adminKey}>VIP 时长</Text>
-                <Text style={styles.adminVal}>
-                  {adminCfg.vipDurationHours !== undefined ? adminCfg.vipDurationHours + " 小时" : "--"}
-                </Text>
-              </View>
-              <View style={styles.adminRow}>
-                <Text style={styles.adminKey}>广场分区</Text>
-                <Text style={[styles.adminVal, { flex: 1, textAlign: "right" }]}>
-                  {(adminCfg.categories && adminCfg.categories.length > 0 ? adminCfg.categories.join(" / ") : "--")}
-                </Text>
+                <Text style={styles.adminKey}>会员</Text>
+                <Text style={styles.adminVal}>{vipTierText(adminCfg) || "--"}</Text>
               </View>
               <View style={styles.adminRow}>
                 <Text style={styles.adminKey}>开放注册</Text>
@@ -806,16 +975,33 @@ export default function MeScreen() {
       {!isAdmin ? (
       <>
       <Text style={styles.section}>充值</Text>
+      {/* 通道只列服务端「已配置且已启用」的，后台关掉的不再出现 */}
       <View style={styles.channelRow}>
-        {CHANNELS.map((c) => (
+        {providers === null ? (
+          <Text style={styles.sub}>支付渠道加载中…</Text>
+        ) : providers.length === 0 ? (
           <Pressable
-            key={c.key}
-            style={[styles.channel, channel === c.key && styles.channelActive]}
-            onPress={() => setChannel(c.key)}
+            onPress={() => {
+              // 两种情况都允许点一下重试（后台一个通道都没开时，点了只是再问一次）
+              setProviders(null);
+              void loadProviders();
+            }}
           >
-            <Text style={[styles.channelText, channel === c.key && { color: "#fff" }]}>{c.label}</Text>
+            <Text style={styles.sub}>
+              {providersFailed ? "支付渠道加载失败，点此重试" : "管理员还没有开通任何支付渠道"}
+            </Text>
           </Pressable>
-        ))}
+        ) : (
+          providers.map((p) => (
+            <Pressable
+              key={p}
+              style={[styles.channel, channel === p && styles.channelActive]}
+              onPress={() => setChannel(p)}
+            >
+              <Text style={[styles.channelText, channel === p && { color: "#fff" }]}>{providerLabel(p)}</Text>
+            </Pressable>
+          ))
+        )}
       </View>
 
       {/* 快捷金额 */}
@@ -840,16 +1026,63 @@ export default function MeScreen() {
           placeholder="充值金额（元）"
           placeholderTextColor="#6b7280"
         />
-        <Pressable style={styles.btn} onPress={() => void createOrder()} disabled={busy}>
+        <Pressable style={styles.btn} onPress={() => void createOrder()} disabled={busy || !channel}>
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.btnText}>下单</Text>}
         </Pressable>
       </View>
+
+      {/* 收款码订单面板：备注码 + 支付宝 / 微信两张收款码，转完账在这里提交核对 */}
+      {manualOrder && manualOpen ? (
+        <View style={styles.payCard}>
+          <Text style={styles.payTitle}>
+            扫码转账 · ¥{manualOrder.amount.toFixed(2)} → {manualOrder.coins}{" "}
+            {manualOrder.currencyName || sys?.currencyName || "币"}
+          </Text>
+          <Text style={styles.payOrderId}>
+            下单时间 {fmtOrderTime(manualCreatedAt)} · 订单号 {manualOrder.orderId}
+          </Text>
+          <Text style={styles.remarkHint}>转账时把下面这串备注码填在转账备注里，管理员按它核对到账</Text>
+          <View style={styles.remarkBox}>
+            <Text style={styles.remarkCode} selectable>{manualOrder.remarkCode}</Text>
+          </View>
+          {manualQrs.length > 0 ? (
+            <View style={styles.qrRow}>
+              {manualQrs.map((q) => (
+                <View key={q.key} style={styles.qrItem}>
+                  <QrImage
+                    uri={q.uri}
+                    ratio={qrSizes[q.uri]}
+                    maxW={qrMaxW}
+                    maxH={QR_MAX_H}
+                    onSize={rememberQrSize}
+                    onPress={() => openZoom(q)}
+                  />
+                  <Text style={styles.qrTip}>{q.label} · 点开放大</Text>
+                </View>
+              ))}
+            </View>
+          ) : (
+            <Text style={styles.msgWarn}>没有拿到收款码图片，请换一个通道充值</Text>
+          )}
+          {manualOrder.tip ? <Text style={styles.qrTip}>{manualOrder.tip}</Text> : null}
+          <Pressable
+            style={[styles.btn, styles.paySyncBtn, busy && { opacity: 0.6 }]}
+            disabled={busy}
+            onPress={() => void claim(manualOrder.orderId)}
+          >
+            {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.btnText}>我已转账，提交核对</Text>}
+          </Pressable>
+          <Pressable style={styles.payCancel} onPress={() => setManualOpen(false)}>
+            <Text style={styles.payCancelText}>收起（订单还在，可在下方「待转账订单」里点「看收款码」再打开）</Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       {/* 网关订单：等待支付 */}
       {gatewayOrder ? (
         <View style={styles.payCard}>
           <Text style={styles.payTitle}>
-            等待支付 · ¥{gatewayOrder.amount.toFixed(2)} → {gatewayOrder.coins} 币（{PROV_TEXT[gatewayOrder.provider] ?? gatewayOrder.provider}）
+            等待支付 · ¥{gatewayOrder.amount.toFixed(2)} → {gatewayOrder.coins} 币（{providerLabel(gatewayOrder.provider)}）
           </Text>
           {gatewayOrder.kind === "qrcode" ? (
             <View style={styles.qrBox}>
@@ -883,22 +1116,10 @@ export default function MeScreen() {
           </Pressable>
         </View>
       ) : null}
-
-      {/* manual 渠道：保持原收款码流程 */}
-      {channel === "manual" ? (
-        manualQr && absoluteUrl(manualQr) ? (
-          <View style={styles.qrBox}>
-            <Image source={{ uri: absoluteUrl(manualQr)! }} style={styles.qr} resizeMode="contain" />
-            <Text style={styles.qrTip}>{sys?.manualPayTip || "扫码转账，备注订单备注码"}</Text>
-          </View>
-        ) : (
-          <Text style={styles.sub}>后台还未配置收款码</Text>
-        )
-      ) : null}
       </>
       ) : null}
 
-      {/* 待转账订单：manual 渠道走收款码核账，网关渠道提供查单按钮 */}
+      {/* 待转账订单：只列当前所选通道里没过期的（新的在前）；收款码渠道在这里「我已转账」，网关渠道提供查单按钮 */}
       {pending.length > 0 ? (
         <>
           <Text style={styles.section}>待转账订单</Text>
@@ -906,15 +1127,23 @@ export default function MeScreen() {
             <View key={o.orderId} style={styles.order}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.orderTitle}>
-                  ¥{o.amount.toFixed(2)} → {o.coins} 币 · {PROV_TEXT[o.provider] ?? o.provider}
+                  ¥{o.amount.toFixed(2)} → {o.coins} 币 · {providerLabel(o.provider)}
                 </Text>
-                <Text style={styles.sub}>备注码 {o.remarkCode}</Text>
+                <Text style={styles.sub}>{fmtOrderTime(o.createdAt)} 下单 · 备注码 {o.remarkCode}</Text>
               </View>
               {o.provider === "manual" ? (
                 !isAdmin ? (
-                  <Pressable style={styles.btnSmall} onPress={() => void claim(o.orderId)}>
-                    <Text style={styles.btnText}>我已转账</Text>
-                  </Pressable>
+                  <>
+                    {/* 收款码只在下单时下发：还留着的这一单才能再看，更早的订单只能提交核对 */}
+                    {manualOrder?.orderId === o.orderId && !manualOpen ? (
+                      <Pressable style={[styles.btnSmall, styles.btnGhost]} onPress={() => setManualOpen(true)}>
+                        <Text style={styles.btnSmallText}>看收款码</Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable style={styles.btnSmall} onPress={() => void claim(o.orderId)}>
+                      <Text style={styles.btnText}>我已转账</Text>
+                    </Pressable>
+                  </>
                 ) : null
               ) : (
                 <Pressable
@@ -937,7 +1166,7 @@ export default function MeScreen() {
         <View key={o.orderId} style={styles.order}>
           <View style={{ flex: 1 }}>
             <Text style={styles.orderTitle}>
-              ¥{o.amount.toFixed(2)} · {o.coins} 币 · {PROV_TEXT[o.provider] ?? o.provider}
+              ¥{o.amount.toFixed(2)} · {o.coins} 币 · {providerLabel(o.provider)}
             </Text>
             <Text style={styles.sub}>{o.remarkCode}</Text>
           </View>
@@ -967,6 +1196,37 @@ export default function MeScreen() {
       >
         <Text style={styles.btnText}>退出登录</Text>
       </Pressable>
+
+      {/* 收款码放大层：全屏，图片按真实比例尽量放大；点空白处、「关闭」或安卓返回键收起 */}
+      <Modal
+        visible={zoomVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={closeZoom}
+      >
+        <Pressable
+          style={[styles.zoomMask, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 }]}
+          onPress={closeZoom}
+        >
+          <Text style={styles.zoomTitle}>{zoomQr?.label ?? ""}收款码</Text>
+          {/* 拦住冒泡：点图片本身不关闭 */}
+          <Pressable onPress={() => undefined}>
+            {zoomQr ? (
+              <QrImage
+                uri={zoomQr.uri}
+                ratio={qrSizes[zoomQr.uri]}
+                maxW={zoomMaxW}
+                maxH={zoomMaxH}
+                onSize={rememberQrSize}
+              />
+            ) : null}
+          </Pressable>
+          <Pressable style={styles.zoomClose} hitSlop={10} onPress={closeZoom}>
+            <Text style={styles.zoomCloseText}>✕ 关闭</Text>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </ScrollView>
   );
 }
@@ -1018,6 +1278,9 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   btnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
+  /** 和实心小按钮并排的次要按钮：透明底、描边 */
+  btnGhost: { backgroundColor: "transparent", borderWidth: 1, borderColor: "#475569", marginRight: 8 },
+  btnSmallText: { color: "#cbd5e1", fontWeight: "600", fontSize: 12 },
   channelRow: { flexDirection: "row", gap: 8, marginTop: 4, flexWrap: "wrap" },
   channel: {
     paddingHorizontal: 14,
@@ -1039,9 +1302,34 @@ const styles = StyleSheet.create({
   quickChipActive: { backgroundColor: "#2563eb", borderColor: "#2563eb" },
   quickChipText: { color: "#94a3b8", fontSize: 13, fontWeight: "600" },
   qrBox: { alignItems: "center", marginTop: 14 },
-  qr: { width: 180, height: 180, backgroundColor: "#fff", borderRadius: 10 },
+  /* 收款码图片：尺寸由图片的真实宽高比算出来（见 fitRatio），这里只管白底和圆角；不裁切，整张图都要能看见 */
+  qr: { backgroundColor: "#fff", borderRadius: 10, alignItems: "center", justifyContent: "center" },
+  qrFailed: { color: "#64748b", fontSize: 12 },
+  qrRow: { flexDirection: "row", justifyContent: "center", alignItems: "flex-start", gap: 20 },
+  qrItem: { alignItems: "center" },
+  remarkHint: { color: "#94a3b8", fontSize: 12, marginTop: 12, textAlign: "center" },
+  remarkBox: {
+    marginTop: 8,
+    marginBottom: 14,
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: "#fbbf24",
+    alignItems: "center",
+  },
+  /* 安卓的字间距加在每个字后面（最后一个字后面也多一截），补一个左边距让备注码看着居中 */
+  remarkCode: { color: "#1c1206", fontSize: 26, fontWeight: "800", letterSpacing: 6, marginLeft: 6 },
   qrMatrix: { backgroundColor: "#fff", borderRadius: 10, padding: 8 },
   qrTip: { color: "#94a3b8", fontSize: 12, marginTop: 8, textAlign: "center" },
+  /* 收款码放大层（标题在上、图片居中、关闭在下） */
+  zoomMask: { flex: 1, backgroundColor: "rgba(2,6,17,.92)", alignItems: "center", justifyContent: "space-between" },
+  zoomTitle: { color: "#e2e8f0", fontSize: 15, fontWeight: "700" },
+  zoomClose: {
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    backgroundColor: "rgba(148,163,184,.15)",
+  },
+  zoomCloseText: { color: "#e2e8f0", fontSize: 14 },
   payCard: {
     backgroundColor: "#101a2e",
     borderRadius: 14,
