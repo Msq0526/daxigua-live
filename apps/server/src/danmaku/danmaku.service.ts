@@ -62,6 +62,16 @@ export function spamReason(
 
 @Injectable()
 export class DanmakuService {
+  /** 上一条弹幕的时间戳：同一毫秒内连发多条时用它 +1，保证 zset 分数严格递增 */
+  private lastMsgTs = 0;
+
+  /** 单调递增的消息时间戳：分数相同的话 zset 会退化成按 JSON 字符串排序，recent() 的顺序就乱了 */
+  private nextMsgTs(): number {
+    const now = Date.now();
+    this.lastMsgTs = now > this.lastMsgTs ? now : this.lastMsgTs + 1;
+    return this.lastMsgTs;
+  }
+
   async send(input: {
     roomId: string;
     content: string;
@@ -111,6 +121,7 @@ export class DanmakuService {
       throw new BizException(ErrorCode.ROOM_MUTED, `${reason}，已被禁言 ${Math.round(durationSec / 60)} 分钟`);
     }
 
+    const ts = this.nextMsgTs();
     const msg: DanmakuMessage = {
       id: `d_${Date.now().toString(36)}${randomInt(0, 1e6).toString(36)}`,
       roomId: input.roomId,
@@ -121,7 +132,7 @@ export class DanmakuService {
       avatar: user ? user.avatarUrl : input.avatar,
       color: pickColor(identity),
       content: masked.text,
-      ts: Date.now(),
+      ts,
     };
 
     // 写入 + 截断 + 更新时间戳合并为一次 pipeline 往返
