@@ -14,6 +14,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -22,12 +23,21 @@ import {
   danmakuApi,
   loadToken,
   roomApi,
+  systemApi,
   watchHeartbeat,
   type DanmakuItem,
   type PvBusy,
   type RoomDetail,
 } from "../api/client";
-import { mediaHost, mediaSecure, normalizeStreamUrl, socketBase, withPlayToken } from "../config";
+import { paidRoomApi } from "../api/paid-room";
+import {
+  mediaHost,
+  mediaSecure,
+  normalizeStreamUrl,
+  platformStreamUrl,
+  socketBase,
+  withPlayToken,
+} from "../config";
 import {
   restoreBeautyParams,
   saveBeautyParams,
@@ -58,6 +68,11 @@ interface Props {
 const ICE_WAIT_MS = 2000;
 /** 开播页弹幕区最多显示几条 */
 const CHAT_LINES = 8;
+/** 付费直播每分钟价格的范围（与服务端 paidToggle 的校验一致：1..1000，小数会被向下取整，所以界面上只让填整数） */
+const PAID_PRICE_MIN = 1;
+const PAID_PRICE_MAX = 1000;
+/** 没设过价格（关闭付费时服务端会把价格清零）时输入框里的默认值 */
+const PAID_PRICE_DEFAULT = 10;
 
 type Phase = "idle" | "connecting" | "live" | "error";
 
@@ -127,7 +142,7 @@ function friendlyError(e: unknown): string {
  */
 
 /** 开播页的底部弹层 */
-type Sheet = "mic" | "call" | "beauty" | null;
+type Sheet = "mic" | "call" | "beauty" | "paid" | null;
 export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const [roomId, setRoomId] = useState(roomIdProp ?? "");
   const [room, setRoom] = useState<RoomDetail | null>(null);
@@ -235,6 +250,78 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
 
   const [sheet, setSheet] = useState<Sheet>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
+
+  // ---- 付费直播设置：工具栏「付费」→ 弹层里开关 + 每分钟价格 → 保存（POST /room/:id/paid-toggle） ----
+  const [paidOn, setPaidOn] = useState(false);
+  const [paidPrice, setPaidPrice] = useState(String(PAID_PRICE_DEFAULT));
+  const [paidSaving, setPaidSaving] = useState(false);
+  const [paidMsg, setPaidMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  /** 付费直播的全局开关 + 货币名（/system/config）。开关关着时不出「付费」入口——服务端也会拒绝保存 */
+  const [paidCfg, setPaidCfg] = useState<{ enabled: boolean; currencyName: string }>({
+    enabled: false,
+    currencyName: "币",
+  });
+  useEffect(() => {
+    // paidRoomEnabled 在 /system/config 里（/system/features 没有这一项）。拉不到配置按关闭处理
+    let cancelled = false;
+    systemApi
+      .config()
+      .then((c) => {
+        if (!cancelled) {
+          setPaidCfg({ enabled: c.paidRoomEnabled !== false, currencyName: c.currencyName || "币" });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  /** 这个房间现在是不是付费直播中（工具栏按钮的小圆点 / 打开弹层时的初始值） */
+  const paidIsOn = !!room?.isPaid;
+
+  /** 打开弹层：按房间当前的状态回填（当前状态取自房间详情的 isPaid / pricePerMinCoins） */
+  const openPaid = useCallback(() => {
+    setPaidOn(paidIsOn);
+    // 关着的时候服务端把价格清零了，输入框里给个默认值，再开不用重新想
+    setPaidPrice(String(room?.pricePerMinCoins || PAID_PRICE_DEFAULT));
+    setPaidMsg(null);
+    setSheet("paid");
+  }, [paidIsOn, room?.pricePerMinCoins]);
+
+  const savePaid = useCallback(async () => {
+    if (!room) {
+      setPaidMsg({ text: "还没拿到直播间信息，请退出后重新进入开播页", ok: false });
+      return;
+    }
+    // 开着才收价格，界面上的校验和服务端一致；关着时服务端不收价格（直接清零）
+    let price = 0;
+    if (paidOn) {
+      const raw = paidPrice.trim();
+      price = Number(raw);
+      if (!/^\d+$/.test(raw) || price < PAID_PRICE_MIN || price > PAID_PRICE_MAX) {
+        setPaidMsg({
+          text: `每分钟价格需为 ${PAID_PRICE_MIN}~${PAID_PRICE_MAX} 的整数（${paidCfg.currencyName}/分钟）`,
+          ok: false,
+        });
+        return;
+      }
+    }
+    setPaidSaving(true);
+    setPaidMsg(null);
+    try {
+      const r = await paidRoomApi.toggle(room.id, paidOn, price);
+      setRoom((prev) => (prev ? { ...prev, isPaid: r.isPaid, pricePerMinCoins: r.pricePerMinCoins } : prev));
+      setPaidMsg(
+        r.isPaid
+          ? { text: `已保存：付费直播已开启，${r.pricePerMinCoins} ${paidCfg.currencyName}/分钟`, ok: true }
+          : { text: "已保存：付费直播已关闭，观众免费观看", ok: true },
+      );
+    } catch (e) {
+      setPaidMsg({ text: (e as Error).message || "保存失败，请稍后重试", ok: false });
+    } finally {
+      setPaidSaving(false);
+    }
+  }, [room, paidOn, paidPrice, paidCfg.currencyName]);
 
   // ---- 直播中的房间消息：弹幕 / 礼物 / 在线人数 / 麦位与通话变化 ----
   const [chat, setChat] = useState<DanmakuItem[]>([]);
@@ -545,7 +632,8 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
                 <View key={n} style={styles.seatTile}>
                   <WhepPlayer
                     whepUrl={withPlayToken(normalizeStreamUrl(seat.whepUrl), playSid)}
-                    hlsUrl={withPlayToken(normalizeStreamUrl(seat.playbackUrl), playSid)}
+                    // 麦位的流是平台自己的：主机名对不上也按站点源带凭据
+                    hlsUrl={platformStreamUrl(normalizeStreamUrl(seat.playbackUrl), playSid)}
                     // 在麦 = 这路流应该马上就有：审批刚通过时对方还没推上来（WHEP 404），播放器要重试等它
                     live
                     controls={false}
@@ -614,6 +702,47 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
     </View>
   );
 
+  /** 付费直播设置弹层：开关 + 每分钟价格 + 保存 */
+  const paidSheet = (
+    <View>
+      <Text style={styles.sheetHint}>
+        开启后观众观看按分钟扣费（每满 1 分钟结算一次），收入计入你的账户；会员不免费、没有试看，游客和余额不足的观众看不了。
+      </Text>
+      <View style={styles.paidRow}>
+        <Text style={styles.paidRowText}>付费直播</Text>
+        <Switch
+          value={paidOn}
+          onValueChange={setPaidOn}
+          disabled={paidSaving}
+          trackColor={{ false: "#334155", true: "#2563eb" }}
+          thumbColor={paidOn ? "#93c5fd" : "#64748b"}
+          style={styles.paidSwitch}
+        />
+      </View>
+      <Text style={[styles.paidRowText, styles.paidLabel]}>
+        每分钟价格（{paidCfg.currencyName}/分钟，{PAID_PRICE_MIN}~{PAID_PRICE_MAX} 的整数）
+      </Text>
+      <TextInput
+        value={paidPrice}
+        onChangeText={setPaidPrice}
+        keyboardType="number-pad"
+        maxLength={4}
+        placeholder={String(PAID_PRICE_DEFAULT)}
+        placeholderTextColor="#475569"
+        editable={paidOn && !paidSaving}
+        style={[styles.input, (!paidOn || paidSaving) && styles.disabled]}
+      />
+      {paidMsg ? <Text style={paidMsg.ok ? styles.sheetOk : styles.sheetError}>{paidMsg.text}</Text> : null}
+      <Pressable
+        style={[styles.btn, paidSaving && styles.btnDisabled]}
+        disabled={paidSaving}
+        onPress={() => void savePaid()}
+      >
+        <Text style={styles.btnText}>{paidSaving ? "保存中…" : "保存付费设置"}</Text>
+      </Pressable>
+    </View>
+  );
+
   if (live || phase === "connecting") {
     return (
       <View style={[styles.root, { paddingBottom: insets.bottom }]}>
@@ -669,7 +798,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
                 <View key={s.id} style={styles.pip}>
                   <WhepPlayer
                     whepUrl={withPlayToken(normalizeStreamUrl(s.whepUrl), playSid)}
-                    hlsUrl={withPlayToken(normalizeStreamUrl(s.playbackUrl), playSid)}
+                    hlsUrl={platformStreamUrl(normalizeStreamUrl(s.playbackUrl), playSid)}
                     live
                     controls={false}
                     style={styles.pipVideo}
@@ -773,7 +902,7 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
           )}
         </View>
 
-        {/* 入口：连麦 / 私密通话 / 美颜 */}
+        {/* 入口：连麦 / 私密通话 / 美颜 / 付费 */}
         {live ? (
           <View style={styles.tools}>
             <ToolButton icon="🎙️" label="连麦" badge={micPending.length} active={sheet === "mic"} onPress={() => setSheet("mic")} />
@@ -786,6 +915,10 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
               onPress={() => setSheet("call")}
             />
             <ToolButton icon="💄" label="美颜" active={sheet === "beauty"} onPress={() => setSheet("beauty")} />
+            {/* 付费直播：全局开关关着时不显示（服务端也不让保存）；已开启时右上角亮小圆点 */}
+            {paidCfg.enabled && room?.roomType !== "redirect" ? (
+              <ToolButton icon="💰" label="付费" dot={paidIsOn} active={sheet === "paid"} onPress={openPaid} />
+            ) : null}
           </View>
         ) : null}
 
@@ -797,6 +930,9 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
         </BottomSheet>
         <BottomSheet visible={sheet === "beauty"} title="💄 美颜" onClose={closeSheet}>
           <BeautyPanel params={beautyParams} onChange={onBeautyChange} supported={beautySupported} />
+        </BottomSheet>
+        <BottomSheet visible={sheet === "paid"} title="💰 付费直播" onClose={closeSheet}>
+          {paidSheet}
         </BottomSheet>
 
         <Pressable style={[styles.btn, styles.endBtn]} onPress={end}>
@@ -1034,7 +1170,13 @@ const styles = StyleSheet.create({
   tools: { flexDirection: "row", paddingHorizontal: 8, paddingTop: 6 },
   /* 弹层内容 */
   sheetError: { color: "#ff6b6b", fontSize: 12, marginBottom: 8 },
+  sheetOk: { color: "#34d399", fontSize: 12, marginBottom: 8 },
   sheetHint: { color: "#8b97a8", fontSize: 12, lineHeight: 17, marginBottom: 10 },
+  /* 付费直播设置 */
+  paidRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 10 },
+  paidRowText: { color: "#e2e8f0", fontSize: 13 },
+  paidLabel: { marginBottom: 6 },
+  paidSwitch: { transform: [{ scaleX: 0.85 }, { scaleY: 0.85 }] },
   reqRow: { flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderRadius: 12, backgroundColor: "rgba(148,163,184,.07)", marginBottom: 8 },
   reqText: { flex: 1, color: "#e2e8f0", fontSize: 13 },
   seatRow: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
