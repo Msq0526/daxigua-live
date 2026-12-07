@@ -15,8 +15,10 @@ import { getPaymentOrder } from "../../common/payment-store";
 export class ManualProvider implements PaymentProvider {
   readonly name = "manual";
 
+  /** 后台至少传过一张收款码才算配置好（一张都没有时不对用户开放这个通道） */
   async isConfigured(): Promise<boolean> {
-    return true;
+    const cfg = await getBizConfig();
+    return !!(cfg.manual_qr_alipay || cfg.manual_qr_wechat);
   }
 
   async createOrder(order: {

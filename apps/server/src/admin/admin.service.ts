@@ -838,9 +838,9 @@ export class AdminService {
     return result;
   }
 
-  /** 订单列表（收款码渠道默认看"待核对"，也可按状态过滤） */
-  async listOrders(status?: string) {
-    const rows = await this.wallet.adminListOrders(status as never, 200);
+  /** 订单列表（收款码渠道默认看"待核对"，也可按状态 / 通道过滤） */
+  async listOrders(status?: string, provider?: string) {
+    const rows = await this.wallet.adminListOrders(status as never, 200, provider);
     return rows.map((o) => ({
       id: o.orderId,
       userId: o.userId,
@@ -853,6 +853,8 @@ export class AdminService {
       screenshotUrl: o.screenshotUrl,
       reviewedBy: o.reviewedBy,
       reviewedAt: o.reviewedAt,
+      tradeNo: o.tradeNo,
+      paidAt: o.paidAt,
       createdAt: o.createdAt,
     }));
   }
@@ -1053,13 +1055,17 @@ export class AdminService {
   private static readonly PAYMENT_FIELDS: Record<string, string[]> = {
     // mock 无凭据可配，仅支持启停（是否注册仍由 PAYMENT_MOCK_ENABLED/NODE_ENV 决定）
     mock: ["enabled"],
+    // 收款码没有网关凭据（图片在「收款与货币」卡片里传），这里只管启停
+    manual: ["enabled"],
     epay: ["pid", "key", "gateway", "enabled"],
     alipay: ["appId", "privateKey", "alipayPublicKey", "gateway", "enabled"],
+    wechat: ["appId", "mchId", "apiV3Key", "serialNo", "privateKey", "enabled"],
     stripe: ["secretKey", "webhookSecret", "currency", "enabled"],
   };
   private static readonly PAYMENT_SECRET_FIELDS = new Set([
     "key",
     "privateKey",
+    "apiV3Key",
     "secretKey",
     "webhookSecret",
   ]);
@@ -1091,11 +1097,13 @@ export class AdminService {
     const fields = AdminService.PAYMENT_FIELDS[provider];
     if (!fields) throw new BizException(ErrorCode.NOT_FOUND, "未知支付网关", 404);
     const key = Keys.paymentConfig(provider);
+    const stored = (await redis().hgetall(key)) ?? {};
     const changed: string[] = [];
     for (const f of fields) {
       if (!(f in partial)) continue;
       const v = String(partial[f] ?? "").trim();
       if (v.includes("••")) continue; // 掩码原样提交 = 未修改
+      if (v === (stored[f] ?? "")) continue; // 和原来一样：不写，也不算改动
       if (v === "") {
         await redis().hdel(key, f);
       } else {
@@ -1103,8 +1111,8 @@ export class AdminService {
       }
       changed.push(f);
     }
-    // 审计只记字段名，不落密钥明文
-    await writeAdminAuditLog("payment_config_update", adminId, { provider, changed });
+    // 审计只记真正改了的字段名，不落密钥明文；什么都没改就不记
+    if (changed.length > 0) await writeAdminAuditLog("payment_config_update", adminId, { provider, changed });
     return this.getPaymentConfig(provider);
   }
 

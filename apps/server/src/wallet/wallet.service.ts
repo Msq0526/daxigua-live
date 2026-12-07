@@ -12,6 +12,7 @@ import {
   getWithdrawal,
   listPaymentOrders,
   listWithdrawals,
+  markPaymentOrderPaid,
   setPaymentOrderStatus,
   setWithdrawalStatus,
   withdrawalCoins,
@@ -21,6 +22,29 @@ import {
 import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
+
+/** 单笔充值币数上限（按 1 元 = 100 币算是一万元） */
+export const MAX_ORDER_COINS = 1_000_000;
+/** 用户提交的付款说明 / 截图地址长度上限（列宽 255 / 512） */
+const PAYER_NOTE_MAX = 100;
+const SCREENSHOT_URL_MAX = 500;
+
+/**
+ * 付款截图地址只认两种：本站上传目录下的相对路径，或完整的 http(s) 地址。
+ * 拒绝 javascript: / data: 这类——后台点开用户提交的内容不能变成执行脚本。
+ */
+export function validScreenshotUrl(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string") throw new BizException(ErrorCode.INVALID_AMOUNT, "截图地址无效");
+  const url = raw.trim();
+  if (!url) return undefined;
+  if (url.length > SCREENSHOT_URL_MAX) throw new BizException(ErrorCode.INVALID_AMOUNT, "截图地址过长");
+  const ok =
+    (/^\/uploads(-[a-z]+)?\/[\w./-]+\.(png|jpe?g|webp)$/i.test(url) && !url.includes("..")) ||
+    (/^https?:\/\/[^\s"'<>]+$/i.test(url) && !/["'<>\\\s]/.test(url));
+  if (!ok) throw new BizException(ErrorCode.INVALID_AMOUNT, "截图地址无效");
+  return url;
+}
 
 @Injectable()
 export class WalletService {
@@ -53,43 +77,57 @@ export class WalletService {
     return { ok: true };
   }
 
-  /** 下单：订单落 MySQL，再由渠道生成支付参数（收款码 / 表单 / 跳转链接） */
+  /** 下单：先校验通道，订单落 MySQL，再由渠道生成支付参数（收款码 / 表单 / 跳转链接） */
   async createOrder(userId: string, coins: number, provider: string) {
-    if (!Number.isFinite(coins) || coins <= 0) {
+    const coinCount = Number(coins);
+    // 币数必须是正整数：小数会记出「半个币」的订单，也挡住 NaN / Infinity / 科学计数法字符串
+    if (!Number.isInteger(coinCount) || coinCount <= 0) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额无效");
+    }
+    if (coinCount > MAX_ORDER_COINS) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, `单笔最多充值 ${MAX_ORDER_COINS} 币`);
     }
     const cfg = await this.system.getConfig();
     const rate = Number(cfg.gift_coin_ratio ?? 100) || 100; // 1 元 = rate 币
-    const amount = Math.round((coins / rate) * 100) / 100; // 元
-    if (amount <= 0) throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额过小");
+    const amount = Math.round((coinCount / rate) * 100) / 100; // 元
+    if (amount < 0.01) throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额过小");
+
+    // 通道不可用（没启用 / 没配置 / 不存在）要在写订单之前拦住。
+    // 通道名先去掉两头的空格再用：校验时去了、落库和下单时没去的话，会先写下一张订单再报「未知网关」
+    const name = String(provider ?? "").trim();
+    await this.payment.assertOrderable(name);
 
     const order = await createPaymentOrder({
       userId,
       amountFen: Math.round(amount * 100),
-      coins,
+      coins: coinCount,
       rate,
-      provider,
+      provider: name,
     });
 
-    const payResult = await this.payment.createOrder(provider, {
+    const payResult = await this.payment.createOrder(name, {
       orderId: order.id,
       amount: order.amount,
-      coins,
-      subject: `充值 ${coins} ${cfg.currency_name ?? "星币"}`,
+      coins: coinCount,
+      subject: `充值 ${coinCount} ${cfg.currency_name ?? "星币"}`,
     });
 
     return {
       orderId: order.id,
       amount: order.amount,
-      coins,
+      coins: coinCount,
       remarkCode: order.remarkCode,
       payResult,
     };
   }
 
-  /** 我的充值订单 */
-  async myOrders(userId: string, limit = 20) {
-    const rows = await listPaymentOrders({ userId, limit });
+  /** 我的充值订单；provider 给了就只看这个通道的（App 的「待转账订单」只列当前所选通道） */
+  async myOrders(userId: string, limit = 20, provider?: string) {
+    const rows = await listPaymentOrders({
+      userId,
+      limit,
+      ...(provider ? { provider: String(provider).slice(0, 32) } : {}),
+    });
     return rows.map((o) => ({
       orderId: o.id,
       amount: o.amount,
@@ -99,6 +137,7 @@ export class WalletService {
       remarkCode: o.remarkCode,
       createdAt: o.createdAt,
       reviewedAt: o.reviewedAt,
+      paidAt: o.paidAt,
     }));
   }
 
@@ -115,13 +154,19 @@ export class WalletService {
     if (order.status === "expired" || order.status === "failed") {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "订单已关闭，请重新下单");
     }
-    await claimPaymentOrder(orderId, input);
+    // 用户提交的内容先过长度和格式：这些会原样显示在后台核账页面
+    const payerNote =
+      input.payerNote === undefined || input.payerNote === null ? undefined : String(input.payerNote).trim();
+    if (payerNote !== undefined && payerNote.length > PAYER_NOTE_MAX) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, `付款说明最多 ${PAYER_NOTE_MAX} 字`);
+    }
+    await claimPaymentOrder(orderId, { payerNote: payerNote || undefined, screenshotUrl: validScreenshotUrl(input.screenshotUrl) });
     return { status: "pending_review" as const };
   }
 
-  /** 管理员：按状态查订单（收款码核账用） */
-  async adminListOrders(status?: OrderStatus, limit = 100) {
-    const rows = await listPaymentOrders({ status, limit });
+  /** 管理员：按状态 / 通道查订单（收款码核账、对网关流水用） */
+  async adminListOrders(status?: OrderStatus, limit = 100, provider?: string) {
+    const rows = await listPaymentOrders({ status, provider, limit });
     return rows.map((o) => ({
       orderId: o.id,
       userId: o.userId,
@@ -134,6 +179,8 @@ export class WalletService {
       screenshotUrl: o.screenshotUrl,
       reviewedBy: o.reviewedBy,
       reviewedAt: o.reviewedAt,
+      tradeNo: o.tradeNo,
+      paidAt: o.paidAt,
       createdAt: o.createdAt,
     }));
   }
@@ -153,14 +200,16 @@ export class WalletService {
       if (order.status === "expired" || order.status === "failed" || order.status === "refunded") {
         throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, `订单已关闭（${order.status}），拒绝入账`);
       }
-      if (expectAmount !== undefined && Math.abs(order.amount - expectAmount) > 0.001) {
+      // 金额不一致一律拒绝：写成「不满足一致」而不是「满足不一致」，回调里带了算不出数字的金额（NaN）也落在拒绝这边
+      if (expectAmount !== undefined && !(Math.abs(order.amount - expectAmount) <= 0.001)) {
         throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, "金额不一致");
       }
 
       await applyBalanceDelta(order.userId, { coins: order.coins, totalRecharged: order.coins });
       const b = await getBalance(order.userId);
       await addTransaction(order.userId, "recharge", order.coins, b.coins, `${orderId}@${tradeNo}`);
-      await setPaymentOrderStatus(orderId, "paid");
+      // 状态和交易号、支付时间一起写：核账时能直接对网关流水
+      await markPaymentOrderPaid(orderId, tradeNo);
       // 充值等级：累计充值定级 + 当月累计充值额（严格续费制），同步免费连麦次数
       const { onRecharge } = await import("../common/level-store");
       await onRecharge(order.userId, order.coins).catch(() => undefined);
@@ -174,6 +223,12 @@ export class WalletService {
     const verified = await this.payment.verifyCallback(provider, payload);
     const orderId = verified.orderId;
     if (!orderId) throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, "订单号缺失");
+    // 回调的通道必须和下单的通道一致：用 A 通道的签名给 B 通道的订单入账，一律不认
+    const order = await getPaymentOrder(orderId);
+    if (!order) throw new BizException(ErrorCode.NOT_FOUND, "订单不存在", 404);
+    if (order.status !== "paid" && order.provider !== provider) {
+      throw new BizException(ErrorCode.PAYMENT_VERIFY_FAILED, "订单与支付通道不一致");
+    }
 
     const r = await this.creditOrder(orderId, verified.providerTradeNo, verified.amount);
     if (r.alreadyPaid) {

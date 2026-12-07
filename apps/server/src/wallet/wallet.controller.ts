@@ -61,14 +61,15 @@ export class WalletController {
     @Body() body: { coins: number; provider: string },
   ) {
     await assertRateLimit(`create-order:${req.user!.sub}`, 10, 60, "下单太频繁，请稍后再试");
-    return this.wallet.createOrder(req.user!.sub, body.coins, body.provider ?? "manual");
+    // 币数在这里转成数字再传下去：请求体里给字符串 "100" 也按 100 处理，其余非法值由服务层拒绝
+    return this.wallet.createOrder(req.user!.sub, Number(body?.coins), String(body?.provider ?? ""));
   }
 
-  /** 我的充值订单（含收款码备注码与审核状态） */
+  /** 我的充值订单（含收款码备注码与审核状态）；?provider= 只看某个通道的 */
   @Get("payment/orders")
   @UseGuards(AuthGuard)
-  myOrders(@Req() req: AuthedRequest, @Query("limit") limit?: string) {
-    return this.wallet.myOrders(req.user!.sub, Number(limit ?? 20));
+  myOrders(@Req() req: AuthedRequest, @Query("limit") limit?: string, @Query("provider") provider?: string) {
+    return this.wallet.myOrders(req.user!.sub, Number(limit ?? 20), provider);
   }
 
   /** 用户声明已转账（收款码渠道）→ 订单进入待人工核对 */

@@ -143,10 +143,16 @@ export class WechatProvider implements PaymentProvider {
       out_trade_no?: string;
       transaction_id?: string;
       trade_state?: string;
+      mchid?: string;
+      appid?: string;
       amount?: { total?: number };
     };
-    if (tx.trade_state && tx.trade_state !== "SUCCESS") {
-      throw new BizException(ERR_CALLBACK_IGNORED, `微信支付交易状态：${tx.trade_state}`);
+    // 必须明确是支付成功、而且是本商户号 / 本应用的交易，缺字段或不匹配都不入账
+    if (tx.trade_state !== "SUCCESS") {
+      throw new BizException(ERR_CALLBACK_IGNORED, `微信支付交易状态：${tx.trade_state ?? "(缺状态)"}`);
+    }
+    if ((tx.mchid && tx.mchid !== cfg.mchId) || (tx.appid && tx.appid !== cfg.appId)) {
+      throw new BizException(5001, "微信支付回调的商户号 / 应用不匹配");
     }
     return {
       orderId: tx.out_trade_no ?? "",

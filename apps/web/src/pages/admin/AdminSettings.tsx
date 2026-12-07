@@ -15,6 +15,7 @@ interface Features {
 }
 
 const PAY_PROVIDERS = [
+  { value: "manual", label: "收款码（人工核账）" },
   { value: "epay", label: "易支付" },
   { value: "alipay", label: "支付宝" },
   { value: "wechat", label: "微信支付" },
@@ -22,6 +23,8 @@ const PAY_PROVIDERS = [
 ] as const;
 
 const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
+  // 收款码没有网关凭据：图片在「收款与货币」卡片里上传，这里只管启停
+  manual: {},
   epay: { pid: "商户 PID", key: "商户密钥", gateway: "网关地址（https://…）" },
   alipay: {
     appId: "AppID",
@@ -38,6 +41,9 @@ const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
   },
   stripe: { secretKey: "Secret Key", webhookSecret: "Webhook Secret", currency: "计费货币（默认 usd）" },
 };
+
+/** 输入时也不回显的密钥字段 */
+const PAY_SECRET_FIELDS = new Set(["key", "privateKey", "apiV3Key", "secretKey", "webhookSecret"]);
 
 /** 站点与 OAuth 登录：保存于 system:config，优先于环境变量，即时生效 */
 const SITE_FIELDS: { key: string; label: string; placeholder?: string }[] = [
@@ -1139,8 +1145,8 @@ export default function AdminSettings() {
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <h3>支付网关</h3>
           <p className="muted small" style={{ margin: "0 0 12px" }}>
-            各网关相互独立，可同时启用任意多个；配置保存在数据库并即时生效，优先于环境变量；
-            密钥回显为掩码，留空提交表示清除（回退环境变量）。
+            各通道相互独立，可同时启用任意多个；配置保存在服务端并即时生效，优先于环境变量；
+            <strong>停用的通道用户端不再显示，也不能用它下单</strong>。密钥回显为掩码，留空提交表示清除（回退环境变量）。
           </p>
           {gateways.length > 0 && (
             <div className="flex wrap" style={{ gap: 6, marginBottom: 14 }}>
@@ -1156,7 +1162,7 @@ export default function AdminSettings() {
             </div>
           )}
           <div className="field" style={{ maxWidth: 260 }}>
-            <label>网关</label>
+            <label>通道</label>
             <select
               className="select"
               value={payProvider}
@@ -1169,19 +1175,23 @@ export default function AdminSettings() {
               ))}
             </select>
           </div>
-          <div className="grid grid-3">
-            {Object.entries(PAY_FIELD_LABELS[payProvider] ?? {}).map(([field, label]) => (
-              <div className="field" key={field}>
-                <label>{label}</label>
-                <input
-                  className="input"
-                  value={payConfig[field] ?? ""}
-                  spellCheck={false}
-                  onChange={(e) => setPayConfig({ ...payConfig, [field]: e.target.value })}
-                />
-              </div>
-            ))}
-          </div>
+          {Object.keys(PAY_FIELD_LABELS[payProvider] ?? {}).length > 0 && (
+            <div className="grid grid-3">
+              {Object.entries(PAY_FIELD_LABELS[payProvider] ?? {}).map(([field, label]) => (
+                <div className="field" key={field}>
+                  <label>{label}</label>
+                  <input
+                    className="input"
+                    type={PAY_SECRET_FIELDS.has(field) ? "password" : "text"}
+                    value={payConfig[field] ?? ""}
+                    spellCheck={false}
+                    autoComplete="off"
+                    onChange={(e) => setPayConfig({ ...payConfig, [field]: e.target.value })}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
           <label className="switch" style={{ margin: "4px 0 16px" }}>
             <input
               type="checkbox"
@@ -1191,10 +1201,10 @@ export default function AdminSettings() {
               }
             />
             <span className="track" />
-            启用该网关（停用后不在充值页展示，已有订单的回调/查单不受影响）
+            启用该通道（停用后用户端不显示、不能下单；已有订单的回调 / 查单不受影响）
           </label>
           <button className="btn btn-primary" onClick={savePayConfig}>
-            保存网关配置
+            保存通道配置
           </button>
         </div>
         <div className="card" style={{ gridColumn: "1 / -1" }}>

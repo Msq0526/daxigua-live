@@ -1,4 +1,4 @@
-import { createHash } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 import type { PaymentOrderStatus, PaymentProvider, PayResult, VerifiedPayment } from "@starlive/shared";
 import { BizException } from "../../common/errors";
 import { getAppBaseUrl } from "../../common/runtime-config";
@@ -7,6 +7,13 @@ import { asCallback, gatewayConfig, paymentForm } from "../common";
 
 function md5(input: string): string {
   return createHash("md5").update(input).digest("hex");
+}
+
+/** 定长时间比较，不按字符提前返回（签名比对不该泄露「前几位对了」） */
+function safeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
 /** 易支付（彩虹易支付等）通用 MD5 签名：参数按 key 排序拼接后追加密钥 */
@@ -61,18 +68,23 @@ export class EpayProvider implements PaymentProvider {
   }
 
   async verifyCallback(payload: unknown): Promise<VerifiedPayment> {
-    const { key } = await this.loadConfig();
+    const { pid, key } = await this.loadConfig();
     const { body } = asCallback(payload);
     const params = Object.fromEntries(
       Object.entries(body).map(([k, v]) => [k, String(v)]),
     );
     const receivedSign = params.sign ?? "";
     const expected = epaySign(params, key);
-    if (!receivedSign || receivedSign !== expected) {
+    if (!receivedSign || !safeEqual(receivedSign, expected)) {
       throw new BizException(5001, "易支付验签失败");
     }
-    if (params.trade_status && params.trade_status !== "TRADE_SUCCESS") {
-      throw new BizException(5001, `易支付交易未成功：${params.trade_status}`);
+    // 商户号对不上（同一易支付平台上别的商户的通知）不认：签名是按本站密钥算的，这一条只是双保险
+    if (params.pid && params.pid !== pid) {
+      throw new BizException(5001, "易支付商户号不匹配");
+    }
+    // 必须明确写着交易成功才认：缺了这个字段同样拒绝（等待中的通知也带签名，验签通过不代表付成功）
+    if (params.trade_status !== "TRADE_SUCCESS") {
+      throw new BizException(5001, `易支付交易未成功：${params.trade_status ?? "(缺状态)"}`);
     }
     return {
       orderId: params.out_trade_no ?? "",

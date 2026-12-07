@@ -27,6 +27,10 @@ export interface PaymentOrderRow {
   reviewedBy?: string;
   reviewedAt?: number;
   createdAt: number;
+  /** 网关交易号（入账时记）；收款码人工核账的记 admin_<管理员id> */
+  tradeNo?: string;
+  /** 入账时间 */
+  paidAt?: number;
 }
 
 interface RawOrder {
@@ -43,6 +47,8 @@ interface RawOrder {
   reviewed_by: string | null;
   reviewed_at: string | number | null;
   created_at: string | number;
+  trade_no?: string | null;
+  paid_at?: string | number | null;
 }
 
 function mapOrder(r: RawOrder): PaymentOrderRow {
@@ -60,6 +66,8 @@ function mapOrder(r: RawOrder): PaymentOrderRow {
     reviewedBy: r.reviewed_by ?? undefined,
     reviewedAt: r.reviewed_at ? Number(r.reviewed_at) : undefined,
     createdAt: Number(r.created_at),
+    tradeNo: r.trade_no ?? undefined,
+    paidAt: r.paid_at ? Number(r.paid_at) : undefined,
   };
 }
 
@@ -142,8 +150,42 @@ export async function setPaymentOrderStatus(
   );
 }
 
+/** 入账：状态置为已支付，同时记下网关交易号和支付时间（核账时对网关流水用） */
+export async function markPaymentOrderPaid(orderId: string, tradeNo: string): Promise<void> {
+  const now = Date.now();
+  await exec(
+    `UPDATE payment_orders SET status = 'paid', trade_no = ?, paid_at = ?, updated_at = ? WHERE id = ?`,
+    [tradeNo.slice(0, 80), now, now, orderId],
+  );
+}
+
+/**
+ * 把长时间没完成的订单置为已过期，返回关闭了几笔。
+ * 网关订单（易支付 / 支付宝 / 微信 / Stripe）半小时没付就作废——支付页面早失效了；
+ * 收款码订单留两小时，用户转账可能慢。待核对的订单（用户已说「我转了」）不动，等管理员处理。
+ */
+export async function expireStalePaymentOrders(opts: {
+  gatewayTtlMs: number;
+  manualTtlMs: number;
+  now?: number;
+}): Promise<number> {
+  const now = opts.now ?? Date.now();
+  const gateway = await exec(
+    `UPDATE payment_orders SET status = 'expired', updated_at = ?
+      WHERE status = 'pending' AND provider <> 'manual' AND created_at < ?`,
+    [now, now - opts.gatewayTtlMs],
+  );
+  const manual = await exec(
+    `UPDATE payment_orders SET status = 'expired', updated_at = ?
+      WHERE status = 'pending' AND provider = 'manual' AND created_at < ?`,
+    [now, now - opts.manualTtlMs],
+  );
+  return Number(gateway.affectedRows ?? 0) + Number(manual.affectedRows ?? 0);
+}
+
 export async function listPaymentOrders(opts: {
   status?: OrderStatus;
+  provider?: string;
   userId?: string;
   limit?: number;
 }): Promise<PaymentOrderRow[]> {
@@ -152,6 +194,10 @@ export async function listPaymentOrders(opts: {
   if (opts.status) {
     where.push("status = ?");
     params.push(opts.status);
+  }
+  if (opts.provider) {
+    where.push("provider = ?");
+    params.push(opts.provider);
   }
   if (opts.userId) {
     where.push("user_id = ?");

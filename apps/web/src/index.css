@@ -953,6 +953,17 @@ code {
   overscroll-behavior: contain;
 }
 
+/* 充值页的收款码：外面是「点开放大」的按钮，但看上去就是一张图 */
+.qr-btn {
+  display: block;
+  padding: 0;
+  margin: 0 auto;
+  border: 0;
+  background: none;
+  line-height: 0;
+  cursor: zoom-in;
+}
+
 @keyframes modal-in {
   from {
     opacity: 0;

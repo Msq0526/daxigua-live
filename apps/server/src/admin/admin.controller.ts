@@ -292,8 +292,8 @@ export class AdminController {
 
   @Get("orders")
   @AdminPerm("orders.read")
-  orders(@Query("status") status?: string) {
-    return this.admin.listOrders(status);
+  orders(@Query("status") status?: string, @Query("provider") provider?: string) {
+    return this.admin.listOrders(status, provider);
   }
 
   @Post("order-complete")

@@ -118,8 +118,9 @@ export class StripeProvider implements PaymentProvider {
       throw new BizException(ERR_CALLBACK_IGNORED, `忽略事件：${event.type}`);
     }
     const session = event.data.object;
-    if (session.payment_status && session.payment_status !== "paid") {
-      throw new BizException(ERR_CALLBACK_IGNORED, `支付未完成：${session.payment_status}`);
+    // 必须明确写着已支付才认，缺字段同样不入账
+    if (session.payment_status !== "paid") {
+      throw new BizException(ERR_CALLBACK_IGNORED, `支付未完成：${session.payment_status ?? "(缺状态)"}`);
     }
     return {
       orderId: session.metadata?.orderId ?? session.client_reference_id ?? "",

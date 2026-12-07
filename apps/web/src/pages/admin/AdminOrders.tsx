@@ -12,8 +12,11 @@ interface Order {
   status: string;
   remarkCode?: string;
   payerNote?: string;
+  screenshotUrl?: string;
   reviewedBy?: string;
   reviewedAt?: number;
+  tradeNo?: string;
+  paidAt?: number;
   createdAt: number;
 }
 
@@ -23,6 +26,7 @@ const STATUS_TABS = [
   { label: "⏳ 待支付", value: "pending" },
   { label: "✅ 已入账", value: "paid" },
   { label: "❌ 已驳回", value: "failed" },
+  { label: "⌛ 已过期", value: "expired" },
 ];
 
 const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
@@ -34,11 +38,42 @@ const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
   refunded: { text: "已退款", cls: "badge-danger" },
 };
 
+/** 通道的中文名（订单里存的是代码）；没列到的原样显示 */
+const PROVIDER_LABEL: Record<string, string> = {
+  manual: "收款码",
+  epay: "易支付",
+  alipay: "支付宝",
+  wechat: "微信支付",
+  stripe: "Stripe",
+  mock: "测试网关",
+};
+
+/**
+ * 用户提交的截图地址只有两种能点开：本站上传目录下的路径、完整的 http(s) 地址。
+ * 别的（javascript: / data: 等）只当文字显示——老数据可能没经过服务端校验。
+ */
+function safeScreenshotUrl(raw?: string): string | null {
+  const url = (raw ?? "").trim();
+  if (/^\/uploads(-[a-z]+)?\/[\w./-]+$/i.test(url)) return url;
+  if (/^https?:\/\/[^\s"'<>]+$/i.test(url)) return url;
+  return null;
+}
+
 const PAGE_SIZE = 20;
+const fmtTime = (ts?: number) =>
+  ts ? new Date(ts).toLocaleString("zh-CN", { hour12: false }) : "";
+/** 表格里用短一点的写法（不带年份和秒），这一页列太多 */
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const fmtShort = (ts?: number) => {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
 
 export default function AdminOrders() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [status, setStatus] = useState("");
+  const [provider, setProvider] = useState("");
   const [keyword, setKeyword] = useState("");
   const [error, setError] = useState("");
   const [page, setPage] = useState(1);
@@ -77,15 +112,20 @@ export default function AdminOrders() {
   const kw = keyword.trim().toLowerCase();
   const shown = orders
     .filter((o) => !status || o.status === status)
+    .filter((o) => !provider || o.provider === provider)
     .filter(
       (o) =>
         !kw ||
         o.id.toLowerCase().includes(kw) ||
         o.userId.toLowerCase().includes(kw) ||
-        (o.remarkCode ?? "").toLowerCase().includes(kw),
+        (o.remarkCode ?? "").toLowerCase().includes(kw) ||
+        (o.tradeNo ?? "").toLowerCase().includes(kw) ||
+        (o.payerNote ?? "").toLowerCase().includes(kw),
     )
     .sort((a, b) => b.createdAt - a.createdAt);
 
+  // 通道筛选只列这批订单里出现过的通道
+  const providersInView = [...new Set(orders.map((o) => o.provider))];
   const paidTotal = shown.filter((o) => o.status === "paid").reduce((s, o) => s + o.amount, 0);
   const pendingReview = orders.filter((o) => o.status === "pending_review").length;
   const pageCount = pageCountOf(shown.length, PAGE_SIZE);
@@ -99,8 +139,8 @@ export default function AdminOrders() {
         </h2>
         <input
           className="input"
-          style={{ width: 240 }}
-          placeholder="🔍 搜索订单号 / 用户 / 备注码…"
+          style={{ width: 260 }}
+          placeholder="🔍 订单号 / 用户 / 备注码 / 交易号 / 付款说明…"
           value={keyword}
           onChange={(e) => {
             setKeyword(e.target.value);
@@ -108,7 +148,7 @@ export default function AdminOrders() {
           }}
         />
       </div>
-      <div className="flex between wrap" style={{ marginBottom: 16 }}>
+      <div className="flex between wrap" style={{ marginBottom: 8 }}>
         <div className="chips">
           {STATUS_TABS.map((s) => (
             <button
@@ -123,6 +163,31 @@ export default function AdminOrders() {
             </button>
           ))}
         </div>
+      </div>
+      <div className="flex between wrap" style={{ marginBottom: 16 }}>
+        <div className="chips">
+          <button
+            className={`chip${provider === "" ? " active" : ""}`}
+            onClick={() => {
+              setProvider("");
+              setPage(1);
+            }}
+          >
+            全部通道
+          </button>
+          {providersInView.map((p) => (
+            <button
+              key={p}
+              className={`chip${provider === p ? " active" : ""}`}
+              onClick={() => {
+                setProvider(p);
+                setPage(1);
+              }}
+            >
+              {PROVIDER_LABEL[p] ?? p}
+            </button>
+          ))}
+        </div>
         <div className="flex">
           <span className="muted small">
             {shown.length} 笔 · 已入账合计 ¥{paidTotal.toFixed(2)}
@@ -133,17 +198,33 @@ export default function AdminOrders() {
             onClick={() =>
               downloadCsv(
                 `orders_${new Date().toISOString().slice(0, 10)}.csv`,
-                ["订单号", "用户ID", "金额(元)", "币数", "渠道", "状态", "备注码", "付款说明", "创建时间"],
+                [
+                  "订单号",
+                  "用户ID",
+                  "金额(元)",
+                  "币数",
+                  "通道",
+                  "状态",
+                  "备注码",
+                  "付款说明",
+                  "网关交易号",
+                  "创建时间",
+                  "支付时间",
+                  "付款截图",
+                ],
                 shown.map((o) => [
                   o.id,
                   o.userId,
                   o.amount,
                   o.coins,
-                  o.provider,
+                  PROVIDER_LABEL[o.provider] ?? o.provider,
                   STATUS_LABEL[o.status]?.text ?? o.status,
                   o.remarkCode ?? "",
                   o.payerNote ?? "",
-                  new Date(o.createdAt).toLocaleString("zh-CN", { hour12: false }),
+                  o.tradeNo ?? "",
+                  fmtTime(o.createdAt),
+                  fmtTime(o.paidAt),
+                  safeScreenshotUrl(o.screenshotUrl) ?? "",
                 ]),
               )
             }
@@ -156,14 +237,15 @@ export default function AdminOrders() {
       <div className="table-wrap">
         <table className="table">
           <thead>
-            <tr>
+            {/* 这一列列数多：表头和状态、时间都不折行，窄屏幕上整张表横向滚动 */}
+            <tr style={{ whiteSpace: "nowrap" }}>
               <th>订单号</th>
               <th>用户</th>
               <th>金额</th>
               <th>币数</th>
-              <th>渠道</th>
+              <th>通道 / 网关交易号</th>
               <th>备注码</th>
-              <th>付款说明</th>
+              <th>付款说明 / 截图</th>
               <th>状态</th>
               <th>时间</th>
               <th>操作</th>
@@ -177,41 +259,62 @@ export default function AdminOrders() {
                 </td>
               </tr>
             )}
-            {paged.map((o) => (
-              <tr key={o.id}>
-                <td className="muted small">{o.id}</td>
-                <td className="muted small">{o.userId}</td>
-                <td>¥{o.amount}</td>
-                <td>⭐ {o.coins}</td>
-                <td>
-                  <span className="badge">{o.provider}</span>
-                </td>
-                <td className="muted small">{o.remarkCode ?? "-"}</td>
-                <td className="muted small" style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {o.payerNote ?? "-"}
-                </td>
-                <td>
-                  <span className={`badge ${STATUS_LABEL[o.status]?.cls ?? ""}`}>
-                    {STATUS_LABEL[o.status]?.text ?? o.status}
-                  </span>
-                </td>
-                <td className="muted small">
-                  {new Date(o.createdAt).toLocaleString("zh-CN", { hour12: false })}
-                </td>
-                <td>
-                  {(o.status === "pending" || o.status === "pending_review") && (
-                    <div className="flex">
-                      <button className="btn btn-sm btn-primary" onClick={() => complete(o.id)}>
-                        确认入账
-                      </button>
-                      <button className="btn btn-sm" onClick={() => reject(o.id)}>
-                        驳回
-                      </button>
+            {paged.map((o) => {
+              const shot = safeScreenshotUrl(o.screenshotUrl);
+              return (
+                <tr key={o.id} style={{ whiteSpace: "nowrap" }}>
+                  <td className="muted small" style={{ maxWidth: 150, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    {o.id}
+                  </td>
+                  <td className="muted small" style={{ maxWidth: 130, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    {o.userId}
+                  </td>
+                  <td>¥{o.amount}</td>
+                  <td>⭐ {o.coins}</td>
+                  <td style={{ maxWidth: 160, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    <span className="badge">{PROVIDER_LABEL[o.provider] ?? o.provider}</span>
+                    {o.tradeNo && <div className="muted small">{o.tradeNo}</div>}
+                  </td>
+                  <td className="muted small">{o.remarkCode ?? "-"}</td>
+                  <td className="muted small" style={{ maxWidth: 220 }}>
+                    <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {o.payerNote ?? "-"}
                     </div>
-                  )}
-                </td>
-              </tr>
-            ))}
+                    {shot && (
+                      <a href={shot} target="_blank" rel="noopener noreferrer" className="small" style={{ display: "inline-block", marginTop: 4 }}>
+                        <img
+                          src={shot}
+                          alt="付款截图"
+                          style={{ display: "block", maxHeight: 72, maxWidth: 160, borderRadius: 6, border: "1px solid rgba(var(--fg-rgb), .15)" }}
+                        />
+                        <span className="muted">查看付款截图</span>
+                      </a>
+                    )}
+                  </td>
+                  <td>
+                    <span className={`badge ${STATUS_LABEL[o.status]?.cls ?? ""}`}>
+                      {STATUS_LABEL[o.status]?.text ?? o.status}
+                    </span>
+                  </td>
+                  <td className="muted small">
+                    下单 {fmtShort(o.createdAt)}
+                    {o.paidAt && <div>支付 {fmtShort(o.paidAt)}</div>}
+                  </td>
+                  <td>
+                    {(o.status === "pending" || o.status === "pending_review") && (
+                      <div className="flex">
+                        <button className="btn btn-sm btn-primary" onClick={() => complete(o.id)}>
+                          确认入账
+                        </button>
+                        <button className="btn btn-sm" onClick={() => reject(o.id)}>
+                          驳回
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

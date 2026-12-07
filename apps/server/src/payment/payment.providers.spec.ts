@@ -1,11 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
-import { createHash, createSign, generateKeyPairSync } from "node:crypto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createCipheriv, createHash, createHmac, createSign, generateKeyPairSync } from "node:crypto";
 
 /**
  * 支付网关验签函数正确性（本地 RSA 密钥对自签自验，不依赖真实商户密钥）：
- *   epay：MD5(key 排序拼接) —— 正确签名过、错签拒、漏签拒、trade_status 非成功拒
+ *   epay：MD5(key 排序拼接) —— 正确签名过、错签拒、漏签拒、trade_status 非成功或缺状态都拒
  *   alipay：RSA2(SHA256) —— 正确签名过、篡改参数拒、app_id 不匹配拒、交易状态处理
+ *   wechat：APIv3 密钥 AES-256-GCM 解密（解密成功即真实）+ 交易状态 / 商户号 / 应用核对
+ *   stripe：HMAC-SHA256 签名 + 5 分钟时间窗 + 只有 payment_status = paid 才入账
  *   伪造 provider 名 → PaymentService.get 抛错（绝不能静默回退）
+ *   下单前的通道校验：不存在 / 没启用 / 没配置 一律拒绝，对外不区分原因
  *
  * config.ts 在模块加载时把 process.env 快照进 config 对象，测试中改 env 无效，
  * 因此 mock 掉 ./config/config（可变对象，用例内直接改字段），
@@ -43,15 +46,26 @@ const cfg = vi.hoisted(() => ({
 
 vi.mock("../config/config", () => ({ config: cfg }));
 
+/** 后台保存的通道启用状态：payment:config:<通道> → enabled */
+const redisState = vi.hoisted(() => ({ enabled: {} as Record<string, string | null> }));
+
 vi.mock("../common/redis", () => ({
   redis: vi.fn(() => ({
-    hget: vi.fn(async () => null),
+    hget: vi.fn(async (key: string, field: string) => (field === "enabled" ? redisState.enabled[key] ?? null : null)),
     hgetall: vi.fn(async () => ({})),
   })),
 }));
 
+/** 站点业务配置（收款码图片存这里）：收款码通道「已配置」= 至少传过一张收款码 */
+const biz = vi.hoisted(() => ({ cfg: {} as Record<string, string> }));
+vi.mock("../common/config-store", () => ({
+  getBizConfig: vi.fn(async () => biz.cfg),
+}));
+
 import { EpayProvider } from "./providers/epay";
 import { AlipayProvider } from "./providers/alipay";
+import { WechatProvider } from "./providers/wechat";
+import { StripeProvider } from "./providers/stripe";
 import { PaymentService } from "./payment.service";
 
 /** 生成一对本地 RSA 密钥（应用私钥 + 支付宝公钥的角色分配：同一对自签自验） */
@@ -141,6 +155,39 @@ describe("epay MD5 验签", () => {
     });
   });
 
+  it("没写 trade_status（等待中 / 已签名的非成功通知）→ 同样拒绝：验签通过不代表付成功", async () => {
+    const p = await makeEpay();
+    const params: Record<string, string> = {
+      pid: EPAY.pid,
+      out_trade_no: "ord_epay_nostatus",
+      money: "10.00",
+      trade_no: "GW2",
+      sign_type: "MD5",
+    };
+    params.sign = epaySignClient(params, EPAY.key);
+    await expect(p.verifyCallback({ body: params, rawBody: "", headers: {} })).rejects.toMatchObject({
+      code: 5001,
+      message: "易支付交易未成功：(缺状态)",
+    });
+  });
+
+  it("签名只认原值：大小写变了 / 多一个空格都不行", async () => {
+    const p = await makeEpay();
+    const params: Record<string, string> = {
+      pid: EPAY.pid,
+      out_trade_no: "ord_epay_case",
+      money: "10.00",
+      trade_status: "TRADE_SUCCESS",
+      trade_no: "GW3",
+      sign_type: "MD5",
+    };
+    params.sign = epaySignClient(params, EPAY.key);
+    const upper = await p.verifyCallback({ body: { ...params, sign: params.sign.toUpperCase() }, rawBody: "", headers: {} }).catch(() => "rejected");
+    expect(upper).toBe("rejected");
+    const padded = await p.verifyCallback({ body: { ...params, sign: `${params.sign} ` }, rawBody: "", headers: {} }).catch(() => "rejected");
+    expect(padded).toBe("rejected");
+  });
+
   it("trade_status 非 TRADE_SUCCESS → 拒绝", async () => {
     const p = await makeEpay();
     const params: Record<string, string> = {
@@ -152,6 +199,23 @@ describe("epay MD5 验签", () => {
     params.sign = epaySignClient(params, EPAY.key);
     await expect(p.verifyCallback({ body: params, rawBody: "", headers: {} })).rejects.toMatchObject({
       code: 5001,
+    });
+  });
+
+  it("通知里的商户号不是本站的（同一平台别的商户的通知）→ 拒绝", async () => {
+    const p = await makeEpay();
+    const params: Record<string, string> = {
+      pid: "20269999",
+      out_trade_no: "ord_x",
+      money: "10.00",
+      trade_status: "TRADE_SUCCESS",
+      trade_no: "GW9",
+      sign_type: "MD5",
+    };
+    params.sign = epaySignClient(params, EPAY.key);
+    await expect(p.verifyCallback({ body: params, rawBody: "", headers: {} })).rejects.toMatchObject({
+      code: 5001,
+      message: "易支付商户号不匹配",
     });
   });
 
@@ -256,6 +320,266 @@ describe("alipay RSA2 验签（本地密钥对自签自验）", () => {
     await expect(p.createOrder({ orderId: "ord_k", amount: 1, coins: 100, subject: "s" })).rejects.toThrow(
       /私钥无效/,
     );
+  });
+});
+
+/* ───────── 微信支付 v3 ───────── */
+const WECHAT = {
+  appId: "wxapp_0000000001",
+  mchId: "1900000109",
+  apiV3Key: "0123456789abcdef0123456789abcdef",
+  serialNo: "3A3F0A1B2C4D5E6F778899AABBCCDDEEFF001122",
+  privateKey,
+};
+
+function makeWechat(): WechatProvider {
+  cfg.wechatAppId = WECHAT.appId;
+  cfg.wechatMchId = WECHAT.mchId;
+  cfg.wechatApiV3Key = WECHAT.apiV3Key;
+  cfg.wechatSerialNo = WECHAT.serialNo;
+  cfg.wechatPrivateKey = privateKey;
+  return new WechatProvider();
+}
+
+/** 按微信支付 v3 的约定加密一份回调资源：APIv3 密钥 AES-256-GCM，nonce 12 字节，associated_data 是附加数据 */
+function wechatResource(tx: object, key = WECHAT.apiV3Key, associatedData = "transaction") {
+  const nonce = "nonce-123456";
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "utf8"), Buffer.from(nonce, "utf8"));
+  cipher.setAAD(Buffer.from(associatedData, "utf8"));
+  const sealed = Buffer.concat([cipher.update(JSON.stringify(tx), "utf8"), cipher.final(), cipher.getAuthTag()]);
+  return { ciphertext: sealed.toString("base64"), nonce, associated_data: associatedData };
+}
+
+const WX_TX = {
+  out_trade_no: "ord_wx_ok",
+  transaction_id: "4200002026111500000001",
+  trade_state: "SUCCESS",
+  mchid: WECHAT.mchId,
+  appid: WECHAT.appId,
+  amount: { total: 1000, currency: "CNY" },
+};
+const wechatCallback = (resource: unknown, eventType = "TRANSACTION.SUCCESS") => ({
+  body: { id: "evt-1", event_type: eventType, resource },
+  rawBody: "",
+  headers: {},
+});
+
+describe("微信支付 v3 回调", () => {
+  it("五项配置齐全才算已配置；缺任何一项回调一律不认", async () => {
+    expect(await makeWechat().isConfigured()).toBe(true);
+    cfg.wechatApiV3Key = "";
+    expect(await new WechatProvider().isConfigured()).toBe(false);
+    await expect(new WechatProvider().verifyCallback({ body: {} })).rejects.toMatchObject({ code: 5000 });
+  });
+
+  it("支付成功的通知：用 APIv3 密钥解密，解析出订单号 / 金额（分 → 元）/ 微信交易号", async () => {
+    const v = await makeWechat().verifyCallback(wechatCallback(wechatResource(WX_TX)));
+    expect(v).toEqual({ orderId: "ord_wx_ok", amount: 10, providerTradeNo: "4200002026111500000001" });
+  });
+
+  it("不是用本站 APIv3 密钥加密的（伪造 / 别的商户的通知）→ 解密失败", async () => {
+    const p = makeWechat();
+    await expect(p.verifyCallback(wechatCallback(wechatResource(WX_TX, "f".repeat(32))))).rejects.toMatchObject({
+      code: 5001,
+      message: expect.stringContaining("解密失败"),
+    });
+    // 密文是按「transaction」这个附加数据加密的，回调里把它换成别的：解密失败
+    const sealed = wechatResource(WX_TX);
+    await expect(
+      p.verifyCallback(wechatCallback({ ...sealed, associated_data: "other" })),
+    ).rejects.toMatchObject({ code: 5001, message: expect.stringContaining("解密失败") });
+  });
+
+  it("交易状态不是 SUCCESS、或者根本没写 → 忽略，不入账", async () => {
+    const p = makeWechat();
+    for (const trade_state of ["PAYERROR", "NOTPAY", "CLOSED", undefined]) {
+      await expect(
+        p.verifyCallback(wechatCallback(wechatResource({ ...WX_TX, trade_state }))),
+        String(trade_state),
+      ).rejects.toMatchObject({ code: 5102 });
+    }
+  });
+
+  it("商户号 / 应用不是本站的 → 拒绝", async () => {
+    const p = makeWechat();
+    await expect(
+      p.verifyCallback(wechatCallback(wechatResource({ ...WX_TX, mchid: "1900009999" }))),
+    ).rejects.toMatchObject({ code: 5001, message: "微信支付回调的商户号 / 应用不匹配" });
+    await expect(
+      p.verifyCallback(wechatCallback(wechatResource({ ...WX_TX, appid: "wx_other" }))),
+    ).rejects.toMatchObject({ code: 5001 });
+  });
+
+  it("退款通知等别的事件类型 → 忽略；缺加密数据 → 拒绝", async () => {
+    const p = makeWechat();
+    await expect(
+      p.verifyCallback(wechatCallback(wechatResource({ ...WX_TX, trade_state: "REFUND" }), "REFUND.SUCCESS")),
+    ).rejects.toMatchObject({ code: 5102 });
+    await expect(
+      p.verifyCallback({ body: { event_type: "TRANSACTION.SUCCESS", resource: { ciphertext: "x" } }, rawBody: "", headers: {} }),
+    ).rejects.toMatchObject({ code: 5001, message: "微信支付回调缺少加密数据" });
+  });
+});
+
+/* ───────── Stripe ───────── */
+const STRIPE = { secretKey: "sk_test_fake_key", webhookSecret: "whsec_fake_secret", currency: "usd" };
+
+function makeStripe(): StripeProvider {
+  cfg.stripeSecretKey = STRIPE.secretKey;
+  cfg.stripeWebhookSecret = STRIPE.webhookSecret;
+  cfg.stripeCurrency = STRIPE.currency;
+  return new StripeProvider();
+}
+
+/** 按 Stripe 的约定做一个 Webhook：v1 = HMAC-SHA256(签名密钥, `${t}.${原始报文}`) */
+function stripeCallback(
+  object: Record<string, unknown>,
+  opts: { type?: string; secret?: string; ageSec?: number } = {},
+) {
+  const rawBody = JSON.stringify({ type: opts.type ?? "checkout.session.completed", data: { object } });
+  const t = String(Math.floor(Date.now() / 1000) - (opts.ageSec ?? 0));
+  const v1 = createHmac("sha256", opts.secret ?? STRIPE.webhookSecret).update(`${t}.${rawBody}`).digest("hex");
+  return { rawBody, body: {}, headers: { "stripe-signature": `t=${t},v1=${v1}` } };
+}
+
+const SESSION = {
+  id: "cs_test_1",
+  payment_intent: "pi_1",
+  payment_status: "paid",
+  amount_total: 1000,
+  client_reference_id: "ord_stripe_ok",
+  metadata: { orderId: "ord_stripe_ok" },
+};
+
+describe("Stripe Webhook 验签", () => {
+  it("签名正确且已支付 → 解析订单号 / 金额（美分 → 元）/ payment_intent", async () => {
+    const v = await makeStripe().verifyCallback(stripeCallback(SESSION));
+    expect(v).toEqual({ orderId: "ord_stripe_ok", amount: 10, providerTradeNo: "pi_1" });
+  });
+
+  it("没写 payment_status / 还没付（延迟到账的付款方式）→ 忽略，不入账", async () => {
+    const p = makeStripe();
+    for (const payment_status of ["unpaid", "no_payment_required", undefined]) {
+      await expect(
+        p.verifyCallback(stripeCallback({ ...SESSION, payment_status })),
+        String(payment_status),
+      ).rejects.toMatchObject({ code: 5102 });
+    }
+  });
+
+  it("签名密钥不对 / 报文被改过 / 没带签名 → 拒绝", async () => {
+    const p = makeStripe();
+    await expect(p.verifyCallback(stripeCallback(SESSION, { secret: "whsec_attacker" }))).rejects.toMatchObject({
+      code: 5001,
+      message: "Stripe 验签失败",
+    });
+    // 签名是按 10 元算的，报文里的金额却被改成了 0.01
+    const honest = stripeCallback(SESSION);
+    await expect(p.verifyCallback({ ...honest, rawBody: honest.rawBody.replace("1000", "1") })).rejects.toMatchObject({
+      code: 5001,
+      message: "Stripe 验签失败",
+    });
+    await expect(p.verifyCallback({ rawBody: "{}", body: {}, headers: {} })).rejects.toMatchObject({
+      code: 5001,
+      message: "Stripe 签名缺失",
+    });
+  });
+
+  it("超过 5 分钟的旧签名 → 拒绝（挡住事后重放）", async () => {
+    const p = makeStripe();
+    await expect(p.verifyCallback(stripeCallback(SESSION, { ageSec: 301 }))).rejects.toMatchObject({
+      code: 5001,
+      message: "Stripe 签名已过期",
+    });
+    await expect(p.verifyCallback(stripeCallback(SESSION, { ageSec: 299 }))).resolves.toMatchObject({
+      orderId: "ord_stripe_ok",
+    });
+  });
+
+  it("别的事件类型 → 忽略；没配签名密钥 → 回调一律不认", async () => {
+    const p = makeStripe();
+    await expect(p.verifyCallback(stripeCallback(SESSION, { type: "checkout.session.expired" }))).rejects.toMatchObject({
+      code: 5102,
+    });
+    cfg.stripeWebhookSecret = "";
+    await expect(new StripeProvider().verifyCallback(stripeCallback(SESSION))).rejects.toMatchObject({ code: 5000 });
+  });
+});
+
+/* ───────── 下单前的通道校验 / 对外的通道列表 ───────── */
+describe("PaymentService：下单前的通道校验与对外的通道列表", () => {
+  beforeEach(() => {
+    cfg.paymentMockEnabled = false;
+    Object.assign(cfg, {
+      epayPid: "",
+      epayKey: "",
+      epayGateway: "",
+      alipayAppId: "",
+      alipayPrivateKey: "",
+      alipayPublicKey: "",
+      wechatAppId: "",
+      wechatMchId: "",
+      wechatApiV3Key: "",
+      wechatSerialNo: "",
+      wechatPrivateKey: "",
+      stripeSecretKey: "",
+      stripeWebhookSecret: "",
+    });
+    redisState.enabled = {};
+    biz.cfg = {};
+  });
+
+  it("没选通道 → 请选择支付方式", async () => {
+    const svc = new PaymentService();
+    for (const name of ["", "   "]) {
+      await expect(svc.assertOrderable(name)).rejects.toMatchObject({ code: 5000, message: "请选择支付方式" });
+    }
+  });
+
+  it("不存在的通道 / 没启用 / 没配置 → 同一句「该支付方式不可用」，不向外透露本站配了哪些通道", async () => {
+    cfg.epayPid = EPAY.pid;
+    cfg.epayKey = EPAY.key;
+    cfg.epayGateway = EPAY.gateway;
+    const svc = new PaymentService();
+    const unavailable = { code: 5000, message: "该支付方式不可用，请选择其它支付方式" };
+
+    await expect(svc.assertOrderable("nope")).rejects.toMatchObject(unavailable);
+    await expect(svc.assertOrderable("mock")).rejects.toMatchObject(unavailable); // 生产环境没注册测试网关
+    await expect(svc.assertOrderable("manual")).rejects.toMatchObject(unavailable); // 一张收款码都没传
+    await expect(svc.assertOrderable("alipay")).rejects.toMatchObject(unavailable); // 没配
+    redisState.enabled["payment:config:epay"] = "false"; // 后台把易支付停了
+    await expect(svc.assertOrderable("epay")).rejects.toMatchObject(unavailable);
+  });
+
+  it("已配置且启用 → 通过；通道名两头的空格不算", async () => {
+    cfg.epayPid = EPAY.pid;
+    cfg.epayKey = EPAY.key;
+    cfg.epayGateway = EPAY.gateway;
+    const svc = new PaymentService();
+    await expect(svc.assertOrderable(" epay ")).resolves.toBeUndefined();
+    redisState.enabled["payment:config:epay"] = "true";
+    await expect(svc.assertOrderable("epay")).resolves.toBeUndefined();
+  });
+
+  it("对外只列已配置且启用的通道；收款码通道传过图才算", async () => {
+    cfg.epayPid = EPAY.pid;
+    cfg.epayKey = EPAY.key;
+    cfg.epayGateway = EPAY.gateway;
+    const svc = new PaymentService();
+    expect(await svc.listProviders()).toEqual(["epay"]);
+    biz.cfg = { manual_qr_alipay: "/uploads/qr-ali.png" };
+    expect(await svc.listProviders()).toEqual(["manual", "epay"]);
+    redisState.enabled["payment:config:epay"] = "false";
+    expect(await svc.listProviders()).toEqual(["manual"]);
+  });
+
+  it("测试网关只在显式开启时才注册（生产默认关）", async () => {
+    await expect(new PaymentService().assertOrderable("mock")).rejects.toMatchObject({
+      message: "该支付方式不可用，请选择其它支付方式",
+    });
+    cfg.paymentMockEnabled = true;
+    await expect(new PaymentService().assertOrderable("mock")).resolves.toBeUndefined();
+    expect(await new PaymentService().listProviders()).toContain("mock");
   });
 });
 

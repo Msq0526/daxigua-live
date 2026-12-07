@@ -62,6 +62,23 @@ export class PaymentService {
     return out;
   }
 
+  /**
+   * 下单前的通道校验：必须存在、已配置、已启用。
+   * 要在写订单之前调用——先写订单再报错，会在库里留下一条永远付不了的「待支付」订单。
+   * 三种不可用的情况报同一句话，不向外透露本站配了哪些通道。
+   */
+  async assertOrderable(providerName: string): Promise<void> {
+    const name = String(providerName ?? "").trim();
+    if (!name) throw new BizException(5000, "请选择支付方式");
+    const provider = this.providers.get(name);
+    if (!provider || !(await this.gatewayEnabled(name))) {
+      throw new BizException(5000, "该支付方式不可用，请选择其它支付方式");
+    }
+    if (provider.isConfigured && !(await provider.isConfigured())) {
+      throw new BizException(5000, "该支付方式不可用，请选择其它支付方式");
+    }
+  }
+
   /** 后台总览：各网关的配置/启用状态 */
   async gatewayStatus(): Promise<{ provider: string; configured: boolean; enabled: boolean }[]> {
     const out: { provider: string; configured: boolean; enabled: boolean }[] = [];

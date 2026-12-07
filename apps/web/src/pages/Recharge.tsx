@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { get, post } from "../lib/api";
+import Modal from "../components/Modal";
 
 const PACKAGES = [100, 500, 1000, 5000, 10000];
 const QUICK_ADDS = [1, 5, 10, 50, 100];
@@ -18,7 +19,7 @@ const PROVIDER_META: Record<string, { icon: string; label: string; desc: string 
   epay: { icon: "💳", label: "易支付", desc: "第三方聚合支付，秒到账" },
   alipay: { icon: "🅰️", label: "支付宝", desc: "官方扫码 / 跳转支付" },
   wechat: { icon: "🟢", label: "微信支付", desc: "官方扫码支付" },
-  manual: { icon: "🖼", label: "收款码", desc: "手动转账备注，人工确认" },
+  manual: { icon: "🧾", label: "收款码", desc: "手动转账备注，人工确认" },
   mock: { icon: "🧪", label: "沙箱支付", desc: "联调用，支付即时到账" },
   stripe: { icon: "🌍", label: "Stripe", desc: "国际信用卡支付" },
 };
@@ -67,10 +68,18 @@ interface MyOrder {
   orderId: string;
   amount: number;
   coins: number;
+  provider: string;
   status: string;
   remarkCode: string;
   createdAt: number;
 }
+
+/** 还没完结的订单（待支付 / 待核对）：排在列表最前面 */
+const isPendingOrder = (o: MyOrder) => o.status === "pending" || o.status === "pending_review";
+const sortOrders = (list: MyOrder[]) =>
+  [...list].sort((a, b) => Number(isPendingOrder(b)) - Number(isPendingOrder(a)) || b.createdAt - a.createdAt);
+const fmtTime = (ms: number) =>
+  Number(ms) > 0 ? new Date(Number(ms)).toLocaleString("zh-CN", { hour12: false }) : "";
 
 export default function Recharge() {
   const [balance, setBalance] = useState<Balance | null>(null);
@@ -85,6 +94,9 @@ export default function Recharge() {
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [payerNote, setPayerNote] = useState("");
   const [orders, setOrders] = useState<MyOrder[]>([]);
+  const [onlyPending, setOnlyPending] = useState(false);
+  /** 正在放大看的收款码 */
+  const [zoomQr, setZoomQr] = useState<{ url: string; label: string } | null>(null);
   const [msg, setMsg] = useState<Msg | null>(null);
   const [error, setError] = useState("");
   const [syncing, setSyncing] = useState(false);
@@ -97,7 +109,7 @@ export default function Recharge() {
   }, []);
   const loadOrders = useCallback(() => {
     get<MyOrder[]>("/payment/orders")
-      .then((r) => setOrders(Array.isArray(r) ? r : []))
+      .then((r) => setOrders(sortOrders(Array.isArray(r) ? r : [])))
       .catch(() => undefined);
   }, []);
 
@@ -268,6 +280,7 @@ export default function Recharge() {
   };
 
   const gatewayName = GATEWAY_NAMES[provider] ?? "收银台";
+  const shownOrders = onlyPending ? orders.filter(isPendingOrder) : orders;
 
   return (
     <div className="container">
@@ -395,17 +408,32 @@ export default function Recharge() {
                   {manual.remarkCode}
                 </div>
 
+                {/* 按图片真实比例显示（只限宽度）；点开放大，方便另一台设备扫 */}
                 <div className="flex" style={{ justifyContent: "center", gap: 24 }}>
                   {manual.qrAlipay ? (
                     <div>
-                      <img src={manual.qrAlipay} alt="支付宝收款码" width={180} />
-                      <div className="small muted">支付宝</div>
+                      <button
+                        type="button"
+                        className="qr-btn"
+                        aria-label="放大支付宝收款码"
+                        onClick={() => setZoomQr({ url: manual.qrAlipay, label: "支付宝收款码" })}
+                      >
+                        <img src={manual.qrAlipay} alt="支付宝收款码" width={180} />
+                      </button>
+                      <div className="small muted">支付宝 · 点开放大</div>
                     </div>
                   ) : null}
                   {manual.qrWechat ? (
                     <div>
-                      <img src={manual.qrWechat} alt="微信收款码" width={180} />
-                      <div className="small muted">微信</div>
+                      <button
+                        type="button"
+                        className="qr-btn"
+                        aria-label="放大微信收款码"
+                        onClick={() => setZoomQr({ url: manual.qrWechat, label: "微信收款码" })}
+                      >
+                        <img src={manual.qrWechat} alt="微信收款码" width={180} />
+                      </button>
+                      <div className="small muted">微信 · 点开放大</div>
                     </div>
                   ) : null}
                   {!manual.qrAlipay && !manual.qrWechat && (
@@ -523,34 +551,50 @@ export default function Recharge() {
             )}
         </div>
 
-        {/* 我的订单 */}
+        {/* 我的订单：没完结的（待支付 / 待核对）排前面，其余按下单时间倒序 */}
         <div className="card" style={{ marginTop: 16 }}>
           <div className="flex between" style={{ marginBottom: 10 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>我的充值订单</h3>
-            <button className="btn btn-sm" onClick={loadOrders}>
-              刷新
-            </button>
+            <div className="flex" style={{ gap: 8 }}>
+              {orders.some(isPendingOrder) && (
+                <label className="small muted flex" style={{ gap: 4, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={onlyPending}
+                    onChange={(e) => setOnlyPending(e.target.checked)}
+                  />
+                  只看待处理
+                </label>
+              )}
+              <button className="btn btn-sm" onClick={loadOrders}>
+                刷新
+              </button>
+            </div>
           </div>
           {orders.length === 0 ? (
             <p className="small muted">还没有订单</p>
+          ) : shownOrders.length === 0 ? (
+            <p className="small muted">没有待处理的订单</p>
           ) : (
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
-                    <th>订单号</th>
+                    <th>下单时间</th>
                     <th>金额</th>
                     <th>币数</th>
+                    <th>通道</th>
                     <th>备注码</th>
                     <th>状态</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {orders.map((o) => (
+                  {shownOrders.map((o) => (
                     <tr key={o.orderId}>
-                      <td className="muted small">{o.orderId}</td>
+                      <td className="muted small">{fmtTime(o.createdAt)}</td>
                       <td>¥{o.amount}</td>
                       <td>{o.coins}</td>
+                      <td>{PROVIDER_META[o.provider]?.label ?? o.provider}</td>
                       <td className="muted small">{o.remarkCode}</td>
                       <td>
                         <span
@@ -573,6 +617,12 @@ export default function Recharge() {
           )}
         </div>
       </div>
+
+      {zoomQr && (
+        <Modal title={zoomQr.label} onClose={() => setZoomQr(null)} width={420}>
+          <img src={zoomQr.url} alt={zoomQr.label} style={{ display: "block", width: "100%", height: "auto" }} />
+        </Modal>
+      )}
     </div>
   );
 }
