@@ -36,7 +36,9 @@ import {
 import { config } from "../config/config";
 import { MixService } from "../mix/mix.service";
 import { mixPlaybackUrl, mixStreamKey } from "../mix/mix.service";
+import { listContentTagNamesBatch } from "../tags/tag-store";
 import { isRestreamRoom, restreamPath } from "./on-demand-pull.service";
+import { PlazaPoolService } from "./plaza-pool.service";
 import { StreamService } from "../stream/stream.service";
 import { VipService } from "../vip/vip.service";
 
@@ -74,6 +76,7 @@ export class RoomsService {
     private readonly stream: StreamService,
     private readonly mix: MixService,
     private readonly vip: VipService,
+    private readonly plazaPool: PlazaPoolService,
   ) {}
 
   async create(
@@ -324,9 +327,11 @@ export class RoomsService {
       .filter((rm) => mode === "mine" || !(rm.roomType === "redirect" && rm.checkFailed))
       .map((rm) => ({ ...rm, _roomId: rm.id as string }));
 
-    // 推流状态并发刷新（各自带 5s 内存缓存）+ 在线人数一次 pipeline 批量取
-    const [countsMap] = await Promise.all([
+    // 推流状态并发刷新（各自带 5s 内存缓存）+ 在线人数一次 pipeline 批量取 + 导入频道的标签名（卡片上显示）
+    const importedIds = rooms.filter((rm) => isRestreamRoom(rm)).map((rm) => rm._roomId);
+    const [countsMap, tagNames] = await Promise.all([
       countViewersBatch(rooms.map((rm) => rm._roomId)),
+      listContentTagNamesBatch("tvbox_channel", importedIds).catch(() => new Map<string, string[]>()),
       Promise.all(
         rooms
           .filter((rm) => rm.streamId && rm.status === "active")
@@ -365,7 +370,8 @@ export class RoomsService {
         createdAt: rest.createdAt,
         isPaid: rest.isPaid,
         pricePerMinCoins: rest.pricePerMinCoins,
-        checkFailed: rest.checkFailed,
+        // 导入频道的标签名（没打标签的不带这个字段）
+        ...(tagNames.get(_roomId)?.length ? { tags: tagNames.get(_roomId) } : {}),
         whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId as string),
         ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
         ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
@@ -374,83 +380,59 @@ export class RoomsService {
   }
 
   /**
-   * 广场四标签聚合（用户拍板）：GET /room/plaza?tab=&page=&pageSize=&tag=
-   *   all           所有直播房间（normal active 排最前，其余随后；含 redirect 房）
-   *   entertainment 普通用户开播房（room_type=normal 且 status=active）
-   *   hot           全部直播房间按观看数 top50 降序（仅展示 50 个）
-   *   wonderful     redirect 房（TVBox 订阅/外部推广源），分页每页 50
-   * 可选 tag=<标签id>：按 content_tags(tvbox_channel 口径，redirect 房按房间 id 记)过滤。
-   * 仅 wonderful 支持标签过滤（二级筛选 chips 只在精彩直播 tab 下）。
-   * 返回 { rooms, hasMore }；tab 缺省视为 all。搜索（q）不走本接口（前端走 /room/list?q=）。
+   * 直播广场（用户拍板：没有「全部」，只有一行细分标签）。
+   * 返回 = 申请了直播权限、自己开播的房间（在播，按人气）在前 + 当前标签下「广场池」里的导入直播间。
+   * 广场池由 PlazaPoolService 维护：在播且没被判死链的导入直播间按人气取前 50 个，哪一个不能播了
+   * 下一轮就换别的上来。返回里的 tags 是标签行（只列广场池里有房间的标签，房间多的在前），
+   * tag 是这次实际选中的标签 id。
+   *
+   * 不传 tag 时由服务端选第一个标签；传了就按传的来（这个标签当前没有房间时导入的为空，不回退到别的标签）。
+   *
+   * 兼容旧版客户端还会传的 tab（新版不再传）：
+   *   entertainment 只看自己开播的；hot 自己开播的按人气取前 50；wonderful 只看导入的；all / 缺省同新口径。
+   * page / pageSize 不再起作用：一次返回全部，导入的最多 50 个。
    */
-  async plaza(opts: { tab?: string; page?: number; pageSize?: number; tag?: string }) {
-    const tab = opts.tab || "all";
-    const pageSize = Math.min(Math.max(opts.pageSize ?? 50, 1), 100);
-    const page = Math.max(opts.page ?? 1, 1);
-    const offset = (page - 1) * pageSize;
-    // 标签筛选（只在 wonderful 下生效）：标签 id → 命中房间 id 集合（下推 SQL 过滤）
-    let tagRoomIds: string[] | undefined;
-    const tagId = (opts.tag ?? "").trim();
-    if (tagId && tab === "wonderful") {
-      const { listContentIdsByTag } = await import("../tags/tag-store");
-      const ids = await listContentIdsByTag("tvbox_channel", tagId);
-      tagRoomIds = [...ids]; // 空集合也照传（SQL 层 1=0 → 空页，不回退全量）
-    }
+  async plaza(opts: { tab?: string; tag?: string; page?: number; pageSize?: number } = {}) {
+    await this.plazaPool.refreshIfNeeded();
+    const pool = this.plazaPool.snapshot();
+    const tab = opts.tab ?? "";
+    const tagParam = (opts.tag ?? "").trim();
+    const selected = tagParam ? tagParam : (pool.tags[0]?.id ?? "");
+    const importedIds = selected ? (pool.byTag.get(selected) ?? []) : [];
+    const wantNormal = tab === "" || tab === "all" || tab === "entertainment" || tab === "hot";
+    const wantImported = tab === "" || tab === "all" || tab === "wonderful";
 
-    switch (tab) {
-      case "entertainment": {
-        const rows = await listRooms({
-          roomType: "normal",
-          status: "active",
-          publicOnly: true,
-        });
-        return { rooms: await this.enrich(rows, "list"), hasMore: false };
-      }
-      case "hot": {
-        // 从全部直播房间筛观看人数 top50，人越多越靠前（仅展示 50 个）。
-        // redirect 房恒 idle 不参与热门榜；只查 normal 房（active 只能是 normal），避免 501+ redirect 挤出。
-        const rows = await listRooms({ publicOnly: true, roomType: "normal", limit: 500 });
-        const enriched = await this.enrich(rows, "list");
-        const live = enriched.filter((r) => r.status === "active");
-        live.sort((a, b) => Number(b.viewerCount ?? 0) - Number(a.viewerCount ?? 0));
-        return { rooms: live.slice(0, 50), hasMore: false };
-      }
-      case "wonderful": {
-        // redirect 房数量多，DB 分页（+1 探测是否还有下一页）；死链房 SQL 层排除保证分页计数准确
-        // 只展示推流中（active）的源——离线/拉流失败的 redirect 房不再上广场，管理页仍见全量
-        const rows = await listRooms({
-          roomType: "redirect",
-          publicOnly: true,
-          status: "active",
-          excludeCheckFailed: true,
-          ...(tagRoomIds ? { ids: tagRoomIds } : {}),
-          limit: pageSize + 1,
-          offset,
-        });
-        const hasMore = rows.length > pageSize;
-        const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
-        return { rooms: await this.enrich(pageRows, "list"), hasMore };
-      }
-      default: {
-        // all：只显示正在直播的房间 —— normal active 在前，redirect 房随后
-        // （关播的 normal 房自动从广场下架；redirect 房只展示拉流中（active）的，离线源不上广场）
-        // 分开查 normal / redirect，避免大量 redirect 房（501+）把 normal 房挤出 LIMIT
-        const [normalRows, redirectRows] = await Promise.all([
-          listRooms({ publicOnly: true, roomType: "normal", status: "active" }),
-          listRooms({
+    const [normalRows, importedRows] = await Promise.all([
+      wantNormal
+        ? listRooms({ publicOnly: true, roomType: "normal", status: "active", limit: 500 })
+        : Promise.resolve<RoomListRow[]>([]),
+      wantImported && importedIds.length > 0
+        ? listRooms({
             publicOnly: true,
             roomType: "redirect",
             status: "active",
             excludeCheckFailed: true,
-            limit: 2000,
-          }),
-        ]);
-        const enriched = await this.enrich([...normalRows, ...redirectRows], "list");
-        const normalActive = enriched.filter((r) => r.roomType !== "redirect" && r.status === "active");
-        const redirects = enriched.filter((r) => r.roomType === "redirect");
-        return { rooms: [...normalActive, ...redirects], hasMore: false };
-      }
-    }
+            ids: importedIds,
+            limit: 500,
+          })
+        : Promise.resolve<RoomListRow[]>([]),
+    ]);
+    const [normal, imported] = await Promise.all([
+      this.enrich(normalRows, "list"),
+      this.enrich(importedRows, "list"),
+    ]);
+    // 自己开播的：按人气
+    const userLive = normal
+      .filter((r) => r.roomType !== "redirect" && r.status === "active")
+      .sort((a, b) => Number(b.viewerCount ?? 0) - Number(a.viewerCount ?? 0));
+    // 导入的：按广场池里排好的顺序（人气 → 最近恢复 → 创建时间）；查询结果是按创建时间倒序的，这里重排
+    const order = new Map(importedIds.map((id, i) => [id, i] as const));
+    const importedLive = imported
+      .filter((r) => r.status === "active" && order.has(r.id))
+      .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+
+    const rooms = tab === "hot" ? userLive.slice(0, 50) : [...userLive, ...importedLive];
+    return { rooms, hasMore: false, tags: pool.tags, tag: selected };
   }
 
   async update(

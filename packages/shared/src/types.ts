@@ -196,12 +196,14 @@ export interface SystemFeatures {
   registrationEnabled: boolean;
   /** 注册是否必须邮箱验证码（.env 的 EMAIL_VERIFY_REQUIRED；false = 只需用户名和密码，客户端据此隐藏验证码栏） */
   emailVerifyRequired: boolean;
-  /** 注册界面出不出「邀请码（选填）」一栏；关掉后注册接口收到邀请码也不记 */
+  /** 注册界面出不出「邀请码（选填）」一栏；关掉后注册接口收到邀请码直接报「邀请码无效」 */
   inviteCodeEnabled: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;
   publicListEnabled: boolean;
+  /** 影视库对不对用户开放（默认关）：关着时客户端不显示影视页，公开的 /vod/* 接口一律 403；后台上传和管理不受影响 */
+  vodEnabled: boolean;
 }
 
 /** StreamProvider 抽象 */

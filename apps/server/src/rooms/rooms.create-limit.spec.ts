@@ -52,7 +52,7 @@ import { RoomsService } from "./rooms.service";
 import type { StreamService } from "../stream/stream.service";
 
 async function createAs(userId: string) {
-  const svc = new RoomsService(streamMock as unknown as StreamService, {} as never, {} as never);
+  const svc = new RoomsService(streamMock as unknown as StreamService, {} as never, {} as never, {} as never);
   return svc.create(userId, { title: "我的直播间" });
 }
 

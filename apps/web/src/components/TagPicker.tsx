@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { get, post } from "../lib/api";
 
-/** 标签（后端 /admin/tags list 投影） */
+/** 标签（后端 /admin/tags list 投影；rooms / vod 是这个标签下的直播间数 / 视频数，公开列表没有） */
 export interface TagRow {
   id: string;
   name: string;
   builtin: boolean;
+  rooms?: number;
+  vod?: number;
 }
 
 /**

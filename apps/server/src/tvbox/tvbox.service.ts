@@ -13,11 +13,13 @@ import {
   setRoomStatus,
 } from "../common/room-store";
 import { probePlayable } from "../rooms/room-health.service";
-import { addContentTag, createTag, getTagByName } from "../tags/tag-store";
+import { addContentTag, createTag, getTagByName, normalizeTagName } from "../tags/tag-store";
 import { deleteVodBySub } from "../vod/vod-store";
 
-/** 按名取标签，不存在则创建（并发撞名时重查兜底） */
-export async function ensureTag(name: string): Promise<{ id: string; name: string }> {
+/** 按名取标签，不存在则创建（并发撞名时重查兜底）。名字先规范化：空白压成一个，最长 30 字 */
+export async function ensureTag(rawName: string): Promise<{ id: string; name: string }> {
+  const name = normalizeTagName(rawName).slice(0, 30);
+  if (!name) throw new Error("标签创建失败: 名字为空");
   const exist = await getTagByName(name);
   if (exist) return exist;
   try {

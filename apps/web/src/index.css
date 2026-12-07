@@ -867,6 +867,22 @@ code {
   box-shadow: 0 4px 14px rgba(10, 132, 255, 0.35);
 }
 
+/* 标签 chip 里的小数字：这个分类下有几个直播间 / 视频 */
+.chip .chip-count {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(var(--fg-rgb), 0.1);
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.chip.active .chip-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
 /* 余额卡片 */
 .balance-card {
   padding: 22px 24px;

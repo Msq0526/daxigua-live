@@ -50,6 +50,10 @@ vi.mock("../rooms/room-health.service", () => ({
 // 后台上传视频的站内封面要补成完整地址：站点地址固定
 vi.mock("../common/runtime-config", () => ({ getAppBaseUrl: async () => "https://site" }));
 
+// 影视库开关（后台功能开关，存在 Redis）：默认当成开着，关着的情形在专门用例里改
+const features = vi.hoisted(() => ({ hget: vi.fn(async (): Promise<string | null> => "true") }));
+vi.mock("../common/redis", () => ({ redis: () => ({ hget: features.hget }) }));
+
 import { ErrorCode } from "@starlive/shared";
 import { resolveAdmin } from "../common/admin";
 import { BizException } from "../common/errors";
@@ -84,6 +88,8 @@ function mockRows(rows: typeof SEED) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  features.hget.mockReset();
+  features.hget.mockResolvedValue("true");
   // clearAllMocks 不会还原实现：把「管理员豁免」用例里改过的 resolveAdmin 恢复成普通用户，用例之间不串
   vi.mocked(resolveAdmin).mockResolvedValue({ isSuperAdmin: false, permissions: [] });
   db.q.mockResolvedValue([]);
@@ -252,6 +258,43 @@ describe("VodController 用户端（登录 + 会员 gate）", () => {
     vip.isVipActive.mockResolvedValue(false);
     await expect(makeCtrl().play({ user: { sub: "u2" }, headers: {} } as never, "vod_u")).rejects.toMatchObject({ status: 403 });
     expect(uploads.signPlayUrl).not.toHaveBeenCalled();
+  });
+});
+
+describe("影视库开关（后台功能开关，默认关）", () => {
+  it("关着时：list / hot / tags / play 对普通用户一律 403「影视库暂未开放」", async () => {
+    features.hget.mockResolvedValue(null); // 没开过 = 默认关
+    const ctrl = makeCtrl();
+    for (const call of [() => ctrl.list(reqOf()), () => ctrl.hot(reqOf()), () => ctrl.tags(), () => ctrl.play(reqOf(), "vod_a")]) {
+      await expect(call()).rejects.toMatchObject({ status: 403, message: "影视库暂未开放" });
+    }
+    // 被开关拦住了，不去查片源
+    expect(db.q1).not.toHaveBeenCalled();
+  });
+
+  it("存成 false 也是关；存成 true 才开放", async () => {
+    features.hget.mockResolvedValue("false");
+    await expect(makeCtrl().list(reqOf())).rejects.toMatchObject({ status: 403 });
+    features.hget.mockResolvedValue("true");
+    mockRows(SEED);
+    expect(await makeCtrl().list(reqOf())).toHaveLength(3);
+  });
+
+  it("关着时管理员仍能播放（后台上传完先用会员身份之外的方式自测）", async () => {
+    features.hget.mockResolvedValue("false");
+    vi.mocked(resolveAdmin).mockResolvedValue({ isSuperAdmin: true, permissions: [] });
+    vip.isVipActive.mockResolvedValue(false);
+    db.q1.mockResolvedValue({ id: "vod_a", name: "A 片", url: "https://a/a.m3u8", cover: null, category: "电视剧", sort: 10, created_at: 1 });
+    const r = (await makeCtrl().play({ user: { sub: "admin1" }, headers: {} } as never, "vod_a")) as { playUrl: string };
+    expect(r.playUrl).toBe("https://a/a.m3u8");
+  });
+
+  it("开着时非会员 play 仍然要先开会员（开关不绕过会员校验）", async () => {
+    vip.isVipActive.mockResolvedValue(false);
+    await expect(makeCtrl().play({ user: { sub: "u2" }, headers: {} } as never, "vod_a")).rejects.toMatchObject({
+      status: 403,
+      message: "开通会员后可观看",
+    });
   });
 });
 

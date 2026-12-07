@@ -1,8 +1,9 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
-import { ErrorCode } from "@starlive/shared";
+import { ErrorCode, Keys } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
 import { AuthGuard, RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
 import { BizException } from "../common/errors";
+import { redis } from "../common/redis";
 import { probePlayable } from "../rooms/room-health.service";
 import { siteBaseForRequest } from "../common/site-base";
 import { VipService } from "../vip/vip.service";
@@ -12,11 +13,14 @@ import {
   getVodSource,
   incrVodPlayCount,
   listHotVodCards,
+  listUntaggedVodCards,
   listVodCards,
   listVodCardsByTag,
   listVodLinkSources,
+  listVodTags,
   updateVodSource,
   type VodSourceInput,
+  VOD_UNTAGGED_TAG_ID,
 } from "./vod-store";
 import { listContentTagsBatch } from "../tags/tag-store";
 import { VodUploadService } from "../vod-upload/vod-upload.service";
@@ -88,21 +92,45 @@ export class VodController {
   ) {}
 
   /**
-   * 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url；?tag= 按标签过滤。
+   * 影视库对用户开没开（后台「功能开关 → 影视库」，默认关）。
+   * 关着时公开的影视接口一律 403——旧版 App / 网页就算还留着影视页，也拿不到内容；后台的管理接口不受影响。
+   */
+  private async assertVodEnabled(): Promise<void> {
+    const on = await redis().hget(Keys.systemFeatures, "vodEnabled");
+    if (on !== "true" && on !== "1") {
+      throw new BizException(ErrorCode.FORBIDDEN, "影视库暂未开放", 403);
+    }
+  }
+
+  /**
+   * 影视列表（需登录）：只回 id/name/cover/category/sort/playCount，绝不返回 url；?tag= 按标签过滤
+   * （tag=__untagged 是「未分类」：没打任何标签的视频）。
    * 上传视频的封面要补成完整地址，且按这次请求访问的主机拼：走备用域名进来的，封面才加载得了。
    */
   @Get("list")
   @UseGuards(AuthGuard)
   async list(@Req() req: AuthedRequest, @Query("tag") tag?: string) {
+    await this.assertVodEnabled();
     const base = await siteBaseForRequest(req);
     const tagId = (tag ?? "").trim();
-    return tagId ? listVodCardsByTag(tagId, base) : listVodCards(base);
+    if (!tagId) return listVodCards(base);
+    if (tagId === VOD_UNTAGGED_TAG_ID) return listUntaggedVodCards(base);
+    return listVodCardsByTag(tagId, base);
+  }
+
+  /** 影视页的标签行（需登录）：只列下面还有视频的标签，有没打标签的视频时带一个「未分类」 */
+  @Get("tags")
+  @UseGuards(AuthGuard)
+  async tags() {
+    await this.assertVodEnabled();
+    return listVodTags();
   }
 
   /** 热门影视：按播放量 top100（登录可见卡片，url 仍不下发） */
   @Get("hot")
   @UseGuards(AuthGuard)
   async hot(@Req() req: AuthedRequest) {
+    await this.assertVodEnabled();
     return listHotVodCards(100, await siteBaseForRequest(req));
   }
 
@@ -110,10 +138,13 @@ export class VodController {
   @Get(":id/play")
   @UseGuards(AuthGuard)
   async play(@Req() req: AuthedRequest, @Param("id") id: string) {
-    // 管理员豁免（与 vip.service 观看心跳的豁免口径一致）：超管/全权权限巡查不要求会员
+    // 管理员可以先用后台上传的视频自测：开了会员或是管理员时不拦，只拦普通用户（功能关着时管理员仍能预览）
     const { resolveAdmin } = await import("../common/admin");
     const a = await resolveAdmin(req.user!.sub);
-    if (!(a.isSuperAdmin || a.permissions.includes("*"))) {
+    const isAdmin = a.isSuperAdmin || a.permissions.includes("*");
+    if (!isAdmin) {
+      await this.assertVodEnabled();
+      // 会员才能看（与 vip.service 观看心跳的豁免口径一致）
       const active = await this.vip.isVipActive(req.user!.sub);
       if (!active) {
         throw new BizException(ErrorCode.FORBIDDEN, "开通会员后可观看", 403);

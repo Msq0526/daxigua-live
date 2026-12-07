@@ -72,6 +72,8 @@ function ExternalRouteGuard({ children }: { children: React.ReactElement }) {
 interface Features {
   maintenanceEnabled: boolean;
   maintenanceMessage?: string;
+  /** 影视库对不对用户开放（后台功能开关，默认关） */
+  vodEnabled?: boolean;
 }
 
 function Shell() {
@@ -155,7 +157,13 @@ function Shell() {
               </ExternalRouteGuard>
             }
           />
-          <Route path="/vod" element={<Vod />} />
+          {/* 影视库关着时普通用户进不来（后台预览视频的管理员除外）：跳回直播广场 */}
+          <Route
+            path="/vod"
+            element={
+              features?.vodEnabled === true || isAdmin ? <Vod /> : <Navigate to="/live-list" replace />
+            }
+          />
           <Route path="/banned" element={<Banned />} />
           <Route path="/maintenance" element={<Maintenance />} />
           <Route path="/admin" element={<AdminLayout />}>

@@ -102,6 +102,38 @@ export async function listVodCards(base?: string): Promise<VodCard[]> {
   return absolutizeCovers((await listVodSources()).map((r) => toCard(r)), base);
 }
 
+/** 没打任何标签的视频在影视页归到这个伪标签下（用户拍板：影视页不要「全部」，只留细分标签） */
+export const VOD_UNTAGGED_TAG_ID = "__untagged";
+
+/** 影视页标签行：只列下面还有视频的标签；有没打标签的视频时追加「未分类」 */
+export async function listVodTags(): Promise<{ id: string; name: string; count: number }[]> {
+  const rows = await q<{ id: string; name: string; n: string | number }>(
+    `SELECT t.id, t.name, COUNT(*) AS n
+       FROM tags t JOIN content_tags ct ON ct.tag_id = t.id AND ct.content_type = 'vod'
+      GROUP BY t.id, t.name
+      ORDER BY t.created_at ASC, t.id ASC`,
+  );
+  const out = rows.map((r) => ({ id: r.id, name: r.name, count: Number(r.n ?? 0) }));
+  const untagged = await q1<{ n: string | number }>(
+    `SELECT COUNT(*) AS n FROM vod_sources v
+      WHERE NOT EXISTS (SELECT 1 FROM content_tags ct WHERE ct.content_type = 'vod' AND ct.content_id = v.id)`,
+  );
+  if (Number(untagged?.n ?? 0) > 0) {
+    out.push({ id: VOD_UNTAGGED_TAG_ID, name: "未分类", count: Number(untagged!.n) });
+  }
+  return out;
+}
+
+/** 没打任何标签的视频（影视页「未分类」） */
+export async function listUntaggedVodCards(base?: string): Promise<VodCard[]> {
+  const rows = await q<RawVodSource>(
+    `SELECT ${COLS} FROM vod_sources v
+      WHERE NOT EXISTS (SELECT 1 FROM content_tags ct WHERE ct.content_type = 'vod' AND ct.content_id = v.id)
+      ORDER BY sort ASC, created_at ASC, id ASC`,
+  );
+  return absolutizeCovers(rows.map(mapRow).map((r) => toCard(r)), base);
+}
+
 /**
  * 标签过滤卡片列表（影视页 ?tag= 筛选）：先取标签下内容 id 集合，再在内存过滤 +
  * 批量附 tagIds（前台高亮当前命中标签用）。标签下无内容 → 空数组（不回退全量）。

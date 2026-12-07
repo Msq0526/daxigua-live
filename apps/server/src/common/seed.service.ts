@@ -64,6 +64,7 @@ export class SeedService implements OnApplicationBootstrap {
       transcodingEnabled: "false",
       lotteryEnabled: "true",
       publicListEnabled: "true",
+      vodEnabled: "false",
     };
     for (const [k, v] of Object.entries(defaults)) {
       if (!(k in features)) await r.hset(Keys.systemFeatures, k, v);

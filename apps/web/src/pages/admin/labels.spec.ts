@@ -61,6 +61,17 @@ describe("audit-labels", () => {
     expect(formatAuditDetail({ code: "PROMO2026", disabled: true })).toEqual(["邀请码: PROMO2026", "已停用: 是"]);
   });
 
+  it("标签管理的 action 都有中文名（改名成已有的名字 = 合并；空标签自动清理）", () => {
+    expect(auditActionLabel("tags.create")).toBe("新增内容标签");
+    expect(auditActionLabel("tags.rename")).toBe("重命名内容标签");
+    expect(auditActionLabel("tags.merge")).toBe("合并内容标签");
+    expect(auditActionLabel("tags.delete")).toBe("删除内容标签");
+    expect(auditActionLabel("tags.cleanup")).toBe("清理空标签");
+    expect(auditActionLabel("tags.auto_cleanup")).toBe("自动清理空标签");
+    expect(auditActionLabel("tags.reclassify")).toBe("按规则重新归类");
+    expect(auditActionLabel("room_health_round")).toContain("健康探测");
+  });
+
   it("未知 action 显示原文（不译不猜）", () => {
     expect(auditActionLabel("future_action_xyz")).toBe("future_action_xyz");
     expect(auditActionLabel("")).toBe("");

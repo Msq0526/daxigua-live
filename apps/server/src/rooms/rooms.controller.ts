@@ -150,13 +150,13 @@ export class RoomsController {
   }
 
   /**
-   * 广场四标签聚合（用户拍板）：全部/娱乐直播/热门直播/精彩直播。
-   *   tab=all           所有直播房间（normal active 排最前）
-   *   tab=entertainment 普通用户开播房（room_type=normal 且 active）
-   *   tab=hot           观看数 top50 降序
-   *   tab=wonderful     redirect 房（TVBox 订阅/外部源），DB 分页每页 50
-   * 可选 tag=<标签id>：wonderful 下按标签过滤（tab 内二级筛选 chips）。
-   * 返回 { rooms, hasMore }。搜索走 /room/list?q=（本接口不含 q 参数）。
+   * 直播广场（用户拍板：没有「全部」，只有一行细分标签）。
+   * 返回 { rooms, hasMore:false, tags, tag }：
+   *   rooms  自己开播的（在播，按人气）在前 + 当前标签下「广场池」里的导入直播间（最多 50 个，坏了自动补位）
+   *   tags   标签行，只列广场池里有房间的标签，房间多的在前
+   *   tag    这次实际选中的标签 id（没传 tag 时服务端选第一个）
+   * 旧版客户端还会传 tab / page / pageSize：tab 仅用来区分「只看自己开播的 / 只看导入的」，分页参数不再起作用。
+   * 搜索走 /room/list?q=（本接口不含 q 参数）。
    */
   @Get("plaza")
   @UseGuards(OptionalAuthGuard)
@@ -168,9 +168,9 @@ export class RoomsController {
   ) {
     return this.rooms.plaza({
       tab,
-      page: page ? Number(page) : undefined,
-      pageSize: pageSize ? Number(pageSize) : undefined,
       tag,
+      ...(page ? { page: Number(page) } : {}),
+      ...(pageSize ? { pageSize: Number(pageSize) } : {}),
     });
   }
 

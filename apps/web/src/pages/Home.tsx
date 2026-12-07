@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import LiveThumb from "../components/LiveThumb";
-import CategoryTabs from "../components/CategoryTabs";
 import SearchBox from "../components/SearchBox";
 import BroadcastPermCard from "../components/BroadcastPermCard";
 import { useAuth } from "../context/AuthContext";
@@ -14,6 +13,10 @@ interface LiveRoom {
   viewerCount: number;
   status: string;
   playbackUrl?: string;
+  /** 导入频道房 */
+  roomType?: "normal" | "redirect";
+  /** 导入频道的标签名（只有导入频道房带） */
+  tags?: string[];
   /** 付费房（可选字段，后端未返回时不渲染角标） */
   isPaid?: boolean;
 }
@@ -21,19 +24,18 @@ interface LiveRoom {
 /** 正在直播区块：有开播房间时才渲染 */
 function LiveNow() {
   const [rooms, setRooms] = useState<LiveRoom[]>([]);
-  const [tab, setTab] = useState("");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    // 搜索词非空走 /room/list?q=（plaza 契约无 q）；否则广场四标签 tab 映射 /room/plaza
+    // 搜索词非空走 /room/list?q=（plaza 接口没有 q）；否则取广场默认标签下的前几个（自己开播的在前）
     const loadPreview = query
       ? get<LiveRoom[]>(`/room/list?q=${encodeURIComponent(query)}`).then((r) =>
           Array.isArray(r) ? r : [],
         )
-      : get<{ rooms: LiveRoom[] }>(`/room/plaza?tab=${tab || ""}&page=1&pageSize=50`).then((r) =>
+      : get<{ rooms: LiveRoom[] }>(`/room/plaza`).then((r) =>
           Array.isArray(r) ? r : (r?.rooms ?? []),
         );
     loadPreview
@@ -46,7 +48,7 @@ function LiveNow() {
     return () => {
       alive = false;
     };
-  }, [tab, query]);
+  }, [query]);
 
   return (
     <div>
@@ -64,9 +66,6 @@ function LiveNow() {
             onSearch={setQuery}
           />
         </div>
-        <div style={{ flex: 2, minWidth: 260 }}>
-          <CategoryTabs value={tab} onChange={setTab} />
-        </div>
       </div>
 
       {loading && rooms.length === 0 ? (
@@ -81,9 +80,7 @@ function LiveNow() {
         </div>
       ) : rooms.length === 0 ? (
         <div className="empty" style={{ padding: "32px 0" }}>
-          <p style={{ margin: 0 }}>
-            {query || tab ? "没有匹配的直播间" : "暂时没有正在进行的直播"}
-          </p>
+          <p style={{ margin: 0 }}>{query ? "没有匹配的直播间" : "暂时没有正在进行的直播"}</p>
         </div>
       ) : (
         <div className="grid grid-3">
@@ -97,14 +94,24 @@ function LiveNow() {
               <LiveThumb roomId={r.id} playbackUrl={r.playbackUrl} />
               <div className="flex between" style={{ marginTop: 14 }}>
                 <span className="flex" style={{ gap: 6 }}>
-                  <span className="badge badge-live">直播中</span>
+                  {r.roomType === "redirect" ? (
+                    // 导入频道：显示它自己的标签（最多两个）；一个标签都没打的写「导入频道」
+                    (r.tags?.length ? r.tags.slice(0, 2) : ["导入频道"]).map((t) => (
+                      <span key={t} className="badge">
+                        {t}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="badge badge-live">直播中</span>
+                  )}
                   {r.isPaid === true && <span className="badge badge-warn">💰付费</span>}
                 </span>
                 <span className="badge">👀 {r.viewerCount}</span>
               </div>
               <h3 style={{ margin: "10px 0 2px", fontSize: 16 }}>{r.title}</h3>
-              <p className="muted small" style={{ margin: 0 }}>
-                {r.category || "未分类"}
+              {/* 导入频道的标签已经写在角标上，这里不再重复一遍分类 */}
+              <p className="muted small" style={{ margin: 0, minHeight: "1.5em" }}>
+                {r.roomType === "redirect" && r.tags?.length ? "" : r.category || "未分类"}
               </p>
             </Link>
           ))}
@@ -234,7 +241,7 @@ export default function Home() {
                 <span className="feature-icon" style={{ marginBottom: 0 }}>🔥</span>
                 <div>
                   <div style={{ fontWeight: 600 }}>直播广场</div>
-                  <span className="muted small">按分区筛选，搜索直播间</span>
+                  <span className="muted small">按标签筛选，搜索直播间</span>
                 </div>
               </div>
               <span className="muted" style={{ fontSize: 20 }}>›</span>
@@ -412,7 +419,7 @@ export default function Home() {
               <span className="feature-icon" style={{ marginBottom: 0 }}>🔥</span>
               <div>
                 <div style={{ fontWeight: 600 }}>直播广场</div>
-                <span className="muted small">按分区筛选，搜索直播间</span>
+                <span className="muted small">按标签筛选，搜索直播间</span>
               </div>
             </div>
             <span className="muted" style={{ fontSize: 20 }}>›</span>

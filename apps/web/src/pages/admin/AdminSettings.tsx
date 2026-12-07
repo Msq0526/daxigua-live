@@ -12,6 +12,7 @@ interface Features {
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;
   publicListEnabled: boolean;
+  vodEnabled?: boolean;
 }
 
 const PAY_PROVIDERS = [
@@ -929,11 +930,12 @@ export default function AdminSettings() {
                 ["transcodingEnabled", "转码"],
                 ["lotteryEnabled", "抽奖"],
                 ["publicListEnabled", "直播广场"],
+                ["vodEnabled", "影视库（对用户开放）"],
               ] as const
             ).map(([key, label]) => (
               <label className="flex between" key={key} style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
                 <span>{label}</span>
-                <input type="checkbox" checked={features[key]} onChange={() => toggle(key)} />
+                <input type="checkbox" checked={!!features[key]} onChange={() => toggle(key)} />
               </label>
             ))}
           <p className="muted small" style={{ margin: "10px 0 12px" }}>

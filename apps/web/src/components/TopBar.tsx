@@ -36,6 +36,20 @@ export default function TopBar() {
     active: false,
   });
   const [menuOpen, setMenuOpen] = useState(false);
+  // 影视库开没开（后台功能开关，默认关）：关着时导航里不出「影视」
+  const [vodEnabled, setVodEnabled] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    get<{ vodEnabled?: boolean }>("/system/features")
+      .then((r) => {
+        if (!cancelled) setVodEnabled(r?.vodEnabled === true);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 会员状态：接口未就绪/未登录/请求失败时静默跳过，不影响顶栏
   useEffect(() => {
@@ -74,7 +88,7 @@ export default function TopBar() {
         </Link>
         <nav className="nav-links">
           <NavLink to="/live-list">直播广场</NavLink>
-          <NavLink to="/vod">影视</NavLink>
+          {vodEnabled && <NavLink to="/vod">影视</NavLink>}
           {/* 下载 App：公开入口，未登录游客同样可见 */}
           <NavLink to="/app">下载 App</NavLink>
           {isAdmin && <NavLink to="/admin">管理后台</NavLink>}

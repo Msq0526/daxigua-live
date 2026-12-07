@@ -32,7 +32,11 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   room_health_round: "死链健康探测（自动）",
   "tags.create": "新增内容标签",
   "tags.rename": "重命名内容标签",
+  "tags.merge": "合并内容标签",
   "tags.delete": "删除内容标签",
+  "tags.cleanup": "清理空标签",
+  "tags.auto_cleanup": "自动清理空标签",
+  "tags.reclassify": "按规则重新归类",
 
   // 用户管理
   admin_user_update: "编辑用户资料",

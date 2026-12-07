@@ -1120,12 +1120,20 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
       setErr("请填写标签名");
       return;
     }
+    const current = tags.find((t) => t.id === renamingId);
+    const existing = tags.find((t) => t.name === name && t.id !== renamingId);
+    if (existing) {
+      const ok = window.confirm(
+        `已经有标签「${name}」了。\n确定要把「${current?.name ?? ""}」合并进去吗？它下面的直播间和视频会全部改挂到「${name}」下，内容不会丢。`,
+      );
+      if (!ok) return;
+    }
     setBusy(true);
     setErr("");
     try {
-      await put("/admin/tags/rename", { id: renamingId, name });
+      const r = await put<{ name: string; merged?: boolean }>("/admin/tags/rename", { id: renamingId, name });
       setRenamingId(null);
-      flash("已重命名");
+      flash(r?.merged ? `已合并到「${r.name}」` : "已重命名");
       onChanged();
     } catch (e) {
       setErr(friendlyError(e));
@@ -1149,6 +1157,45 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
     }
   };
 
+  /** 立即清理空标签（没有直播间也没有视频的；创建不满一小时的不会动） */
+  const cleanupEmpty = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await post<{ deleted: number }>("/admin/tags/cleanup", {});
+      flash(
+        r?.deleted
+          ? `已清理 ${r.deleted} 个空标签`
+          : emptyCount > 0
+            ? `没删：这 ${emptyCount} 个空标签创建还不满一小时，先留着（满一小时后仍是空的会自动删）`
+            : "没有空标签",
+      );
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 导入的直播间按当前的自动归类规则重新打标签（原来手动改过的会被覆盖） */
+  const reclassify = async () => {
+    if (!window.confirm("按当前的自动归类规则，给所有导入的直播间重新打标签？\n原来手动改过的标签会被覆盖。")) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await post<{ scanned: number; retagged: number }>("/admin/tags/reclassify", {});
+      flash(`检查了 ${r?.scanned ?? 0} 个导入直播间，其中 ${r?.retagged ?? 0} 个改了标签`);
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const emptyCount = tags.filter((t) => !(t.rooms ?? 0) && !(t.vod ?? 0)).length;
+
   return (
     <div>
       <div
@@ -1164,12 +1211,13 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
       >
         <span style={{ fontSize: 18 }}>🏷</span>
         <span className="small">
-          标签用于给内容归类（直链的点播 / 直播、后台上传的视频），用户在「影视」页和「精彩直播」里按标签筛选。
-          <strong>标签全动态</strong>——添加内容时可直接新建标签；删除标签会级联解除内容关联，内容本身不受影响。
+          导入的频道在导入时按「清单分组 / 标题关键词」自动归类，用户在直播广场按标签挑选。
+          <strong>空标签（下面既没有直播间也没有视频的）平台每 10 分钟自动清理一次</strong>
+          （创建不满一小时的先留着）；把一个标签改名成另一个已有标签的名字 = 合并，内容不会丢。
         </span>
       </div>
 
-      <div className="flex" style={{ gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+      <div className="flex" style={{ gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
         <input
           className="input"
           style={{ width: 220 }}
@@ -1185,6 +1233,14 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
           ＋ 新增标签
         </button>
       </div>
+      <div className="flex" style={{ gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        <button className="btn btn-sm" disabled={busy} onClick={() => void cleanupEmpty()}>
+          🧹 立即清理空标签{emptyCount > 0 ? `（当前 ${emptyCount} 个）` : ""}
+        </button>
+        <button className="btn btn-sm" disabled={busy} onClick={() => void reclassify()}>
+          🔁 按规则重新归类
+        </button>
+      </div>
 
       {err && <div className="alert alert-error">{err}</div>}
       {flashMsg && <div className="alert alert-success">{flashMsg}</div>}
@@ -1193,56 +1249,63 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
         <div className="empty">还没有标签，在上方输入名称创建第一个</div>
       ) : (
         <div style={{ display: "grid", gap: 10 }}>
-          {tags.map((t) => (
-            <div key={t.id} className="card">
-              <div className="flex between" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-                <div className="flex" style={{ gap: 8, alignItems: "center" }}>
-                  {renamingId === t.id ? (
-                    <>
-                      <input
-                        className="input"
-                        style={{ width: 200 }}
-                        value={renameValue}
-                        maxLength={64}
-                        onChange={(e) => setRenameValue(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") void submitRename();
-                        }}
-                      />
-                      <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void submitRename()}>
-                        保存
+          {tags.map((t) => {
+            const empty = !(t.rooms ?? 0) && !(t.vod ?? 0);
+            return (
+              <div key={t.id} className="card" style={empty ? { opacity: 0.72 } : undefined}>
+                <div className="flex between" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                  <div className="flex" style={{ gap: 8, alignItems: "center" }}>
+                    {renamingId === t.id ? (
+                      <>
+                        <input
+                          className="input"
+                          style={{ width: 200 }}
+                          value={renameValue}
+                          maxLength={64}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void submitRename();
+                          }}
+                        />
+                        <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void submitRename()}>
+                          保存
+                        </button>
+                        <button className="btn btn-sm" onClick={() => setRenamingId(null)}>
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <b style={{ fontSize: 14 }}>{t.name}</b>
+                        <span className={`badge ${empty ? "" : "badge-ok"}`}>
+                          直播间 {t.rooms ?? 0} · 视频 {t.vod ?? 0}
+                        </span>
+                        {empty && <span className="badge badge-warn">空</span>}
+                      </>
+                    )}
+                  </div>
+                  {renamingId !== t.id && (
+                    <div className="flex" style={{ gap: 8 }}>
+                      <button
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => startRename(t)}
+                      >
+                        重命名 / 合并
                       </button>
-                      <button className="btn btn-sm" onClick={() => setRenamingId(null)}>
-                        取消
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={busy}
+                        onClick={() => void remove(t)}
+                      >
+                        删除
                       </button>
-                    </>
-                  ) : (
-                    <>
-                      <b style={{ fontSize: 14 }}>{t.name}</b>
-                    </>
+                    </div>
                   )}
                 </div>
-                {renamingId !== t.id && (
-                  <div className="flex" style={{ gap: 8 }}>
-                    <button
-                      className="btn btn-sm"
-                      disabled={busy}
-                      onClick={() => startRename(t)}
-                    >
-                      重命名
-                    </button>
-                    <button
-                      className="btn btn-sm btn-danger"
-                      disabled={busy}
-                      onClick={() => void remove(t)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

@@ -1,87 +1,78 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * 广场四标签聚合（用户拍板）：RoomsService.plaza 的数据口径。
- *   entertainment = room_type=normal 且 status=active
- *   hot          = 全部直播房按观看数 top50 降序
- *   wonderful    = room_type=redirect，DB 分页（每页 50，+1 探测 hasMore）
- *   all          = normal active 排最前，redirect 随后
- * mock ../common/mysql（SQL 文本分流）+ stream/mix，不连真实依赖。
+ * 直播广场的数据口径（用户拍板：没有「全部」，只有一行细分标签）：
+ *   返回 = 申请了直播权限、自己开播的房间（在播，按人气）在前 + 当前标签下「广场池」里的导入直播间。
+ *   tags / tag 来自 PlazaPoolService（这里用一个假的池子）。
+ * mock ../common/mysql + stream/mix，不连真实依赖。
  */
 const db = vi.hoisted(() => {
-  const norm = (sql: string) => sql.replace(/\s+/g, " ");
-
   const state = {
     rooms: [] as Array<Record<string, unknown>>,
+    /** 房间 id → 在线人数 */
+    viewerOf: new Map<string, number>(),
   };
-
-  const q = vi.fn(async (sql: string, params: unknown[] = []) => {
-    const s = norm(String(sql));
-    if (s.includes("FROM rooms")) {
-      const roomType = String(params[0]);
-      const status = String(params[1]);
-      const limit = Number(params[params.length - 1]);
-      const offset = s.includes("OFFSET") ? Number(params[params.length]) : 0;
-      let rows = state.rooms;
-      if (roomType !== "undefined") rows = rows.filter((r) => r.room_type === roomType);
-      if (status !== "undefined") rows = rows.filter((r) => r.status === status);
-      return rows
-        .sort((a, b) => Number(b.created_at) - Number(a.created_at))
-        .slice(offset, offset + limit);
-    }
-    return [];
-  });
-  const q1 = vi.fn(async () => null as unknown);
-  const exec = vi.fn(async () => ({ affectedRows: 1 }));
-
-  return { state, q, q1, exec };
+  return { state };
 });
-
-vi.mock("../common/mysql", () => ({ q: db.q, q1: db.q1, exec: db.exec }));
+vi.mock("../common/mysql", () => ({ q: vi.fn(), q1: vi.fn(), exec: vi.fn() }));
 vi.mock("../stream/stream.service", () => ({ StreamService: class {} }));
 vi.mock("../mix/mix.service", () => ({
   MixService: class {},
   mixPlaybackUrl: () => "",
   mixStreamKey: () => "",
 }));
-vi.mock("../common/room-store", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../common/room-store")>();
-  const toRow = (r: Record<string, unknown>) => ({
-    id: r.id,
-    title: r.title,
-    ownerId: r.owner_id,
-    isPublic: Boolean(r.is_public),
-    category: r.category,
-    status: r.status,
-    announcement: r.announcement,
-    playbackUrl: r.playback_url,
-    banned: Boolean(r.banned),
-    roomType: r.room_type ?? "normal",
-    createdAt: Number(r.created_at),
-    streamId: r.stream_id,
-    provider: r.provider,
-    playbackId: r.playback_id,
-  });
+
+vi.mock("../common/room-store", async (orig) => {
+  const actual = await orig<typeof import("../common/room-store")>();
   return {
     ...actual,
-    listRooms: vi.fn(async (opts: { roomType?: string; status?: string; limit?: number; offset?: number }) => {
+    listRooms: vi.fn(async (opts: {
+      roomType?: string;
+      status?: string;
+      limit?: number;
+      offset?: number;
+      ids?: string[];
+      excludeCheckFailed?: boolean;
+    }) => {
       let rows = db.state.rooms;
       if (opts.roomType) rows = rows.filter((r) => r.room_type === opts.roomType);
       if (opts.status) rows = rows.filter((r) => r.status === opts.status);
-      const limit = opts.limit ?? 200;
-      const offset = opts.offset ?? 0;
+      if (opts.excludeCheckFailed) rows = rows.filter((r) => !r.last_check_failed);
+      if (opts.ids) rows = rows.filter((r) => opts.ids!.includes(String(r.id)));
       return rows
         .sort((a, b) => Number(b.created_at) - Number(a.created_at))
-        .slice(offset, offset + limit)
-        .map(toRow);
+        .slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 200))
+        .map((r) => ({
+          id: String(r.id),
+          title: String(r.title),
+          ownerId: String(r.owner_id),
+          isPublic: Boolean(r.is_public),
+          category: r.category as string | undefined,
+          status: r.status as "idle" | "active",
+          announcement: r.announcement as string,
+          playbackUrl: r.playback_url as string | null,
+          banned: Boolean(r.banned),
+          roomType: (r.room_type as "normal" | "redirect") ?? "normal",
+          createdAt: Number(r.created_at),
+          isPaid: Boolean(r.is_paid),
+          pricePerMinCoins: Number(r.price_per_min_coins ?? 0),
+          checkFailed: Boolean(r.last_check_failed),
+        }));
     }),
-    countViewersBatch: vi.fn(async () => new Map()),
+    countViewersBatch: vi.fn(async (ids: string[]) => {
+      const map = new Map<string, { viewerCount: number; registeredCount: number; guestCount: number }>();
+      for (const id of ids) {
+        const n = db.state.viewerOf.get(id) ?? 0;
+        map.set(id, { viewerCount: n, registeredCount: n, guestCount: 0 });
+      }
+      return map;
+    }),
     setRoomStatus: vi.fn(async () => undefined),
   };
 });
 
 import { RoomsService } from "./rooms.service";
-import type { StreamService } from "../stream/stream.service";
+import { restreamPath } from "./on-demand-pull.service";
 
 function roomRow(id: string, over: Record<string, unknown> = {}) {
   return {
@@ -102,85 +93,124 @@ function roomRow(id: string, over: Record<string, unknown> = {}) {
   };
 }
 
-describe("RoomsService.plaza 广场四标签聚合", () => {
+/** 假的广场池：ids 已按人气排好；byTag 是标签 → 房间 id 列表 */
+function fakePool(pool: { ids: string[]; byTag: [string, string[]][] }) {
+  const snapshot = {
+    ids: pool.ids,
+    byTag: new Map(pool.byTag),
+    tags: pool.byTag.map(([id, ids]) => ({ id, name: id.replace(/^t_/, ""), count: ids.length })),
+    updatedAt: Date.now(),
+  };
+  const svc = {
+    snapshot: () => snapshot,
+    refreshIfNeeded: async () => undefined,
+  };
+  return svc;
+}
+
+describe("RoomsService.plaza：自己的在前 + 广场池里的导入直播间", () => {
   let svc: RoomsService;
 
   beforeEach(() => {
     vi.clearAllMocks();
     db.state.rooms = [];
-    svc = new RoomsService({} as StreamService, {
-      hasActiveMix: () => false,
-    } as never);
+    db.state.viewerOf = new Map();
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, fakePool({ ids: [], byTag: [] }) as never);
   });
 
-  it("entertainment：仅 normal active 房", async () => {
+  it("默认：自己开播的（按人气）排最前，导入的跟在后面（按池里的顺序）；tags / tag 来自池子；不分页", async () => {
     db.state.rooms = [
-      roomRow("n_active", { status: "active" }),
-      roomRow("n_idle", { status: "idle" }),
-      roomRow("r_red", { room_type: "redirect", status: "active" }),
+      roomRow("n_low", { status: "active", created_at: 300 }),
+      roomRow("n_top", { status: "active", created_at: 200 }),
+      roomRow("n_idle", { status: "idle", created_at: 400 }),
+      roomRow("imp1", { room_type: "redirect", status: "active", playback_url: "http://src/1.m3u8", created_at: 100 }),
+      roomRow("imp2", { room_type: "redirect", status: "active", playback_url: "http://src/2.flv", created_at: 99 }),
+      roomRow("imp_idle", { room_type: "redirect", status: "idle", playback_url: "http://src/3.m3u8", created_at: 98 }),
     ];
-    const out = await svc.plaza({ tab: "entertainment" });
-    expect(out.rooms.map((r) => r.id)).toEqual(["n_active"]);
+    db.state.viewerOf.set("n_low", 2).set("n_top", 88).set("imp1", 5).set("imp2", 50);
+    const pool = fakePool({ ids: ["imp2", "imp1"], byTag: [["t_game", ["imp2", "imp1"]]] });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
+
+    const out = await svc.plaza({ page: 3, pageSize: 5 });
+    expect(out.rooms.map((r) => r.id)).toEqual(["n_top", "n_low", "imp2", "imp1"]);
     expect(out.hasMore).toBe(false);
+    expect(out.tags).toEqual([{ id: "t_game", name: "game", count: 2 }]);
+    expect(out.tag).toBe("t_game"); // 没传 tag：服务端选第一个
   });
 
-  it("hot：按 viewerCount 降序 top50，只保留直播中", async () => {
-    db.state.rooms = Array.from({ length: 60 }, (_, i) =>
-      roomRow(`r${i}`, { status: "active", created_at: 100 - i }),
-    );
-    // 注入 viewerCount（enrich 的 countsMap 为空 → 0，这里改为直接给 enrich 返回计数）
-    const { countViewersBatch } = await import("../common/room-store");
-    const map = new Map<string, { viewerCount: number; registeredCount: number; guestCount: number }>();
-    for (let i = 0; i < 60; i++) {
-      map.set(`r${i}`, { viewerCount: i, registeredCount: i, guestCount: 0 });
-    }
-    (countViewersBatch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(map);
-    const out = await svc.plaza({ tab: "hot" });
-    expect(out.rooms).toHaveLength(50);
-    // 降序校验：viewerCount 从大到小
-    for (let i = 1; i < out.rooms.length; i++) {
-      expect(out.rooms[i - 1].viewerCount).toBeGreaterThanOrEqual(out.rooms[i].viewerCount);
-    }
-    // 最大观看数房排第一
-    expect(out.rooms[0].id).toBe("r59");
-  });
-
-  it("wonderful：仅 redirect 房，分页每页 50 且 hasMore 正确", async () => {
-    db.state.rooms = Array.from({ length: 120 }, (_, i) =>
-      roomRow(`red${i}`, { room_type: "redirect", status: "active", created_at: 100 - i }),
-    );
-    const p1 = await svc.plaza({ tab: "wonderful", page: 1, pageSize: 50 });
-    expect(p1.rooms).toHaveLength(50);
-    expect(p1.hasMore).toBe(true);
-    const p3 = await svc.plaza({ tab: "wonderful", page: 3, pageSize: 50 });
-    expect(p3.rooms).toHaveLength(20);
-    expect(p3.hasMore).toBe(false);
-  });
-
-  it("all：normal active 排最前，redirect 殿后（idle 未开播房自动下架）", async () => {
-    db.state.rooms = [
-      roomRow("r_red", { room_type: "redirect", status: "active", created_at: 100 }),
-      roomRow("n_active", { status: "active", created_at: 50 }),
-      roomRow("n_idle", { status: "idle", created_at: 10 }),
-    ];
-    const out = await svc.plaza({ tab: "all" });
-    expect(out.rooms.map((r) => r.id)).toEqual(["n_active", "r_red"]);
-  });
-
-  it("all/wonderful：离线（idle）redirect 房不上广场——拉流失败的源不再展示给观众", async () => {
-    db.state.rooms = [
-      roomRow("r_idle", { room_type: "redirect", status: "idle", created_at: 100 }),
-      roomRow("r_live", { room_type: "redirect", status: "active", created_at: 90 }),
-    ];
-    const all = await svc.plaza({ tab: "all" });
-    expect(all.rooms.map((r) => r.id)).toEqual(["r_live"]);
-    const wonderful = await svc.plaza({ tab: "wonderful" });
-    expect(wonderful.rooms.map((r) => r.id)).toEqual(["r_live"]);
-  });
-
-  it("默认 tab 缺省为 all", async () => {
-    db.state.rooms = [roomRow("n_active", { status: "active" })];
+  it("导入频道的播放地址是服务器转推出来的地址，不暴露源站地址；卡片里没有 banned / checkFailed", async () => {
+    db.state.rooms = [roomRow("imp1", { room_type: "redirect", status: "active", playback_url: "http://src/1.m3u8?sign=secret" })];
+    const pool = fakePool({ ids: ["imp1"], byTag: [["t_a", ["imp1"]]] });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
     const out = await svc.plaza({});
-    expect(out.rooms.map((r) => r.id)).toEqual(["n_active"]);
+    expect(out.rooms[0]!.playbackUrl).toBe(restreamPath("imp1"));
+    expect(out.rooms[0]!.playbackUrl).not.toContain("src");
+    expect(out.rooms[0]).not.toHaveProperty("banned");
+    expect(out.rooms[0]).not.toHaveProperty("checkFailed");
+  });
+
+  it("tag= 指定标签：只回这个标签下的导入直播间；池子里没有的标签 → 导入的为空（不回退到别的标签）", async () => {
+    db.state.rooms = ["imp1", "imp2", "imp3"].map((id, i) =>
+      roomRow(id, { room_type: "redirect", status: "active", playback_url: `http://src/${i}.m3u8`, created_at: 10 - i }),
+    );
+    const pool = fakePool({
+      ids: ["imp1", "imp2", "imp3"],
+      byTag: [
+        ["t_game", ["imp1", "imp3"]],
+        ["t_food", ["imp2"]],
+      ],
+    });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
+
+    const game = await svc.plaza({ tag: "t_game" });
+    expect(game.rooms.map((r) => r.id)).toEqual(["imp1", "imp3"]);
+    expect(game.tag).toBe("t_game");
+
+    // 池子里没有这个标签：不查导入房间（不会回退成全量导入直播间）
+    const { listRooms } = await import("../common/room-store");
+    const callsBefore = vi.mocked(listRooms).mock.calls.length;
+    const none = await svc.plaza({ tag: "t_nope" });
+    expect(none.rooms).toEqual([]);
+    const redirectCalls = vi.mocked(listRooms).mock.calls.slice(callsBefore).filter((c) => c[0]?.roomType === "redirect");
+    expect(redirectCalls).toEqual([]);
+    // 指定有效标签时：把这个标签下的房间 id 下推给 listRooms，并排除死链
+    const callsBefore2 = vi.mocked(listRooms).mock.calls.length;
+    await svc.plaza({ tag: "t_game" });
+    const pushed = vi.mocked(listRooms).mock.calls.slice(callsBefore2).find((c) => c[0]?.roomType === "redirect")?.[0];
+    expect(pushed).toMatchObject({ ids: ["imp1", "imp3"], excludeCheckFailed: true, status: "active" });
+  });
+
+  it("旧版客户端的 tab：entertainment 只看自己的；wonderful 只看导入的；hot 自己的按人气取前 50", async () => {
+    db.state.rooms = [
+      ...Array.from({ length: 55 }, (_, i) => roomRow(`n${i}`, { status: "active", created_at: 1000 - i })),
+      roomRow("imp1", { room_type: "redirect", status: "active", playback_url: "http://src/1.m3u8" }),
+    ];
+    for (let i = 0; i < 55; i++) db.state.viewerOf.set(`n${i}`, i);
+    const pool = fakePool({ ids: ["imp1"], byTag: [["t_x", ["imp1"]]] });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
+
+    const ent = await svc.plaza({ tab: "entertainment" });
+    expect(ent.rooms.every((r) => r.roomType !== "redirect")).toBe(true);
+    expect(ent.rooms).toHaveLength(55);
+
+    const wonder = await svc.plaza({ tab: "wonderful", tag: "t_x" });
+    expect(wonder.rooms.map((r) => r.id)).toEqual(["imp1"]);
+
+    const hot = await svc.plaza({ tab: "hot" });
+    expect(hot.rooms).toHaveLength(50);
+    expect(hot.rooms[0]!.id).toBe("n54");
+    expect(hot.rooms[49]!.id).toBe("n5");
+  });
+
+  it("被判死链的导入频道不上广场（excludeCheckFailed + 只认池里的房间）", async () => {
+    db.state.rooms = [
+      roomRow("imp_dead", { room_type: "redirect", status: "active", playback_url: "http://src/d.m3u8", last_check_failed: 1 }),
+      roomRow("imp_live", { room_type: "redirect", status: "active", playback_url: "http://src/l.m3u8" }),
+    ];
+    // 死链的那个即使还留在池子里（池子 10 秒才重算一次），查询时也被 excludeCheckFailed 挡掉
+    const pool = fakePool({ ids: ["imp_dead", "imp_live"], byTag: [["t_x", ["imp_dead", "imp_live"]]] });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
+    const out = await svc.plaza({});
+    expect(out.rooms.map((r) => r.id)).toEqual(["imp_live"]);
   });
 });

@@ -65,7 +65,6 @@ interface PublicConfigView {
   vipDurationHours: number;
   freeTrialSeconds: number;
   paidRoomEnabled: boolean;
-  categories: string[];
 }
 
 interface OverviewUser {
@@ -118,10 +117,13 @@ const SMALL_CARDS: { label: string; icon: string; value: (s: Stats) => string }[
 const FEATURE_LABELS: Record<string, string> = {
   maintenanceEnabled: "维护模式",
   registrationEnabled: "开放注册",
+  emailVerifyRequired: "注册邮箱验证",
+  inviteCodeEnabled: "邀请码",
   recordingEnabled: "录播",
   transcodingEnabled: "转码",
   lotteryEnabled: "抽奖",
   publicListEnabled: "公开列表",
+  vodEnabled: "影视库",
 };
 
 function fmtTime(ts?: number): string {
@@ -230,7 +232,6 @@ export default function AdminOverview() {
             <span className={`badge ${pubCfg.paidRoomEnabled ? "badge-ok" : ""}`}>
               付费房 {pubCfg.paidRoomEnabled ? "开" : "关"}
             </span>
-            <span className="badge">分区 {pubCfg.categories.join(" / ")}</span>
             <span className={`badge ${pubCfg.currencyAppVisible ? "badge-ok" : ""}`}>
               App 显示货币 {pubCfg.currencyAppVisible ? "是" : "否"}
             </span>

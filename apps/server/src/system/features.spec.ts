@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
- * 公开的功能开关 /system/features 里的 emailVerifyRequired：
- * 它决定网页和 App 的注册界面要不要出邮箱和验证码栏，必须跟 .env 的 EMAIL_VERIFY_REQUIRED 一致，
- * 且后台的功能开关（Redis）改不了它。不连真实 Redis / MySQL。
+ * 公开的功能开关 /system/features：
+ *   emailVerifyRequired 决定网页和 App 的注册界面要不要出邮箱和验证码栏，必须跟 .env 的
+ *   EMAIL_VERIFY_REQUIRED 一致，且后台的功能开关（Redis）改不了它；
+ *   vodEnabled 决定影视页显不显示，默认关（后台「功能开关」可以打开）。
+ * 不连真实 Redis / MySQL。
  */
 const mocks = vi.hoisted(() => ({
   hgetall: vi.fn(async (): Promise<Record<string, string>> => ({})),
@@ -38,5 +40,25 @@ describe("/system/features 的 emailVerifyRequired", () => {
     const f = await new SystemService().getFeatures();
     expect(f.emailVerifyRequired).toBe(false);
     expect(f.registrationEnabled).toBe(false);
+  });
+});
+
+describe("/system/features 的 vodEnabled（影视库开关）", () => {
+  afterEach(() => {
+    mocks.hgetall.mockReset();
+    mocks.hgetall.mockImplementation(async () => ({}));
+  });
+
+  it("没设置过 = 关：影视页和公开的影视接口先下架", async () => {
+    expect((await new SystemService().getFeatures()).vodEnabled).toBe(false);
+  });
+
+  it("后台打开后才对用户开放；值不是 true / 1 的一律按关处理", async () => {
+    mocks.hgetall.mockImplementation(async () => ({ vodEnabled: "true" }));
+    expect((await new SystemService().getFeatures()).vodEnabled).toBe(true);
+    mocks.hgetall.mockImplementation(async () => ({ vodEnabled: "1" }));
+    expect((await new SystemService().getFeatures()).vodEnabled).toBe(true);
+    mocks.hgetall.mockImplementation(async () => ({ vodEnabled: "yes" }));
+    expect((await new SystemService().getFeatures()).vodEnabled).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import type Hls from "hls.js";
 import VipDialog from "../components/VipDialog";
@@ -15,27 +15,26 @@ interface VodCard {
   playCount?: number;
 }
 
-const ALL = "全部";
-
-/** 标签（/tags/list 投影：id + name） */
+/** 影视页标签行里的一项：count 是这个标签下有几个视频 */
 interface TagRow {
   id: string;
   name: string;
+  count: number;
 }
 
 export default function Vod() {
   const { user, loading } = useAuth();
-  const [params] = useSearchParams();
+  const [params, setSearchParams] = useSearchParams();
   const [cards, setCards] = useState<VodCard[] | null>(null);
   const [tags, setTags] = useState<TagRow[]>([]);
-  const [activeTag, setActiveTag] = useState(""); // ""=全部；否则为标签 id
+  // 当前选中的标签："" = 还没选（标签行加载完后默认选第一个；没有标签时不带 tag 拉全部）
+  const [activeTag, setActiveTag] = useState("");
+  const [tagsLoaded, setTagsLoaded] = useState(false);
   const [loadErr, setLoadErr] = useState("");
-  const [cat, setCat] = useState(ALL);
   const [playing, setPlaying] = useState<VodCard | null>(null);
   const [playUrl, setPlayUrl] = useState("");
   const [playErr, setPlayErr] = useState("");
   const [showVip, setShowVip] = useState(false);
-  const [backToList, setBackToList] = useState<VodCard[] | null>(null);
   const hlsRef = useRef<Hls | null>(null);
 
   const loadCards = useCallback(
@@ -46,44 +45,39 @@ export default function Vod() {
     [],
   );
 
-  // 标签列表拉一次；内容列表跟随标签筛选重拉
+  // 标签行拉一次（只列下面还有视频的标签）；加载完默认选第一个
   useEffect(() => {
     if (!user) return;
-    get<TagRow[]>("/tags/list")
-      .then(setTags)
-      .catch(() => undefined);
+    get<TagRow[]>("/vod/tags")
+      .then((rows) => {
+        const list = Array.isArray(rows) ? rows : [];
+        setTags(list);
+        setActiveTag(list[0]?.id ?? "");
+        setTagsLoaded(true);
+      })
+      .catch(() => {
+        // 影视库没开放等：不带标签再试一次，接口会给出明确的原因
+        setTagsLoaded(true);
+      });
   }, [user]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !tagsLoaded) return;
     loadCards(activeTag)
       .then((r) => {
         setCards(r);
-        // 仅在「全部」视图记录返回列表（页内返回播放时还原）
-        if (!activeTag) setBackToList(r);
         setLoadErr("");
       })
       .catch((e: unknown) => setLoadErr(e instanceof Error ? e.message : "加载失败"));
-  }, [user, activeTag, loadCards]);
+  }, [user, activeTag, tagsLoaded, loadCards]);
 
-  // 支持 ?play=<id> 直达播放（广场「热门影视」卡片跳转入口；标签筛选视图不触发）
+  // 支持 ?play=<id> 直达播放（后台「视频库」的预览入口）：不用等列表，直接按 id 取播放地址
   useEffect(() => {
     const pid = params.get("play");
-    if (!pid || !cards || activeTag) return;
-    const target = cards.find((c) => c.id === pid);
-    if (target) void openCard(target);
+    if (!pid || !user || playing) return;
+    void openCard({ id: pid, name: "视频预览", cover: null, category: "", sort: 0 });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, params]);
-
-  const categories = useMemo(() => {
-    const set = new Set((cards ?? []).map((c) => c.category));
-    return [ALL, ...set];
-  }, [cards]);
-
-  const filtered = useMemo(
-    () => (cat === ALL ? cards ?? [] : (cards ?? []).filter((c) => c.category === cat)),
-    [cards, cat],
-  );
+  }, [params, user]);
 
   const destroyHls = useCallback(() => {
     hlsRef.current?.destroy();
@@ -145,8 +139,8 @@ export default function Vod() {
     destroyHls();
     setPlaying(null);
     setPlayUrl("");
-    // 返回列表：使用已拉取的数据，不重新请求也不清空筛选（标签筛选视图不还原快照）
-    if (backToList && !activeTag) setCards(backToList);
+    // 回到列表：沿用已经拉到的内容，不重新请求；预览入口带来的 ?play= 一并去掉，否则又会自动打开
+    if (params.get("play")) setSearchParams({}, { replace: true });
   };
 
   if (loading) return <div className="empty container">加载中…</div>;
@@ -194,6 +188,13 @@ export default function Vod() {
           </div>
           {playErr ? <p className="muted" style={{ marginTop: 10 }}>{playErr}</p> : null}
         </div>
+      ) : loadErr && !(cards ?? []).length ? (
+        // 整个列表都拉不到（比如影视库没对用户开放）：只显示原因，不带「会员专享」「下载 App」那些引导
+        <div className="status-page">
+          <span className="status-icon">🎬</span>
+          <h2>影视</h2>
+          <p className="muted">{loadErr}</p>
+        </div>
       ) : (
         <>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 14 }}>
@@ -206,43 +207,30 @@ export default function Vod() {
             </span>
             <span className="muted">会员专享 · 点击卡片即可观看</span>
           </div>
-          {/* 标签筛选 chips（全部 + 各标签；点标签过滤该标签下的点播内容） */}
+          {/* 标签行：只有细分标签，没有「全部」，默认选中第一个（没打标签的视频在「未分类」里） */}
           {tags.length > 0 && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-              <button
-                className={activeTag === "" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                onClick={() => setActiveTag("")}
-              >
-                全部
-              </button>
+            <div className="chips" role="tablist" aria-label="影视标签" style={{ marginBottom: 16 }}>
               {tags.map((t) => (
                 <button
+                  type="button"
                   key={t.id}
-                  className={activeTag === t.id ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  role="tab"
+                  aria-selected={t.id === activeTag}
+                  className={`chip${t.id === activeTag ? " active" : ""}`}
                   onClick={() => setActiveTag(t.id)}
                 >
                   {t.name}
+                  <span className="chip-count">{t.count}</span>
                 </button>
               ))}
             </div>
           )}
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
-            {categories.map((c) => (
-              <button
-                key={c}
-                className={c === cat ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                onClick={() => setCat(c)}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
           {loadErr ? <div className="empty">{loadErr}</div> : null}
           {!loadErr && cards && cards.length === 0 ? (
             <div className="empty">{activeTag ? "该标签下暂无内容" : "暂无影视内容，敬请期待"}</div>
           ) : null}
           <div className="grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 14 }}>
-            {filtered.map((c) => (
+            {(cards ?? []).map((c) => (
               <button
                 key={c.id}
                 onClick={() => void openCard(c)}
