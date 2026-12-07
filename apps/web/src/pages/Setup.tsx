@@ -1,11 +1,10 @@
 import { useState, type FormEvent } from "react";
 import { useAuth } from "../context/AuthContext";
 import { post } from "../lib/api";
-import PaidRoomCard from "../components/PaidRoomCard";
 
 /** 首次部署初始化：创建超级管理员 */
 export default function Setup({ onDone }: { onDone: () => void }) {
-  const { refresh, isAdmin } = useAuth();
+  const { refresh } = useAuth();
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -93,11 +92,6 @@ export default function Setup({ onDone }: { onDone: () => void }) {
             该账号拥有全部管理权限，请妥善保管密码
           </p>
         </div>
-        {isAdmin && (
-          <div style={{ marginTop: 20 }}>
-            <PaidRoomCard />
-          </div>
-        )}
       </div>
     </div>
   );

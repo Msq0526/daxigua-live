@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import MiniBars from "../../components/MiniBars";
 import { useAuth } from "../../context/AuthContext";
 import { get, post } from "../../lib/api";
+import { vipBadgeText, type VipPackageView } from "../../lib/vip-packages";
 import { hasAdminPerm } from "./permission-labels";
 
 interface Revenue {
@@ -61,8 +62,11 @@ interface PublicConfigView {
   currencyAppVisible: boolean;
   coinRatio: number;
   vipEnabled: boolean;
+  /** 旧的单档价格（兼容字段）；实际价格看 vipPackages */
   vipPriceCoins: number;
   vipDurationHours: number;
+  /** 会员档位（后台「系统设置」里配的） */
+  vipPackages?: VipPackageView[];
   freeTrialSeconds: number;
   paidRoomEnabled: boolean;
 }
@@ -152,15 +156,23 @@ export default function AdminOverview() {
   const canBan = hasAdminPerm(me?.permissions, "users.ban");
   const canMute = canBan || hasAdminPerm(me?.permissions, "users.mute");
 
-  const load = useCallback(() => {
+  /** 轻量的几项：统计数字、功能开关、当前生效配置 */
+  const loadQuick = useCallback(() => {
     get<Stats>("/admin/stats")
       .then(setStats)
       .catch(() => undefined);
-    get<OverviewUser[]>("/admin/overview-users")
-      .then(setUsers)
-      .catch(() => undefined);
     get<Record<string, boolean>>("/admin/features")
       .then(setFeatures)
+      .catch(() => undefined);
+    get<PublicConfigView>("/system/config")
+      .then(setPubCfg)
+      .catch(() => undefined);
+  }, []);
+
+  const load = useCallback(() => {
+    loadQuick();
+    get<OverviewUser[]>("/admin/overview-users")
+      .then(setUsers)
       .catch(() => undefined);
     get<TrendPoint[]>("/admin/trends")
       .then(setTrends)
@@ -168,14 +180,27 @@ export default function AdminOverview() {
     get<GiftStat[]>("/admin/gift-stats")
       .then((r) => setGiftStats(Array.isArray(r) ? r : []))
       .catch(() => undefined);
-    get<PublicConfigView>("/system/config")
-      .then(setPubCfg)
-      .catch(() => undefined);
-  }, []);
+  }, [loadQuick]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // 配置可能在「系统设置」里被改了（也可能是另一位管理员改的）：
+  // 每 30 秒、以及切回这个窗口时重新取一次，顶上的配置徽标不会再停在旧数字上
+  useEffect(() => {
+    const timer = setInterval(loadQuick, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") loadQuick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", loadQuick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", loadQuick);
+    };
+  }, [loadQuick]);
 
   /** 封禁/解封/禁言/解除禁言：直接复用 /admin/user-flag */
   const flag = async (userId: string, field: "banned" | "muted", value: boolean) => {
@@ -224,9 +249,23 @@ export default function AdminOverview() {
               汇率 1元={pubCfg.coinRatio}
               {pubCfg.currencySymbol}
             </span>
-            <span className={`badge ${pubCfg.vipEnabled ? "badge-ok" : ""}`}>
-              会员 {pubCfg.vipEnabled ? "开" : "关"} · {pubCfg.vipPriceCoins}
-              {pubCfg.currencySymbol}/{pubCfg.vipDurationHours}h
+            <span
+              className={`badge ${pubCfg.vipEnabled ? "badge-ok" : ""}`}
+              title={
+                pubCfg.vipPackages && pubCfg.vipPackages.length > 0
+                  ? `档位：${pubCfg.vipPackages
+                      .map((p) => `${p.permanent || !p.days ? "永久" : `${p.days} 天`} ${p.coins}${pubCfg.currencySymbol}`)
+                      .join("、")}`
+                  : undefined
+              }
+            >
+              {vipBadgeText({
+                vipEnabled: pubCfg.vipEnabled,
+                vipPackages: pubCfg.vipPackages,
+                vipPriceCoins: pubCfg.vipPriceCoins,
+                vipDurationHours: pubCfg.vipDurationHours,
+                currencySymbol: pubCfg.currencySymbol,
+              })}
             </span>
             <span className="badge">试看 {pubCfg.freeTrialSeconds}s</span>
             <span className={`badge ${pubCfg.paidRoomEnabled ? "badge-ok" : ""}`}>

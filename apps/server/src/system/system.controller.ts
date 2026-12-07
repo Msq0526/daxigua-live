@@ -6,6 +6,7 @@ import { DEFAULT_CATEGORIES, parseBackupDomains } from "../common/config-store";
 import { WEB_DOWNLOADS_DIR } from "../common/web-dist";
 import { findLatestApk, type AppLatestInfo } from "./app-latest";
 import { SystemService } from "./system.service";
+import { parsePackages } from "../vip/vip.service";
 
 /** 前端构建版本：取 web dist 的 index.html 内容哈希（每次构建必变，无需额外注入） */
 function computeWebVersion(): string {
@@ -96,8 +97,10 @@ export class SystemController {
       manualQrWechat: cfg.manual_qr_wechat ?? "",
       manualPayTip: cfg.manual_pay_tip ?? "",
       vipEnabled: (cfg.vip_enabled ?? "true") !== "false",
+      // 下面两个是旧的单档价格，留着给旧版客户端；新版看 vipPackages（后台配置的档位）
       vipPriceCoins: Number(cfg.vip_price_coins ?? 500) || 500,
       vipDurationHours: Number(cfg.vip_duration_hours ?? 24) || 24,
+      vipPackages: parsePackages(cfg.vip_packages, Number(cfg.vip_duration_hours ?? 24) || 24, Number(cfg.vip_price_coins ?? 500) || 500),
       freeTrialSeconds:
         cfg.free_trial_seconds === undefined ? 180 : Number(cfg.free_trial_seconds) || 0,
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",

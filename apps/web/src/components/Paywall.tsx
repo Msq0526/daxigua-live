@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import { vipPriceHint, type VipPackageView } from "../lib/vip-packages";
 
 export type PaywallReason = "trial_expired" | "insufficient_balance" | "site_trial_expired";
 
@@ -19,6 +20,7 @@ export default function Paywall({
   reason,
   vipPriceCoins,
   vipDurationHours = 24,
+  vipPackages,
   pricePerMinCoins,
   onBuyVip,
   guest = false,
@@ -28,9 +30,11 @@ export default function Paywall({
   /** 当前未登录：主按钮换成登录 */
   guest?: boolean;
   onLogin?: () => void;
-  /** VIP 价格（币/24小时），来自 /vip/status 或 /system/config；未就绪时按钮不展示价格 */
+  /** 旧的单档价格（/vip/status 或 /system/config），只在拿不到档位时用来显示 */
   vipPriceCoins?: number;
   vipDurationHours?: number;
+  /** 会员档位（后台配置的，/vip/status 或 /system/config 的 packages）：价格以它为准 */
+  vipPackages?: VipPackageView[];
   /** 付费房单价（币/分钟），来自 room/get 的可选字段 */
   pricePerMinCoins?: number;
   onBuyVip?: () => void;
@@ -38,6 +42,8 @@ export default function Paywall({
   const navigate = useNavigate();
   const insufficient = reason === "insufficient_balance";
   const siteTrial = reason === "site_trial_expired";
+  // 价格提示：按后台配置的档位显示，拿不到档位才退回旧的单档写法
+  const priceHint = vipPriceHint(vipPackages, { coins: vipPriceCoins, hours: vipDurationHours });
 
   if (guest) {
     return (
@@ -132,14 +138,14 @@ export default function Paywall({
             <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#fff" }}>
               免费试看已结束，开通会员畅看全部直播
             </p>
-            {vipPriceCoins != null && (
+            {priceHint && (
               <p style={{ margin: 0, fontSize: 13, color: "rgba(255,255,255,.65)" }}>
-                会员 {vipPriceCoins} 币 / {vipDurationHours} 小时，有效期内畅看全部直播间
+                会员 {priceHint}，有效期内畅看全部直播间
               </p>
             )}
             <div style={{ display: "flex", gap: 10 }}>
               <button className="btn btn-primary" onClick={onBuyVip}>
-                开通会员{vipPriceCoins != null ? `（${vipPriceCoins}币/${vipDurationHours}小时）` : ""}
+                开通会员
               </button>
               <button
                 className="btn btn-ghost"
@@ -155,14 +161,14 @@ export default function Paywall({
             <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#fff" }}>
               试看已结束，充值会员可继续观看免费频道
             </p>
-            {vipPriceCoins != null && (
+            {priceHint && (
               <p style={{ margin: 0, fontSize: 13, color: "rgba(255,255,255,.65)" }}>
-                会员 {vipPriceCoins} 币 / {vipDurationHours} 小时，免费频道期内畅看（付费房不豁免）
+                会员 {priceHint}，免费频道期内畅看（付费房不豁免）
               </p>
             )}
             <div style={{ display: "flex", gap: 10 }}>
               <button className="btn btn-primary" onClick={onBuyVip}>
-                开通会员{vipPriceCoins != null ? `（${vipPriceCoins}币/${vipDurationHours}小时）` : ""}
+                开通会员
               </button>
               <button
                 className="btn btn-ghost"

@@ -18,8 +18,10 @@ const DEFAULT_PRICE = 10;
  *
  * 打开时通过 GET /api/room/get 回读 isPaid/pricePerMinCoins（字段未就绪时容错为默认值）；
  * 保存调 POST /api/room/:roomId/paid-toggle，成功后回读比对，失败/权限不足时给出明确提示。
+ *
+ * compact：嵌在别的表单 / 弹窗里用（「我的 → 房间设置」弹窗），不带卡片外框。
  */
-export default function PaidRoomCard({ roomId }: { roomId?: string }) {
+export default function PaidRoomCard({ roomId, compact = false }: { roomId?: string; compact?: boolean }) {
   const route = useParams();
   const routeRoomId = typeof route.roomId === "string" ? route.roomId : "";
 
@@ -112,12 +114,12 @@ export default function PaidRoomCard({ roomId }: { roomId?: string }) {
     }
   };
 
-  return (
-    <div className="card" style={{ gridColumn: "1 / -1" }}>
-      <h3>💰 付费直播</h3>
+  const body = (
+    <>
+      <h3 style={compact ? { fontSize: 15, margin: "0 0 6px" } : undefined}>💰 付费直播</h3>
       <p className="muted small" style={{ margin: "0 0 12px" }}>
         开启后观众进入你的直播间将按分钟扣费，收益计入你的账户。
-        房间：{effectiveRoomId || "（未绑定）"}
+        {!compact && <>房间：{effectiveRoomId || "（未绑定）"}</>}
       </p>
       {msg && (
         <div className={`alert ${msg.ok ? "alert-success" : "alert-error"}`}>{msg.text}</div>
@@ -152,6 +154,17 @@ export default function PaidRoomCard({ roomId }: { roomId?: string }) {
       <button className="btn btn-primary" onClick={save} disabled={saving || (!effectiveRoomId && loaded)}>
         {saving ? "保存中…" : "保存付费直播设置"}
       </button>
+    </>
+  );
+
+  if (compact) {
+    return (
+      <div style={{ borderTop: "1px solid var(--border)", marginTop: 14, paddingTop: 12 }}>{body}</div>
+    );
+  }
+  return (
+    <div className="card" style={{ gridColumn: "1 / -1" }}>
+      {body}
     </div>
   );
 }

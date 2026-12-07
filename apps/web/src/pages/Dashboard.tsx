@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import BroadcastPermCard from "../components/BroadcastPermCard";
 import MiniBars from "../components/MiniBars";
 import Modal from "../components/Modal";
+import PaidRoomCard from "../components/PaidRoomCard";
 import { useAuth } from "../context/AuthContext";
 import { del, get, post } from "../lib/api";
 
@@ -22,6 +23,8 @@ interface RoomDetail {
   isPublic: boolean;
   category?: string;
   tags?: string[];
+  /** 导入的频道房没有付费直播设置 */
+  roomType?: "normal" | "redirect";
 }
 
 const CATEGORY_OPTIONS = ["娱乐直播", "热门直播", "精彩直播"];
@@ -305,6 +308,8 @@ export default function Dashboard() {
           >
             {saving ? "保存中…" : "保存修改"}
           </button>
+          {/* 付费直播：开关 + 每分钟价格（单独保存） */}
+          {editing.roomType !== "redirect" && <PaidRoomCard roomId={editing.id} compact />}
         </Modal>
       )}
     </div>

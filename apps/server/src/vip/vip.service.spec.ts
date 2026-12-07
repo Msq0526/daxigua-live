@@ -98,9 +98,13 @@ const roomStore = vi.hoisted(() => ({
 
 vi.mock("../common/room-store", () => roomStore);
 
-vi.mock("../common/admin", () => ({
+/** 后台权限：默认既不是超管、也没有「编辑直播间」权限 */
+const adminMock = vi.hoisted(() => ({
   resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] })),
+  adminHasAnyPerm: vi.fn(async () => false),
 }));
+vi.mock("../common/admin", () => adminMock);
+
 /** 进房准入：默认没被踢出 / 拉黑 */
 const entry = vi.hoisted(() => ({
   roomEntryDenial: vi.fn(async (): Promise<"kicked" | "blacklisted" | null> => null),
@@ -126,7 +130,7 @@ vi.mock("../system/system.service", () => ({
 import { HttpException } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
-import { VipService } from "./vip.service";
+import { parsePackages, VipService } from "./vip.service";
 
 const svc = () => new VipService({ getConfig: system.getConfig } as never);
 
@@ -269,11 +273,19 @@ describe("VipService.paidToggle", () => {
     db.q.mockResolvedValue([]);
   });
 
-  it("非房主非管理员 → 403", async () => {
+  it("非房主、也没有「编辑直播间」权限（包括只有「房管」权限点的账号）→ 403", async () => {
     await expect(
       svc().paidToggle("room_1", "u_stranger", { enabled: true, pricePerMinCoins: 10 }),
     ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    expect(adminMock.adminHasAnyPerm).toHaveBeenCalledWith("u_stranger", ["rooms.write"]);
     expect(db.q).not.toHaveBeenCalled();
+  });
+
+  it("有「编辑直播间」权限的管理员也能设（后台「房间管理」里设置付费）", async () => {
+    adminMock.adminHasAnyPerm.mockResolvedValue(true);
+    const res = await svc().paidToggle("room_1", "u_ops", { enabled: true, pricePerMinCoins: 8 });
+    expect(res).toEqual({ roomId: "room_1", isPaid: true, pricePerMinCoins: 8 });
+    expect(String(db.q.mock.calls[0][0])).toContain("UPDATE rooms SET is_paid");
   });
 
   it("价格不在 1..1000 → INVALID_AMOUNT", async () => {
@@ -842,5 +854,36 @@ describe("VipService.settings 默认值兜底", () => {
       expect((await svc().settings()).trialScope, String(bad)).toBe("site");
     }
     system.getConfig.mockResolvedValue({});
+  });
+});
+
+describe("parsePackages：会员档位配置（后台「会员」卡片）", () => {
+  it("正常的档位：天数、币数取整；天数 0 = 永久", () => {
+    expect(
+      parsePackages('[{"days":1,"coins":50,"label":"日卡"},{"days":"7","coins":"299.9"},{"days":0,"coins":3000}]', 24, 500),
+    ).toEqual([
+      { days: 1, coins: 50, permanent: false },
+      { days: 7, coins: 299, permanent: false },
+      { days: 0, coins: 3000, permanent: true },
+    ]);
+  });
+
+  it("没配 / 配错了 → 回退旧的单档（按小时数折成天）", () => {
+    expect(parsePackages(undefined, 24, 500)).toEqual([{ days: 1, coins: 500, permanent: false }]);
+    expect(parsePackages("", 48, 800)).toEqual([{ days: 2, coins: 800, permanent: false }]);
+    expect(parsePackages("not json", 24, 500)).toEqual([{ days: 1, coins: 500, permanent: false }]);
+    expect(parsePackages("{}", 24, 500)).toEqual([{ days: 1, coins: 500, permanent: false }]);
+    expect(parsePackages("[]", 24, 500)).toEqual([{ days: 1, coins: 500, permanent: false }]);
+    expect(parsePackages("null", 24, 500)).toEqual([{ days: 1, coins: 500, permanent: false }]);
+  });
+
+  it("写得不对的档位丢掉：不会把「0 币」「空天数」凑成一个便宜的永久档卖出去", () => {
+    expect(
+      parsePackages('[{"coins":0},{"days":-1,"coins":50},{"days":null,"coins":100},{"coins":"abc"},{"days":true,"coins":100},{"days":7,"coins":120},"x",null]', 24, 500),
+    ).toEqual([{ days: 7, coins: 120, permanent: false }]);
+    // 全都不对：回退
+    expect(parsePackages('[{"coins":0},{"days":null,"coins":100}]', 24, 500)).toEqual([
+      { days: 1, coins: 500, permanent: false },
+    ]);
   });
 });

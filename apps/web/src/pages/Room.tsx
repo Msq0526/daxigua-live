@@ -23,6 +23,7 @@ import VipDialog, { type VipStatus } from "../components/VipDialog";
 import { useAuth } from "../context/AuthContext";
 import { API_BASE, ApiError, get, post, serverNow } from "../lib/api";
 import { giftEmoji } from "../lib/gift-emoji";
+import type { VipPackageView } from "../lib/vip-packages";
 import { getGuestId } from "../lib/guest";
 import { getSocket } from "../lib/socket";
 import { platformStreamUrl, normalizeStreamHost, whepUrlFor, withPlayToken } from "../lib/play-token";
@@ -69,6 +70,8 @@ interface VipConfig {
   vipEnabled?: boolean;
   vipPriceCoins?: number;
   vipDurationHours?: number;
+  /** 会员档位（后台配置的价格），价格展示以它为准 */
+  vipPackages?: VipPackageView[];
   freeTrialSeconds?: number;
 }
 
@@ -171,6 +174,7 @@ export default function Room() {
       onLogin={() => navigate(`/login?redirect=${encodeURIComponent(`/room/${roomId}`)}`)}
       vipPriceCoins={vipStatus?.priceCoins ?? vipCfg?.vipPriceCoins}
       vipDurationHours={vipStatus?.durationHours ?? vipCfg?.vipDurationHours ?? 24}
+      vipPackages={vipStatus?.packages ?? vipCfg?.vipPackages}
       pricePerMinCoins={room?.pricePerMinCoins}
       onBuyVip={() => setVipOpen(true)}
     />

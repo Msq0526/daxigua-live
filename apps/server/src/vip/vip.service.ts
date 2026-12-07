@@ -46,25 +46,37 @@ export interface VipSettings {
 /** 永久会员哨兵到期时间：2100-01-01 */
 const PERMANENT_EXPIRES_AT = 4102444800000;
 
+/** 档位里的数字：只认数字和非空数字串；null / 空 / 布尔 / 乱码都算没写 */
+function numOf(v: unknown): number {
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v.trim() !== "") return Number(v);
+  return Number.NaN;
+}
+
 /**
  * 解析 vip_packages 配置（JSON 数组 [{days,coins}]，days=0 表示永久）。
  * 非法/缺省回退旧单档（vip_duration_hours/24 天 + vip_price_coins）。
+ * 写得不对的档位（币数不是正数、天数是负数或空值）直接丢掉——不能把「0 币」凑成 1 币的档位卖出去。
  */
-function parsePackages(raw: string | undefined, fallbackDays: number, fallbackCoins: number) {
+export function parsePackages(raw: string | undefined, fallbackDays: number, fallbackCoins: number) {
   const fallback = [
     { days: Math.max(1, Math.round(fallbackDays / 24)) || 1, coins: fallbackCoins, permanent: false },
   ];
   if (!raw) return fallback;
   try {
-    const arr = JSON.parse(raw) as { days?: unknown; coins?: unknown; label?: unknown }[];
+    const arr = JSON.parse(raw) as unknown;
     if (!Array.isArray(arr) || arr.length === 0) return fallback;
     const out = arr
-      .map((p) => ({
-        days: Math.max(0, Math.floor(Number(p.days) || 0)),
-        coins: Math.max(1, Math.floor(Number(p.coins) || 0)),
-        permanent: Math.floor(Number(p.days) || 0) <= 0,
-      }))
-      .filter((p) => p.coins > 0);
+      .filter((p): p is { days?: unknown; coins?: unknown } => {
+        if (!p || typeof p !== "object") return false;
+        const coins = numOf(p.coins);
+        const days = numOf(p.days);
+        return Number.isFinite(coins) && coins > 0 && Number.isFinite(days) && days >= 0;
+      })
+      .map((p) => {
+        const days = Math.floor(numOf(p.days));
+        return { days, coins: Math.floor(numOf(p.coins)), permanent: days === 0 };
+      });
     return out.length > 0 ? out : fallback;
   } catch {
     return fallback;
@@ -348,10 +360,9 @@ export class VipService {
     if (isRedirectRoom(room)) {
       throw new BizException(ErrorCode.FORBIDDEN, "该直播间不支持付费观看设置", 403);
     }
-    const { resolveAdmin } = await import("../common/admin");
-    const a = await resolveAdmin(userId);
-    const isAdmin = a.isSuperAdmin || a.permissions.includes("*");
-    if (room.ownerId !== userId && !isAdmin) {
+    // 房主自己，或者有「编辑直播间」权限的管理员（后台「房间管理」里也能设）
+    const { adminHasAnyPerm } = await import("../common/admin");
+    if (room.ownerId !== userId && !(await adminHasAnyPerm(userId, ["rooms.write"]))) {
       throw new BizException(ErrorCode.FORBIDDEN, "仅房主或管理员可设置付费直播间", 403);
     }
 

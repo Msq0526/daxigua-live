@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
 import Modal from "../../components/Modal";
+import PaidRoomCard from "../../components/PaidRoomCard";
 import { get, post } from "../../lib/api";
 import { batchResultText, useSelection, type BatchResult } from "../../lib/use-selection";
 
@@ -14,6 +15,7 @@ interface AdminRoom {
   banned: boolean;
   createdAt: number;
   announcement?: string;
+  roomType?: "normal" | "redirect";
 }
 
 function EditRoomModal({ room, onClose, onSaved }: { room: AdminRoom; onClose: () => void; onSaved: () => void }) {
@@ -79,6 +81,8 @@ function EditRoomModal({ room, onClose, onSaved }: { room: AdminRoom; onClose: (
       <p className="small muted" style={{ margin: "10px 0 0", textAlign: "center" }}>
         房间 ID：<code>{room.id}</code> · 房主：<code>{room.ownerId}</code>
       </p>
+      {/* 付费直播（主播自己开的房间才有）：开关 + 每分钟价格，单独保存 */}
+      {room.roomType !== "redirect" && <PaidRoomCard roomId={room.id} compact />}
     </Modal>
   );
 }
