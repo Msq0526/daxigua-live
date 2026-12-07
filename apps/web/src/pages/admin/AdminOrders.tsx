@@ -262,7 +262,7 @@ export default function AdminOrders() {
       </div>
       {error && <div className="alert alert-error">{error}</div>}
       <div className="table-wrap">
-        <table className="table">
+        <table className="table" style={{ minWidth: 1180 }}>
           <thead>
             {/* 这一列列数多：表头和状态、时间都不折行，窄屏幕上整张表横向滚动 */}
             <tr style={{ whiteSpace: "nowrap" }}>
@@ -291,10 +291,10 @@ export default function AdminOrders() {
               const shot = safeScreenshotUrl(o.screenshotUrl);
               return (
                 <tr key={o.id} style={{ whiteSpace: "nowrap" }}>
-                  <td className="muted small" style={{ maxWidth: 220, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                  <td className="muted small" style={{ maxWidth: 200, fontSize: 11, whiteSpace: "normal", overflowWrap: "anywhere" }}>
                     {fmtOrderNo(o)}
                   </td>
-                  <td style={{ maxWidth: 160, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                  <td style={{ maxWidth: 180, whiteSpace: "normal", overflowWrap: "anywhere" }}>
                     <div>{o.userName || o.username || "-"}</div>
                     {o.username && o.username !== o.userName && <div className="muted small">@{o.username}</div>}
                     <div className="muted small" style={{ fontSize: 11 }}>
