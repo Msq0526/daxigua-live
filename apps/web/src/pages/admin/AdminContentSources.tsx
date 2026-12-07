@@ -95,6 +95,8 @@ interface LiveRow {
   id: string;
   roomId: string;
   sourceUrl: string;
+  /** 管理员原始输入（可能与当前生效的签名地址不同）；老接口没有时回退 sourceUrl */
+  originUrl?: string;
   status: "pulling" | "stopped" | "error";
   createdAt: number;
   playbackUrl: string;
@@ -371,7 +373,8 @@ function DirectLinksPanel({ tags: tagList, onTagsChanged }: { tags: TagRow[]; on
       kind: "live",
       id: s.id,
       name: s.roomTitle || s.id,
-      url: s.sourceUrl,
+      // 展示 / 编辑用管理员原始输入；sourceUrl 可能是会过期的签名地址，不能拿来重填
+      url: s.originUrl || s.sourceUrl,
       cover: null,
       category: "",
       sort: 0,

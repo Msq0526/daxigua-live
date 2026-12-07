@@ -18,6 +18,8 @@ interface Order {
   payerNote?: string;
   screenshotUrl?: string;
   reviewedBy?: string;
+  reviewerName?: string;
+  reviewerUsername?: string;
   reviewedAt?: number;
   tradeNo?: string;
   paidAt?: number;
@@ -273,13 +275,14 @@ export default function AdminOrders() {
               <th>付款说明 / 截图</th>
               <th>状态</th>
               <th>时间</th>
+              <th>审核</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
             {shown.length === 0 && (
               <tr>
-                <td className="table-empty" colSpan={10}>
+                <td className="table-empty" colSpan={11}>
                   暂无订单
                 </td>
               </tr>
@@ -328,6 +331,16 @@ export default function AdminOrders() {
                   <td className="muted small">
                     下单 {fmtShort(o.createdAt)}
                     {o.paidAt && <div>支付 {fmtShort(o.paidAt)}</div>}
+                  </td>
+                  <td className="muted small">
+                    {o.reviewedBy ? (
+                      <>
+                        <div>{o.reviewerName || o.reviewerUsername || o.reviewedBy}</div>
+                        {o.reviewedAt && <div className="muted small">{fmtShort(o.reviewedAt)}</div>}
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td>
                     {(o.status === "pending" || o.status === "pending_review") && (

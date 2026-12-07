@@ -272,6 +272,8 @@ export class WalletService {
     if (r.alreadyPaid) {
       throw new BizException(ErrorCode.ORDER_ALREADY_PAID, "订单已是已支付状态");
     }
+    // 记下审核人 / 审核时间（后台订单页要显示是谁补的单；网关回调入账没有人工审核，不写）
+    if (adminId) await setPaymentOrderStatus(orderId, "paid", { reviewedBy: adminId });
     return { ok: true, coins: r.coins };
   }
 

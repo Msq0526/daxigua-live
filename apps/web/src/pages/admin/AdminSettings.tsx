@@ -424,6 +424,12 @@ export default function AdminSettings() {
   const [annTitle, setAnnTitle] = useState("");
   const [annContent, setAnnContent] = useState("");
   const [msg, setMsg] = useState("");
+  /** 顶部提示是否为错误（失败时不能显示成绿色的成功提示） */
+  const [msgErr, setMsgErr] = useState(false);
+  const flash = (text: string, ok = true) => {
+    setMsg(text);
+    setMsgErr(!ok);
+  };
   const [payProvider, setPayProvider] = useState<string>("epay");
   const [payConfig, setPayConfig] = useState<Record<string, string>>({});
   const [gateways, setGateways] = useState<
@@ -488,7 +494,14 @@ export default function AdminSettings() {
 
   const load = () => {
     get<Features>("/admin/features").then(setFeatures).catch(() => undefined);
-    get<Record<string, string>>("/admin/config").then(setConfig).catch(() => undefined);
+    get<Record<string, string>>("/admin/config")
+      .then((r) => {
+        setConfig(r);
+        // 公告输入框回填当前公告：不回填的话，打开设置页直接点「发布公告」会把线上公告清空
+        setAnnTitle(r.announcement_title ?? "");
+        setAnnContent(r.announcement ?? "");
+      })
+      .catch(() => undefined);
     loadGateways();
     loadPayConfig();
     loadMicConfig();
@@ -517,9 +530,9 @@ export default function AdminSettings() {
       });
       setPayConfig(r.config);
       loadGateways();
-      setMsg("支付网关配置已保存");
+      flash("支付网关配置已保存");
     } catch (e) {
-      setMsg((e as Error).message);
+      flash((e as Error).message, false);
     }
   };
 
@@ -531,8 +544,12 @@ export default function AdminSettings() {
   };
 
   const saveConfig = async () => {
-    await post("/admin/config-update", config);
-    setMsg("配置已保存");
+    try {
+      await post("/admin/config-update", config);
+      flash("配置已保存");
+    } catch (e) {
+      flash((e as Error).message, false);
+    }
   };
 
   const savePaySettings = async () => {
@@ -575,8 +592,9 @@ export default function AdminSettings() {
   };
 
   const saveAnn = async () => {
+    if (!annTitle.trim() && !annContent.trim() && !confirm("公告标题和内容都为空，确定清空公告？")) return;
     await post("/admin/announcement", { title: annTitle, content: annContent });
-    setMsg("公告已发布");
+    flash("公告已发布");
   };
 
   /** 1v1 私密通话配置：加载（含进行中通话监看） */
@@ -916,7 +934,7 @@ export default function AdminSettings() {
   return (
     <div>
       <h2>系统设置</h2>
-      {msg && <div className="alert alert-success">{msg}</div>}
+      {msg && <div className={`alert ${msgErr ? "alert-error" : "alert-success"}`}>{msg}</div>}
       <div className="grid grid-2">
         <div className="card">
           <h3>功能开关</h3>
@@ -947,7 +965,7 @@ export default function AdminSettings() {
             onClick={async () => {
               if (!confirm("确认强制刷新所有在线用户的页面？")) return;
               await post("/admin/broadcast-reload");
-              setMsg("已广播刷新指令，所有在线页面将在 0.5~3.5 秒内刷新");
+              flash("已广播刷新指令，所有在线页面将在 0.5~3.5 秒内刷新");
             }}
           >
             🔄 强制刷新全部在线页面

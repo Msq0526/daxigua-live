@@ -77,6 +77,16 @@ export class AdminController {
   }
 
   /**
+   * 按用户 ID 批量取昵称 / 用户名：开播申请的处理人、操作日志的管理员等字段只存了 user_id，
+   * 后台展示前用这个接口一次性换成可读名字（最多 200 个，逗号分隔）。
+   */
+  @Get("user-names")
+  @AdminPermAny("users.read", "users.perms")
+  userNames(@Query("ids") ids?: string) {
+    return this.admin.userNames(String(ids ?? "").split(","));
+  }
+
+  /**
    * 封禁 / 全站禁言。两个权限点分开：封禁要 users.ban，禁言要 users.mute 或 users.ban
    * （已经有「封禁」权限的角色默认同时能禁言）。
    */

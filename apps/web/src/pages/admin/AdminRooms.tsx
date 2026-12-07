@@ -9,6 +9,9 @@ interface AdminRoom {
   id: string;
   title: string;
   ownerId: string;
+  /** 房主昵称 / 用户名（服务端批量补；老接口没有时回退 ownerId） */
+  ownerName?: string;
+  ownerUsername?: string;
   isPublic: boolean;
   category: string;
   status: string;
@@ -79,7 +82,9 @@ function EditRoomModal({ room, onClose, onSaved }: { room: AdminRoom; onClose: (
         保存修改
       </button>
       <p className="small muted" style={{ margin: "10px 0 0", textAlign: "center" }}>
-        房间 ID：<code>{room.id}</code> · 房主：<code>{room.ownerId}</code>
+        房间 ID：<code>{room.id}</code> · 房主：
+        <code>{room.ownerName || room.ownerUsername || room.ownerId}</code>
+        {room.ownerUsername && room.ownerName !== room.ownerUsername ? `（@${room.ownerUsername}）` : ""}
       </p>
       {/* 付费直播（主播自己开的房间才有）：开关 + 每分钟价格，单独保存 */}
       {room.roomType !== "redirect" && <PaidRoomCard roomId={room.id} compact />}
@@ -132,7 +137,9 @@ export default function AdminRooms() {
         (r) =>
           r.title?.toLowerCase().includes(kw) ||
           r.category?.toLowerCase().includes(kw) ||
-          r.ownerId?.toLowerCase().includes(kw),
+          r.ownerId?.toLowerCase().includes(kw) ||
+          (r.ownerName ?? "").toLowerCase().includes(kw) ||
+          (r.ownerUsername ?? "").toLowerCase().includes(kw),
       )
     : rooms;
   const pageCount = pageCountOf(shown.length, PAGE_SIZE);
@@ -204,11 +211,24 @@ export default function AdminRooms() {
               <td>
                 <input type="checkbox" checked={selected.has(r.id)} onChange={() => toggle(r.id)} />
               </td>
-              <td>
-                {r.title}
+              <td style={{ maxWidth: 220, overflowWrap: "anywhere" }}>
+                <div>{r.title || "未命名房间"}</div>
                 <div className="muted small">{r.id}</div>
+                {r.createdAt ? (
+                  <div className="muted small" style={{ fontSize: 11 }}>
+                    创建于 {new Date(r.createdAt).toLocaleDateString("zh-CN")}
+                  </div>
+                ) : null}
               </td>
-              <td className="muted small">{r.ownerId}</td>
+              <td style={{ maxWidth: 180, overflowWrap: "anywhere" }}>
+                <div>{r.ownerName || r.ownerUsername || "—"}</div>
+                {r.ownerUsername && r.ownerUsername !== r.ownerName && (
+                  <div className="muted small">@{r.ownerUsername}</div>
+                )}
+                <div className="muted small" style={{ fontSize: 11 }}>
+                  {r.ownerId}
+                </div>
+              </td>
               <td>{r.category || "—"}</td>
               <td>
                 {r.isPublic ? (

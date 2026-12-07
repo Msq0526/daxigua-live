@@ -48,11 +48,10 @@ interface Stats {
 interface GiftStat {
   rank: number;
   userId: string;
-  name: string;
+  /** 展示名：服务端已按「昵称 → 用户名 → ID」回退（字段名沿用 username） */
+  username: string;
   giftCount: number;
-  /** server 字段名 totalCoins（旧实现里曾是 coins，兼容两者） */
-  totalCoins?: number;
-  coins?: number;
+  totalCoins: number;
 }
 
 /** 公开配置只读投影（/system/config，与 App 端看到的一致） */
@@ -101,21 +100,16 @@ const REVENUE_CARDS: { key: keyof Revenue; label: string; icon: string; tint: st
   { key: "roomFeeTotal", label: "付费房收入", icon: "🎫", tint: "rgba(94, 92, 230, 0.16)" },
 ];
 
-const SMALL_CARDS: { label: string; icon: string; value: (s: Stats) => string }[] = [
-  { label: "直播中", icon: "🔴", value: (s) => String(s.liveNow ?? 0) },
-  { label: "活跃会员", icon: "👑", value: (s) => String(s.vipCount ?? 0) },
-  { label: "付费房", icon: "🎫", value: (s) => String(s.paidRooms ?? 0) },
-  {
-    label: "导入频道（转推中）",
-    icon: "📡",
-    value: (s) => String(s.externalSources?.restreaming ?? 0),
-  },
-  { label: "今日新增用户", icon: "🆕", value: (s) => String(s.todayNewUsers ?? 0) },
-  {
-    label: "今日充值",
-    icon: "🪙",
-    value: (s) => `${s.todayRevenue ?? 0} 西瓜币`,
-  },
+const SMALL_CARDS: { label: string; icon: string; value: (s: Stats) => string; unit?: string }[] = [
+  { label: "用户总数", icon: "👥", value: (s) => String(s.users ?? 0), unit: "人" },
+  { label: "直播中", icon: "🔴", value: (s) => String(s.liveNow ?? 0), unit: "个房间" },
+  { label: "活跃会员", icon: "👑", value: (s) => String(s.vipCount ?? 0), unit: "人" },
+  { label: "付费房", icon: "🎫", value: (s) => String(s.paidRooms ?? 0), unit: "个" },
+  { label: "公开房间", icon: "🌐", value: (s) => String(s.publicRooms ?? 0), unit: "个" },
+  { label: "待处理提现", icon: "💸", value: (s) => String(s.pendingWithdrawals ?? 0), unit: "笔" },
+  { label: "导入频道（转推中）", icon: "📡", value: (s) => String(s.externalSources?.restreaming ?? 0), unit: "路" },
+  { label: "今日新增用户", icon: "🆕", value: (s) => String(s.todayNewUsers ?? 0), unit: "人" },
+  { label: "今日充值", icon: "🪙", value: (s) => fmtCoins(s.todayRevenue ?? 0), unit: "currency" },
 ];
 
 const FEATURE_LABELS: Record<string, string> = {
@@ -130,6 +124,8 @@ const FEATURE_LABELS: Record<string, string> = {
   vodEnabled: "影视库",
 };
 
+const RANK_MEDALS = ["🥇", "🥈", "🥉"];
+
 function fmtTime(ts?: number): string {
   if (!ts) return "—";
   const d = new Date(ts);
@@ -141,6 +137,16 @@ function fmtTime(ts?: number): string {
 function fmtCoins(n: number | undefined): string {
   // 数据面偶发缺字段（如并发加载/旧缓存），undefined 调 toLocaleString 会白屏整页
   return (Number(n) || 0).toLocaleString("zh-CN");
+}
+
+/** 数字 + 小号单位：让数值在卡片里始终是视觉中心 */
+function KpiValue({ value, unit }: { value: string; unit?: string }) {
+  return (
+    <div className="admin-kpi-value">
+      {value}
+      {unit ? <span className="admin-kpi-unit">{unit}</span> : null}
+    </div>
+  );
 }
 
 export default function AdminOverview() {
@@ -177,8 +183,9 @@ export default function AdminOverview() {
     get<TrendPoint[]>("/admin/trends")
       .then(setTrends)
       .catch(() => undefined);
-    get<GiftStat[]>("/admin/gift-stats")
-      .then((r) => setGiftStats(Array.isArray(r) ? r : []))
+    // 排行榜页面只展示前 5：接口支持 limit（服务端还会兜底截断）
+    get<GiftStat[]>("/admin/gift-stats?limit=5")
+      .then((r) => setGiftStats((Array.isArray(r) ? r : []).slice(0, 5)))
       .catch(() => undefined);
   }, [loadQuick]);
 
@@ -218,13 +225,19 @@ export default function AdminOverview() {
   };
 
   const rev = stats?.revenue;
+  const recordingRooms = stats?.recording?.rooms ?? [];
 
   return (
-    <div>
-      <div className="flex between" style={{ marginBottom: 12 }}>
-        <h2 style={{ margin: 0 }}>概览</h2>
+    <div className="admin-overview">
+      <div className="admin-page-head">
+        <div>
+          <h2>概览</h2>
+          <p className="muted small" style={{ margin: "2px 0 0" }}>
+            平台收入、运营数据与主播收益一览
+          </p>
+        </div>
         {features && (
-          <div className="flex wrap" style={{ gap: 6 }}>
+          <div className="flex wrap admin-badge-row">
             {Object.entries(FEATURE_LABELS).map(([k, label]) => (
               <span key={k} className={`badge ${features[k] ? "badge-ok" : ""}`}>
                 {label} {features[k] ? "开" : "关"}
@@ -236,12 +249,12 @@ export default function AdminOverview() {
 
       {/* 系统配置只读视图：与 App 端 /system/config 投影一致（App 端 admin 参考用），修改入口在「系统设置」 */}
       {pubCfg && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="flex between" style={{ marginBottom: 10 }}>
-            <h3 style={{ margin: 0, fontSize: 15 }}>⚙️ 当前生效配置（只读）</h3>
+        <div className="card admin-panel admin-config-card">
+          <div className="admin-panel-head">
+            <h3 className="admin-panel-title">⚙️ 当前生效配置（只读）</h3>
             <span className="muted small">与 App 端拉取的一致 · 修改请到「系统设置」</span>
           </div>
-          <div className="flex wrap" style={{ gap: 6 }}>
+          <div className="flex wrap admin-badge-row">
             <span className="badge">
               货币 {pubCfg.currencyName}（{pubCfg.currencySymbol}）
             </span>
@@ -284,175 +297,177 @@ export default function AdminOverview() {
       )}
 
       {/* 盈利总览：四大收入卡片（西瓜币） */}
-      <div className="grid grid-4">
+      <div className="admin-section-title">
+        <h3>💰 收入概览</h3>
+        <span className="muted small">单位：{pubCfg?.currencyName ?? "币"}</span>
+      </div>
+      <div className="admin-kpi-grid admin-kpi-grid-4">
         {REVENUE_CARDS.map((c) => (
-          <div className="stat-card" key={c.key}>
-            <span className="stat-icon" style={{ background: c.tint }}>
-              {c.icon}
-            </span>
-            <div className="muted small">{c.label}</div>
-            <div className="num">{fmtCoins(rev?.[c.key] ?? 0)}</div>
-            <div className="muted small" style={{ marginTop: 2 }}>
-              西瓜币
+          <div className="stat-card admin-kpi" key={c.key}>
+            <div className="admin-kpi-head">
+              <span className="stat-icon admin-kpi-icon" style={{ background: c.tint }}>
+                {c.icon}
+              </span>
+              <span className="admin-kpi-label">{c.label}</span>
             </div>
+            <KpiValue value={fmtCoins(rev?.[c.key] ?? 0)} unit={pubCfg?.currencyName ?? "币"} />
           </div>
         ))}
       </div>
 
       {/* 运营小卡片 */}
-      <div className="grid grid-3" style={{ marginTop: 12 }}>
+      <div className="admin-section-title">
+        <h3>📈 运营数据</h3>
+        <span className="muted small">实时统计</span>
+      </div>
+      <div className="admin-kpi-grid admin-kpi-grid-3">
         {SMALL_CARDS.map((c) => (
-          <div className="stat-card" key={c.label} style={{ padding: "14px 16px" }}>
-            <div className="flex" style={{ gap: 10, alignItems: "center" }}>
-              <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
-                {c.icon}
-              </span>
-              <div>
-                <div className="muted small">{c.label}</div>
-                <div style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
-                  {stats ? c.value(stats) : "-"}
-                </div>
-              </div>
+          <div className="stat-card admin-kpi" key={c.label}>
+            <div className="admin-kpi-head">
+              <span className="stat-icon admin-kpi-icon">{c.icon}</span>
+              <span className="admin-kpi-label">{c.label}</span>
             </div>
+            <KpiValue
+              value={stats ? c.value(stats) : "-"}
+              unit={stats ? (c.unit === "currency" ? (pubCfg?.currencyName ?? "币") : c.unit) : undefined}
+            />
           </div>
         ))}
       </div>
 
       {/* 直播间 / 影视 / 录播状态：点名要有的三项 */}
-      <div className="grid grid-3" style={{ marginTop: 16 }}>
-        <div className="stat-card" style={{ padding: "14px 16px" }}>
-          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
-            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
-              📺
-            </span>
-            <div>
-              <div className="muted small">直播间总数 / 在播</div>
-              <div style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
-                {stats ? `${stats.rooms} / ${stats.liveNow ?? 0}` : "-"}
-              </div>
-            </div>
+      <div className="admin-section-title">
+        <h3>📺 直播间 / 影视 / 录播</h3>
+      </div>
+      <div className="admin-kpi-grid admin-kpi-grid-3">
+        <div className="stat-card admin-kpi">
+          <div className="admin-kpi-head">
+            <span className="stat-icon admin-kpi-icon">📺</span>
+            <span className="admin-kpi-label">直播间总数 / 在播</span>
           </div>
+          <KpiValue
+            value={stats ? `${stats.rooms}` : "-"}
+            unit={stats ? `/ ${stats.liveNow ?? 0} 在播` : undefined}
+          />
         </div>
-        <div className="stat-card" style={{ padding: "14px 16px" }}>
-          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
-            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
-              🎬
-            </span>
-            <div>
-              <div className="muted small">影片数量（影视源）</div>
-              <div style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
-                {stats ? stats.vodCount ?? 0 : "-"}
-              </div>
-            </div>
+        <div className="stat-card admin-kpi">
+          <div className="admin-kpi-head">
+            <span className="stat-icon admin-kpi-icon">🎬</span>
+            <span className="admin-kpi-label">影片数量（影视源）</span>
           </div>
+          <KpiValue value={stats ? String(stats.vodCount ?? 0) : "-"} unit="条" />
         </div>
-        <div className="stat-card" style={{ padding: "14px 16px" }}>
-          <div className="flex" style={{ gap: 10, alignItems: "center" }}>
-            <span className="stat-icon" style={{ width: 30, height: 30, fontSize: 15, marginBottom: 0 }}>
-              🎞️
+        <div className="stat-card admin-kpi admin-kpi-recording">
+          <div className="admin-kpi-head">
+            <span className="stat-icon admin-kpi-icon">🎞️</span>
+            <span className="admin-kpi-label">
+              录播功能{" "}
+              <span className={`badge ${stats?.recording?.enabled ? "badge-ok" : ""}`}>
+                {stats?.recording?.enabled ? "开" : "关"}
+              </span>
             </span>
-            <div>
-              <div className="muted small">
-                录播功能{" "}
-                <span className={`badge ${stats?.recording?.enabled ? "badge-ok" : ""}`}>
-                  {stats?.recording?.enabled ? "开" : "关"}
-                </span>
-              </div>
-              <div className="small" style={{ marginTop: 4 }}>
-                {stats?.recording?.rooms?.length ? (
-                  stats.recording.rooms.map((rm) => (
-                    <div key={rm.roomId} className="muted small">
-                      {rm.title || rm.roomId}：{rm.count > 0 ? `${rm.count} 条录播` : "未产生录播"}
-                    </div>
-                  ))
-                ) : (
-                  <span className="muted small">当前无在播房间</span>
-                )}
-              </div>
-            </div>
+          </div>
+          <KpiValue value={stats?.recording?.enabled ? "已开启" : "已关闭"} />
+          <div className="admin-recording-list">
+            {recordingRooms.length > 0 ? (
+              recordingRooms.map((rm) => (
+                <div key={rm.roomId} className="admin-recording-row">
+                  <span className="admin-recording-name" title={rm.title || rm.roomId}>
+                    {rm.title || rm.roomId}
+                  </span>
+                  <span className="muted small">{rm.count > 0 ? `${rm.count} 条` : "未产生录播"}</span>
+                </div>
+              ))
+            ) : (
+              <span className="muted small">当前无在播房间</span>
+            )}
           </div>
         </div>
       </div>
 
       {/* 主播收礼 Top 榜：gift_receive 按主播聚合（礼物笔数 / 折合西瓜币） */}
-      {giftStats.length > 0 && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="flex between" style={{ marginBottom: 10 }}>
-            <h3 style={{ margin: 0, fontSize: 15 }}>🎁 主播收礼 Top {giftStats.length}</h3>
-            <span className="muted small">按收款流水聚合 · 西瓜币</span>
-          </div>
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th style={{ width: 60 }}>名次</th>
-                  <th>主播</th>
-                  <th>礼物笔数</th>
-                  <th>折合西瓜币</th>
-                </tr>
-              </thead>
-              <tbody>
-                {giftStats.map((g) => (
-                  <tr key={g.userId}>
-                    <td>{g.rank <= 3 ? ["🥇", "🥈", "🥉"][g.rank - 1] : `#${g.rank}`}</td>
-                    <td>{g.name}</td>
-                    <td>{g.giftCount}</td>
-                    <td style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmtCoins(g.totalCoins ?? g.coins)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+      <div className="admin-section-title">
+        <h3>🎁 主播收益排行榜</h3>
+        <span className="muted small">Top 5 · 按收款流水聚合</span>
+      </div>
+      <div className="card admin-panel admin-leaderboard">
+        {giftStats.length === 0 ? (
+          <div className="admin-empty">暂无数据</div>
+        ) : (
+          <ol className="admin-rank-list">
+            {giftStats.map((g) => (
+              <li className="admin-rank-row" key={g.userId}>
+                <span className={`admin-rank-no${g.rank <= 3 ? " is-top" : ""}`}>
+                  {g.rank <= 3 ? RANK_MEDALS[g.rank - 1] : g.rank}
+                </span>
+                <span className="admin-rank-main">
+                  <span className="admin-rank-name" title={g.username || g.userId}>
+                    {g.username || g.userId}
+                  </span>
+                  <span className="admin-rank-sub">{g.giftCount} 笔礼物</span>
+                </span>
+                <span className="admin-rank-coins">
+                  {fmtCoins(g.totalCoins)}
+                  <span className="admin-rank-unit">币</span>
+                </span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </div>
 
       {trends.length > 0 && (
-        <div className="grid grid-3" style={{ marginTop: 16 }}>
-          <div className="card">
-            <div className="flex between">
-              <h3 style={{ margin: 0, fontSize: 14 }}>📈 新增用户（14 天）</h3>
-              <span className="muted small">{trends.reduce((s, t) => s + t.users, 0)}</span>
-            </div>
-            <MiniBars
-              values={trends.map((t) => t.users)}
-              labels={trends.map((t) => t.date)}
-              color="#0a84ff"
-              format={(v) => `${v} 人`}
-            />
+        <>
+          <div className="admin-section-title">
+            <h3>📊 近 14 天趋势</h3>
           </div>
-          <div className="card">
-            <div className="flex between">
-              <h3 style={{ margin: 0, fontSize: 14 }}>📺 新增房间（14 天）</h3>
-              <span className="muted small">{trends.reduce((s, t) => s + t.rooms, 0)}</span>
+          <div className="admin-kpi-grid admin-kpi-grid-3 admin-trends">
+            <div className="card admin-trend-card">
+              <div className="admin-panel-head">
+                <h3 className="admin-panel-title">📈 新增用户（14 天）</h3>
+                <span className="muted small">{trends.reduce((s, t) => s + t.users, 0)}</span>
+              </div>
+              <MiniBars
+                values={trends.map((t) => t.users)}
+                labels={trends.map((t) => t.date)}
+                color="#0a84ff"
+                format={(v) => `${v} 人`}
+              />
             </div>
-            <MiniBars
-              values={trends.map((t) => t.rooms)}
-              labels={trends.map((t) => t.date)}
-              color="#5e5ce6"
-              format={(v) => `${v} 个`}
-            />
-          </div>
-          <div className="card">
-            <div className="flex between">
-              <h3 style={{ margin: 0, fontSize: 14 }}>🪙 充值收入（14 天）</h3>
-              <span className="muted small">{fmtCoins(trends.reduce((s, t) => s + t.revenue, 0))} 西瓜币</span>
+            <div className="card admin-trend-card">
+              <div className="admin-panel-head">
+                <h3 className="admin-panel-title">📺 新增房间（14 天）</h3>
+                <span className="muted small">{trends.reduce((s, t) => s + t.rooms, 0)}</span>
+              </div>
+              <MiniBars
+                values={trends.map((t) => t.rooms)}
+                labels={trends.map((t) => t.date)}
+                color="#5e5ce6"
+                format={(v) => `${v} 个`}
+              />
             </div>
-            <MiniBars
-              values={trends.map((t) => t.revenue)}
-              labels={trends.map((t) => t.date)}
-              color="#30d158"
-              format={(v) => `${fmtCoins(v)} 西瓜币`}
-            />
+            <div className="card admin-trend-card">
+              <div className="admin-panel-head">
+                <h3 className="admin-panel-title">🪙 充值收入（14 天）</h3>
+                <span className="muted small">{fmtCoins(trends.reduce((s, t) => s + t.revenue, 0))} {pubCfg?.currencyName ?? "币"}</span>
+              </div>
+              <MiniBars
+                values={trends.map((t) => t.revenue)}
+                labels={trends.map((t) => t.date)}
+                color="#30d158"
+                format={(v) => `${fmtCoins(v)} ${pubCfg?.currencyName ?? "币"}`}
+              />
+            </div>
           </div>
-        </div>
+        </>
       )}
 
       {/* 用户总览 */}
-      <div className="flex between" style={{ marginTop: 20, marginBottom: 8, alignItems: "center" }}>
-        <h3 style={{ margin: 0, fontSize: 15 }}>👥 用户总览（{users.length}）</h3>
-        <span className="muted small">西瓜币 · 最多展示 500 条</span>
+      <div className="admin-section-title admin-users-head">
+        <h3>👥 用户总览（{stats?.users ?? users.length}）</h3>
+        <span className="muted small">最多展示 500 条</span>
       </div>
-      <div className="table-wrap" style={{ maxHeight: 560, overflowY: "auto" }}>
+      <div className="table-wrap admin-users-table">
         <table className="table">
           <thead>
             <tr>
@@ -481,7 +496,7 @@ export default function AdminOverview() {
                       {u.avatarUrl ? <img src={u.avatarUrl} alt="" /> : u.name?.[0] ?? "U"}
                     </span>
                     <div>
-                      {u.name}
+                      {u.name || u.username || u.id}
                       {u.isSuperAdmin && (
                         <span title="超级管理员" style={{ marginLeft: 6 }}>
                           🛡️
@@ -496,7 +511,7 @@ export default function AdminOverview() {
                     {fmtCoins(u.coins)}
                   </span>
                   <span className="muted small" style={{ marginLeft: 4 }}>
-                    西瓜币
+                    {pubCfg?.currencyName ?? "币"}
                   </span>
                 </td>
                 <td>
@@ -505,10 +520,10 @@ export default function AdminOverview() {
                       👑 生效中 · {fmtTime(u.vipExpiresAt)} 到期
                     </span>
                   ) : (
-                    <span className="muted small">普通通</span>
+                    <span className="muted small">普通用户</span>
                   )}
                 </td>
-                <td>{u.roomCount}</td>
+                <td>{u.roomCount ?? 0}</td>
                 <td className="muted">{fmtTime(u.createdAt)}</td>
                 <td>
                   {u.banned && <span className="badge badge-live">已封禁</span>}

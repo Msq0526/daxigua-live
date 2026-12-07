@@ -168,7 +168,8 @@ export class AdminService {
     return rows.map((r, i) => ({
       rank: i + 1,
       userId: r.owner_id,
-      username: r.name ?? r.username ?? r.owner_id,
+      // 展示名：昵称优先，其次用户名，最后回退用户 ID（空串也按「没填」处理）
+      username: r.name || r.username || r.owner_id,
       giftCount: Number(r.gifts ?? 0),
       totalCoins: Number(r.coins ?? 0),
     }));
@@ -250,7 +251,7 @@ export class AdminService {
     );
     return rows.map((r) => ({
       id: r.id,
-      name: r.name ?? r.username,
+      name: r.name || r.username,
       username: r.username,
       email: r.email ?? "",
       avatarUrl: r.avatar_url ?? "",
@@ -327,7 +328,7 @@ export class AdminService {
     );
     return rows.map((r) => ({
       id: r.id,
-      name: r.name ?? r.username,
+      name: r.name || r.username,
       username: r.username,
       email: r.email ?? "",
       avatarUrl: r.avatar_url ?? "",
@@ -340,6 +341,20 @@ export class AdminService {
       /** 注册时填的邀请码；没填是空串 */
       inviteCode: r.invite_code ?? "",
     }));
+  }
+
+  /**
+   * 按 ID 批量取用户展示名（GET /api/admin/user-names?ids=u1,u2）：
+   * 给「开播申请的处理人」「操作日志的管理员」这类只有 user_id 的字段补昵称。
+   */
+  async userNames(ids: string[]) {
+    const unique = [...new Set(ids.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 200);
+    if (unique.length === 0) return [];
+    const users = await getUsersByIds(unique);
+    return unique.map((id) => {
+      const u = users.get(id);
+      return { id, name: u?.name ?? "", username: u?.username ?? "" };
+    });
   }
 
   /** 邀请码列表 + 每个码的注册 / 充值 / 消费汇总（GET /api/admin/invites/codes） */
@@ -645,21 +660,34 @@ export class AdminService {
   /** 管理端房间列表：含 viewerCount / streamKey / recordEnabled（录播与在播治理需要） */
   async listRooms() {
     const rows = await listRooms({ includeBanned: true, limit: 500 });
-    const counts = await countViewersBatch(rows.map((r) => r.id));
-    return rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      ownerId: r.ownerId,
-      isPublic: r.isPublic,
-      category: r.category,
-      status: r.status,
-      banned: r.banned,
-      recordEnabled: r.recordEnabled ?? false,
-      streamKey: r.streamKey,
-      viewerCount: counts.get(r.id)?.viewerCount ?? 0,
-      createdAt: r.createdAt,
-      announcement: r.announcement ?? "",
-    }));
+    // 房主展示名：批量 JOIN 用户表（一次 IN 查询，避免每行查一次）
+    const ownerIds = [...new Set(rows.map((r) => r.ownerId).filter(Boolean))];
+    const [counts, owners] = await Promise.all([
+      countViewersBatch(rows.map((r) => r.id)),
+      getUsersByIds(ownerIds),
+    ]);
+    return rows.map((r) => {
+      const owner = owners.get(r.ownerId);
+      return {
+        id: r.id,
+        title: r.title,
+        ownerId: r.ownerId,
+        /** 房主昵称 / 用户名（后台不再只显示 u_xxx） */
+        ownerName: owner?.name ?? "",
+        ownerUsername: owner?.username ?? "",
+        isPublic: r.isPublic,
+        category: r.category,
+        status: r.status,
+        banned: r.banned,
+        recordEnabled: r.recordEnabled ?? false,
+        /** normal = 主播自己开的房间；redirect = 内容源观看房（不显示付费房开关） */
+        roomType: r.roomType ?? "normal",
+        streamKey: r.streamKey,
+        viewerCount: counts.get(r.id)?.viewerCount ?? 0,
+        createdAt: r.createdAt,
+        announcement: r.announcement ?? "",
+      };
+    });
   }
 
   /** 管理端在播房间列表：仅 status='active'，含 viewerCount / streamKey / recordEnabled */
@@ -778,6 +806,7 @@ export class AdminService {
     const roomIds = roomList.map((rm) => rm.id);
     if (roomIds.length === 0) return [];
     const titleMap = new Map(roomList.map((rm) => [rm.id, rm.title]));
+    const ownerMap = new Map(roomList.map((rm) => [rm.id, rm.ownerId]));
 
     // 两阶段批量：所有房间的录播索引一次往返，全部录播详情再一次往返
     // 每房间只取最新 200 条（score=时间戳）
@@ -787,11 +816,12 @@ export class AdminService {
       }
     });
 
-    const refs: { recId: string; roomId: string; roomTitle: string }[] = [];
+    const refs: { recId: string; roomId: string; roomTitle: string; ownerId: string }[] = [];
     roomIds.forEach((roomId, i) => {
       const recIds = (phase1[i] as string[]) ?? [];
       const title = titleMap.get(roomId) ?? roomId;
-      for (const recId of recIds) refs.push({ recId, roomId, roomTitle: title });
+      const ownerId = ownerMap.get(roomId) ?? "";
+      for (const recId of recIds) refs.push({ recId, roomId, roomTitle: title, ownerId });
     });
     if (refs.length === 0) return [];
 
@@ -799,19 +829,32 @@ export class AdminService {
       for (const ref of refs) p.hgetall(Keys.recording(ref.recId));
     });
 
-    return rows
+    const items = rows
       .map((rec, i) => ({ rec, ref: refs[i] }))
       .filter(({ rec }) => rec && rec.id)
       .map(({ rec, ref }) => ({
         id: rec.id,
         roomId: ref.roomId,
         roomTitle: ref.roomTitle,
+        ownerId: ref.ownerId,
         duration: Number(rec.duration ?? 0),
         createdAt: Number(rec.createdAt ?? 0),
         downloadUrl: rec.downloadUrl,
       }))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 200);
+
+    // 录播所属房间的房主：批量补昵称 / 用户名
+    const ownerIds = [...new Set(items.map((it) => it.ownerId).filter(Boolean))];
+    const owners = await getUsersByIds(ownerIds);
+    return items.map((it) => {
+      const owner = owners.get(it.ownerId);
+      return {
+        ...it,
+        ownerName: owner?.name ?? "",
+        ownerUsername: owner?.username ?? "",
+      };
+    });
   }
 
   /** 删除录播记录 */
@@ -827,8 +870,20 @@ export class AdminService {
     return { ok: true };
   }
 
+  /** 提现列表：在钱包侧数据上补申请人昵称 / 用户名（批量 IN 查询） */
   async listWithdrawals(status: string) {
-    return this.wallet.listWithdrawalsByStatus(status);
+    const rows = await this.wallet.listWithdrawalsByStatus(status);
+    const userIds = [...new Set(rows.map((r) => r.userId))];
+    const users = await getUsersByIds(userIds);
+    return rows.map((r) => {
+      const u = users.get(r.userId);
+      return {
+        ...r,
+        /** 申请人昵称 / 用户名（后台不再只显示用户 ID） */
+        userName: u?.name ?? "",
+        username: u?.username ?? "",
+      };
+    });
   }
 
   async processWithdrawal(id: string, action: "approve" | "reject", adminId: string) {
@@ -863,11 +918,18 @@ export class AdminService {
   /** 订单列表（收款码渠道默认看"待核对"，也可按状态 / 通道过滤） */
   async listOrders(status?: string, provider?: string) {
     const rows = await this.wallet.adminListOrders(status as never, 200, provider);
-    // 充值申请人：带上用户名 / 昵称；只显示 u_xxx 后台看不出是谁
-    const ids = [...new Set(rows.map((o) => o.userId))];
+    // 充值申请人 / 审核人：带上用户名 / 昵称；只显示 u_xxx 后台看不出是谁
+    const ids = [
+      ...new Set(
+        rows
+          .flatMap((o) => [o.userId, o.reviewedBy])
+          .filter((x): x is string => typeof x === "string" && x.length > 0),
+      ),
+    ];
     const users = await getUsersByIds(ids);
     return rows.map((o) => {
       const u = users.get(o.userId);
+      const reviewer = users.get(o.reviewedBy ?? "");
       return {
         id: o.orderId,
         // 后台看的可读订单号：申请时间戳_申请日期_订单ID。内部 ID 不动——网关的 out_trade_no 有长度限制
@@ -883,6 +945,8 @@ export class AdminService {
         payerNote: o.payerNote,
         screenshotUrl: o.screenshotUrl,
         reviewedBy: o.reviewedBy,
+        reviewerName: reviewer?.name ?? "",
+        reviewerUsername: reviewer?.username ?? "",
         reviewedAt: o.reviewedAt,
         tradeNo: o.tradeNo,
         paidAt: o.paidAt,
@@ -983,14 +1047,34 @@ export class AdminService {
   }
 
   async listAudit(limit = 100) {
+    type AuditRow = { adminId?: string } & Record<string, unknown>;
     const entries = await redis().lrange(Keys.adminAuditLog, 0, limit - 1);
-    return entries.map((e) => {
-      try {
-        return JSON.parse(e);
-      } catch {
-        return null;
-      }
-    }).filter(Boolean);
+    const parsed = entries
+      .map((e) => {
+        try {
+          return JSON.parse(e) as AuditRow;
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is AuditRow => e != null);
+    // 操作人：批量补昵称 / 用户名，后台「操作日志」不再只显示 u_xxx
+    const adminIds = [
+      ...new Set(
+        parsed
+          .map((e) => e.adminId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ];
+    const admins = await getUsersByIds(adminIds);
+    return parsed.map((e) => {
+      const admin = e.adminId ? admins.get(e.adminId) : undefined;
+      return {
+        ...e,
+        adminName: admin?.name ?? "",
+        adminUsername: admin?.username ?? "",
+      };
+    });
   }
 
   async listSensitiveWords() {
@@ -1021,8 +1105,37 @@ export class AdminService {
     return { ok: true };
   }
 
+  /** 举报列表：补上举报人 / 被举报人昵称和房间标题（后台只显示 ID 看不出是谁） */
   async listReports(status?: string) {
-    return this.moderation.listReports(status);
+    const rows = await this.moderation.listReports(status);
+    const ids = [
+      ...new Set(
+        rows
+          .flatMap((r) => [r.reporterId, r.targetUserId])
+          .filter((x): x is string => typeof x === "string" && x.length > 0),
+      ),
+    ];
+    const users = await getUsersByIds(ids);
+    const roomIds = [...new Set(rows.map((r) => r.roomId).filter((x): x is string => !!x))];
+    const rooms = roomIds.length
+      ? await q<{ id: string; title: string }>(
+          `SELECT id, title FROM rooms WHERE id IN (${roomIds.map(() => "?").join(",")})`,
+          roomIds,
+        )
+      : [];
+    const titleById = new Map(rooms.map((r) => [r.id, r.title]));
+    return rows.map((r) => {
+      const reporter = users.get(r.reporterId ?? "");
+      const target = users.get(r.targetUserId ?? "");
+      return {
+        ...r,
+        reporterName: reporter?.name ?? "",
+        reporterUsername: reporter?.username ?? "",
+        targetName: target?.name ?? "",
+        targetUsername: target?.username ?? "",
+        roomTitle: titleById.get(r.roomId ?? "") ?? "",
+      };
+    });
   }
 
   async processReport(reportId: string, action: "resolve" | "dismiss", adminId: string) {

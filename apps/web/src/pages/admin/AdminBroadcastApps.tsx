@@ -22,6 +22,13 @@ interface UserPermRow {
   perms: string[];
 }
 
+/** /admin/user-names 返回：只有 ID 的字段（如处理人）映射成可读名字 */
+interface UserNameRow {
+  id: string;
+  name: string;
+  username: string;
+}
+
 const PERM_KEYS = ["broadcast", "external_source"] as const;
 const PERM_LABEL: Record<string, string> = {
   broadcast: "开播",
@@ -37,19 +44,49 @@ const STATUS_BADGE: Record<Application["status"], string> = {
 export default function AdminBroadcastApps() {
   const [apps, setApps] = useState<Application[]>([]);
   const [users, setUsers] = useState<UserPermRow[]>([]);
+  const [userNames, setUserNames] = useState<Record<string, UserNameRow>>({});
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [rejectFor, setRejectFor] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [filter, setFilter] = useState<"all" | Application["status"]>("pending");
 
+  /** 申请人 / 处理人（reviewedBy 在服务端只存了 ID）：批量换成昵称 / 用户名 */
+  const loadNames = (rows: Application[]) => {
+    const ids = [...new Set(rows.flatMap((a) => [a.userId, a.reviewedBy]).filter(Boolean))];
+    if (ids.length === 0) {
+      setUserNames({});
+      return;
+    }
+    get<UserNameRow[]>(`/admin/user-names?ids=${encodeURIComponent(ids.join(","))}`)
+      .then((list) => {
+        const map: Record<string, UserNameRow> = {};
+        for (const u of Array.isArray(list) ? list : []) map[u.id] = u;
+        setUserNames(map);
+      })
+      .catch(() => undefined);
+  };
+
   const load = () => {
     get<Application[]>("/broadcast/applications")
-      .then(setApps)
+      .then((rows) => {
+        setApps(Array.isArray(rows) ? rows : []);
+        loadNames(Array.isArray(rows) ? rows : []);
+      })
       .catch((e) => setError((e as Error).message));
     get<UserPermRow[]>("/broadcast/user-perms")
       .then(setUsers)
       .catch(() => undefined);
+  };
+
+  /** 展示名：接口自带昵称 → 用户名 → 按 ID 查到的昵称/用户名 → 原始 ID */
+  const displayName = (id: string, name?: string, username?: string): string => {
+    const u = userNames[id];
+    return name || username || u?.name || u?.username || id;
+  };
+  const reviewerName = (id: string): string => {
+    const u = userNames[id];
+    return u?.name || u?.username || id;
   };
 
   useEffect(() => {
@@ -109,6 +146,7 @@ export default function AdminBroadcastApps() {
         ))}
       </div>
 
+      <div className="table-wrap">
       <table className="table">
         <thead>
           <tr>
@@ -129,11 +167,12 @@ export default function AdminBroadcastApps() {
           )}
           {shown.map((a) => (
             <tr key={a.id}>
-              <td>
-                {a.name || a.username || a.userId}
-                <span className="muted small" style={{ marginLeft: 6 }}>
-                  {a.username ? `@${a.username}` : ""}
-                </span>
+              <td style={{ maxWidth: 200, overflowWrap: "anywhere" }}>
+                <div>{displayName(a.userId, a.name, a.username)}</div>
+                <div className="muted small">
+                  {a.username && a.username !== a.name ? `@${a.username} · ` : ""}
+                  {a.userId}
+                </div>
               </td>
               <td style={{ maxWidth: 260, wordBreak: "break-all" }}>{a.note || "—"}</td>
               <td>
@@ -186,8 +225,8 @@ export default function AdminBroadcastApps() {
                     </div>
                   )
                 ) : (
-                  <span className="muted small">
-                    {a.reviewedBy ? `处理人 ${a.reviewedBy}` : "已处理"}
+                  <span className="muted small" title={a.reviewedBy ? `处理人 ID：${a.reviewedBy}` : undefined}>
+                    {a.reviewedBy ? `处理人 ${reviewerName(a.reviewedBy)}` : "已处理"}
                   </span>
                 )}
               </td>
@@ -195,11 +234,13 @@ export default function AdminBroadcastApps() {
           ))}
         </tbody>
       </table>
+      </div>
 
       <h3 style={{ margin: "28px 0 12px" }}>权限管理</h3>
       <p className="muted small" style={{ marginTop: -6 }}>
         勾选即实时授权 / 取消即收回（超管默认拥有全部权限）。
       </p>
+      <div className="table-wrap">
       <table className="table">
         <thead>
           <tr>
@@ -242,6 +283,7 @@ export default function AdminBroadcastApps() {
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

@@ -5,6 +5,9 @@ import { batchResultText, useSelection, type BatchResult } from "../../lib/use-s
 interface Withdrawal {
   id: string;
   userId: string;
+  /** 申请人昵称 / 用户名（服务端批量补；只有 ID 时回退显示 userId） */
+  userName?: string;
+  username?: string;
   /** 法币口径（元）：申请金额 / 手续费 / 实付 */
   amount: number;
   fee: number;
@@ -90,6 +93,7 @@ export default function AdminWithdrawals() {
           </button>
         </div>
       )}
+      <div className="table-wrap">
       <table className="table">
         <thead>
           <tr>
@@ -133,7 +137,15 @@ export default function AdminWithdrawals() {
                 </td>
               )}
               <td>{w.id}</td>
-              <td>{w.userId}</td>
+              <td style={{ maxWidth: 180, overflowWrap: "anywhere" }}>
+                <div>{w.userName || w.username || "—"}</div>
+                {w.username && w.username !== w.userName && (
+                  <div className="muted small">@{w.username}</div>
+                )}
+                <div className="muted small" style={{ fontSize: 11 }}>
+                  {w.userId}
+                </div>
+              </td>
               <td>{w.coins}</td>
               <td>{yuan(w.amount)}</td>
               <td>{yuan(w.fee)}</td>
@@ -145,7 +157,7 @@ export default function AdminWithdrawals() {
                   </div>
                 ) : null}
               </td>
-              <td>{new Date(w.createdAt).toLocaleString()}</td>
+              <td>{w.createdAt ? new Date(w.createdAt).toLocaleString() : "—"}</td>
               <td>
                 {w.status === "pending" && (
                   <div className="flex">
@@ -162,6 +174,7 @@ export default function AdminWithdrawals() {
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

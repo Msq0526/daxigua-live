@@ -7,6 +7,10 @@ interface RecordingRow {
   id: string;
   roomId: string;
   roomTitle: string;
+  /** 房间房主（服务端批量补昵称 / 用户名） */
+  ownerId?: string;
+  ownerName?: string;
+  ownerUsername?: string;
   duration: number;
   createdAt: number;
   downloadUrl?: string;
@@ -59,7 +63,12 @@ export default function AdminRecordings() {
   const kw = keyword.trim().toLowerCase();
   const shown = kw
     ? items.filter(
-        (r) => r.roomTitle?.toLowerCase().includes(kw) || r.roomId.toLowerCase().includes(kw),
+        (r) =>
+          r.roomTitle?.toLowerCase().includes(kw) ||
+          r.roomId.toLowerCase().includes(kw) ||
+          (r.ownerName ?? "").toLowerCase().includes(kw) ||
+          (r.ownerUsername ?? "").toLowerCase().includes(kw) ||
+          (r.ownerId ?? "").toLowerCase().includes(kw),
       )
     : items;
 
@@ -87,6 +96,7 @@ export default function AdminRecordings() {
           </button>
         </div>
       )}
+      <div className="table-wrap">
       <table className="table">
         <thead>
           <tr>
@@ -117,13 +127,21 @@ export default function AdminRecordings() {
               <td>
                 <input type="checkbox" checked={selected.has(r.id)} onChange={() => toggle(r.id)} />
               </td>
-              <td>
-                {r.roomTitle}
+              <td style={{ maxWidth: 220, overflowWrap: "anywhere" }}>
+                <div>{r.roomTitle || r.roomId}</div>
+                {(r.ownerName || r.ownerUsername) && (
+                  <div className="muted small">
+                    房主 {r.ownerName || r.ownerUsername}
+                    {r.ownerUsername && r.ownerUsername !== r.ownerName ? `（@${r.ownerUsername}）` : ""}
+                  </div>
+                )}
                 <div className="muted small">{r.roomId}</div>
               </td>
               <td>{fmtDuration(r.duration)}</td>
               <td className="muted small">
-                {new Date(r.createdAt).toLocaleString("zh-CN", { hour12: false })}
+                {r.createdAt
+                  ? new Date(r.createdAt).toLocaleString("zh-CN", { hour12: false })
+                  : "—"}
               </td>
               <td>
                 <div className="flex">
@@ -144,6 +162,7 @@ export default function AdminRecordings() {
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

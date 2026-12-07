@@ -47,6 +47,7 @@ const redisMock = vi.hoisted(() => {
       return n;
     }),
     zrevrange: vi.fn(async () => [] as string[]),
+    lrange: vi.fn(async (_key: string, _start: number, _stop: number) => [] as string[]),
     smembers: vi.fn(async (key: string) => [...(sets.get(key) ?? [])]),
     scard: vi.fn(async (key: string) => sets.get(key)?.size ?? 0),
     zadd: vi.fn(async () => 1),
@@ -101,6 +102,7 @@ const roomStore = vi.hoisted(() => {
       rooms.set(id, r);
     }),
     listRooms: vi.fn(async () => [] as unknown[]),
+    countViewersBatch: vi.fn(async () => new Map<string, { viewerCount: number }>()),
     deleteRoom: vi.fn(async () => undefined),
   };
 });
@@ -318,6 +320,114 @@ describe("Admin 统计：gift-stats 聚合排序 + overview-v2 字段齐全", ()
       { roomId: "room_1", title: "A", status: "active", recordEnabled: true },
       { roomId: "room_2", title: "B", status: "idle", recordEnabled: false },
     ]);
+  });
+});
+
+describe("Admin 列表：用户 ID 补昵称 / 用户名（批量查询，避免 N+1）", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    db.q.mockResolvedValue([]);
+    db.q1.mockResolvedValue(null);
+    redisMock.client.lrange.mockResolvedValue([]);
+  });
+
+  it("listWithdrawals：申请人补 userName / username；查不到的用户回退空串", async () => {
+    db.q.mockResolvedValueOnce([
+      { id: "u9", username: "alice", name: "爱丽丝" },
+    ]);
+    const wallet = {
+      listWithdrawalsByStatus: vi.fn(async () => [
+        {
+          id: "wd_1",
+          userId: "u9",
+          amount: 10,
+          fee: 2,
+          net: 8,
+          coins: 100,
+          coinRate: 100,
+          status: "pending",
+          createdAt: 1,
+        },
+        {
+          id: "wd_2",
+          userId: "u_gone",
+          amount: 1,
+          fee: 0,
+          net: 1,
+          coins: 10,
+          coinRate: 100,
+          status: "pending",
+          createdAt: 2,
+        },
+      ]),
+    };
+    const svc = new AdminService(wallet as never, null as never, {} as never, null as never);
+    const rows = await svc.listWithdrawals("pending");
+    expect(rows[0]).toMatchObject({ userId: "u9", userName: "爱丽丝", username: "alice" });
+    expect(rows[1]).toMatchObject({ userId: "u_gone", userName: "", username: "" });
+    // 一次 IN 批量查询，而不是每行查一次
+    expect(String(db.q.mock.calls[0][0])).toContain("SELECT * FROM users WHERE id IN");
+    expect(db.q).toHaveBeenCalledTimes(1);
+  });
+
+  it("listRooms：房主补 ownerName / ownerUsername，并返回 roomType", async () => {
+    roomStore.listRooms.mockResolvedValueOnce([
+      {
+        id: "room_1",
+        title: "房间",
+        ownerId: "u9",
+        isPublic: true,
+        category: "聊天",
+        status: "active",
+        banned: false,
+        recordEnabled: true,
+        streamKey: "k",
+        createdAt: 1,
+        announcement: "",
+        roomType: "normal",
+      },
+    ]);
+    roomStore.countViewersBatch.mockResolvedValueOnce(
+      new Map([["room_1", { viewerCount: 3 }]]),
+    );
+    db.q.mockResolvedValueOnce([{ id: "u9", username: "alice", name: "爱丽丝" }]);
+
+    const rows = await svc().listRooms();
+
+    expect(rows[0]).toMatchObject({
+      ownerId: "u9",
+      ownerName: "爱丽丝",
+      ownerUsername: "alice",
+      roomType: "normal",
+      viewerCount: 3,
+    });
+  });
+
+  it("listAudit：管理员 ID 补 adminName / adminUsername", async () => {
+    redisMock.client.lrange.mockResolvedValueOnce([
+      JSON.stringify({ action: "config_update", adminId: "u_admin", ts: 1 }),
+    ]);
+    db.q.mockResolvedValueOnce([{ id: "u_admin", username: "root", name: "超管" }]);
+
+    const rows = await svc().listAudit(10);
+
+    expect(rows[0]).toMatchObject({
+      adminId: "u_admin",
+      adminName: "超管",
+      adminUsername: "root",
+    });
+  });
+
+  it("userNames：去重后一次查询，缺失用户回退空名字", async () => {
+    db.q.mockResolvedValueOnce([{ id: "u1", username: "alice", name: "爱丽丝" }]);
+
+    const rows = await svc().userNames(["u1", "u1", "u_missing"]);
+
+    expect(rows).toEqual([
+      { id: "u1", name: "爱丽丝", username: "alice" },
+      { id: "u_missing", name: "", username: "" },
+    ]);
+    expect(db.q).toHaveBeenCalledTimes(1);
   });
 });
 

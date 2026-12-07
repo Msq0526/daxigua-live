@@ -6,6 +6,9 @@ import { auditActionLabel, formatAuditDetail } from "./audit-labels";
 interface AuditEntry {
   action: string;
   adminId: string;
+  /** 服务端批量补的管理员昵称 / 用户名（老接口没有这两个字段时回退 adminId） */
+  adminName?: string;
+  adminUsername?: string;
   detail?: unknown;
   ts: number;
 }
@@ -35,7 +38,15 @@ export default function AdminAudit() {
             return (
               <tr key={i}>
                 <td>{new Date(e.ts).toLocaleString()}</td>
-                <td>{e.adminId}</td>
+                <td style={{ maxWidth: 180, overflowWrap: "anywhere" }}>
+                  <div>{e.adminName || e.adminUsername || "—"}</div>
+                  {e.adminUsername && e.adminUsername !== e.adminName && (
+                    <div className="muted small">@{e.adminUsername}</div>
+                  )}
+                  <div className="muted small" style={{ fontSize: 11 }}>
+                    {e.adminId}
+                  </div>
+                </td>
                 <td>
                   {auditActionLabel(e.action)}
                   <br />
@@ -211,8 +222,11 @@ export function AdminModeration() {
           <table className="table">
             <thead>
               <tr>
-                <th>举报</th>
+                <th>举报人</th>
+                <th>被举报人</th>
+                <th>房间</th>
                 <th>原因</th>
+                <th>时间</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -220,9 +234,36 @@ export function AdminModeration() {
             <tbody>
               {reports.map((r) => (
                 <tr key={r.id}>
-                  <td className="small">{r.id}</td>
+                  <td className="small" style={{ maxWidth: 150, overflowWrap: "anywhere" }}>
+                    <div>{r.reporterName || r.reporterUsername || r.reporterId || "—"}</div>
+                    {r.reporterUsername && r.reporterUsername !== r.reporterName && (
+                      <div className="muted small">@{r.reporterUsername}</div>
+                    )}
+                  </td>
+                  <td className="small" style={{ maxWidth: 150, overflowWrap: "anywhere" }}>
+                    <div>{r.targetName || r.targetUsername || r.targetUserId || "—"}</div>
+                    {r.targetUsername && r.targetUsername !== r.targetName && (
+                      <div className="muted small">@{r.targetUsername}</div>
+                    )}
+                  </td>
+                  <td className="small" style={{ maxWidth: 150, overflowWrap: "anywhere" }}>
+                    {r.roomTitle || r.roomId || "—"}
+                  </td>
                   <td className="small">{r.reason}</td>
-                  <td><span className="badge">{r.status}</span></td>
+                  <td className="small muted">
+                    {r.createdAt ? new Date(Number(r.createdAt)).toLocaleString() : "—"}
+                  </td>
+                  <td>
+                    <span className="badge">
+                      {r.status === "pending"
+                        ? "待处理"
+                        : r.status === "resolved"
+                          ? "已处理"
+                          : r.status === "dismissed"
+                            ? "已驳回"
+                            : r.status}
+                    </span>
+                  </td>
                   <td>
                     {r.status === "pending" && (
                       <div className="flex">
