@@ -71,7 +71,7 @@ vi.mock("../common/room-store", async (orig) => {
   };
 });
 
-import { RoomsService } from "./rooms.service";
+import { dedupeByPlaybackAddress, RoomsService } from "./rooms.service";
 import { restreamPath } from "./on-demand-pull.service";
 
 function roomRow(id: string, over: Record<string, unknown> = {}) {
@@ -149,6 +149,40 @@ describe("RoomsService.plaza：自己的在前 + 广场池里的导入直播间"
     expect(out.rooms[0]).not.toHaveProperty("checkFailed");
   });
 
+  it("历史重复数据兜底：同一归一化播放地址只展示一个（优先人气高的）", async () => {
+    db.state.rooms = [
+      roomRow("dup_popular", {
+        room_type: "redirect",
+        status: "active",
+        playback_url: "https://cdn.example.com/live/1.m3u8?sign=new",
+        created_at: 1,
+      }),
+      roomRow("dup_old", {
+        room_type: "redirect",
+        status: "active",
+        playback_url: "https://CDN.EXAMPLE.COM/live/1.m3u8/?sign=old",
+        created_at: 2,
+      }),
+      roomRow("other", {
+        room_type: "redirect",
+        status: "active",
+        playback_url: "https://cdn.example.com/live/2.m3u8",
+        created_at: 3,
+      }),
+    ];
+    db.state.viewerOf.set("dup_popular", 30).set("dup_old", 1).set("other", 5);
+    const pool = fakePool({
+      ids: ["dup_old", "dup_popular", "other"], // 池子里历史上两条都在
+      byTag: [["t_game", ["dup_old", "dup_popular", "other"]]],
+    });
+    svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
+    const out = await svc.plaza({ tag: "t_game" });
+    // 同一路流只留人气高的 dup_popular；另一路流 normal 展示
+    expect(out.rooms.map((r) => r.id)).toEqual(["dup_popular", "other"]);
+    // 对外仍给服务器转推地址（不泄露源站签名）
+    expect(out.rooms[0]!.playbackUrl).toBe(restreamPath("dup_popular"));
+  });
+
   it("tag= 指定标签：只回这个标签下的导入直播间；池子里没有的标签 → 导入的为空（不回退到别的标签）", async () => {
     db.state.rooms = ["imp1", "imp2", "imp3"].map((id, i) =>
       roomRow(id, { room_type: "redirect", status: "active", playback_url: `http://src/${i}.m3u8`, created_at: 10 - i }),
@@ -212,5 +246,19 @@ describe("RoomsService.plaza：自己的在前 + 广场池里的导入直播间"
     svc = new RoomsService({} as never, { hasActiveMix: () => false } as never, {} as never, pool as never);
     const out = await svc.plaza({});
     expect(out.rooms.map((r) => r.id)).toEqual(["imp_live"]);
+  });
+});
+
+describe("dedupeByPlaybackAddress：输出按归一化播放地址去重", () => {
+  it("同一路流只留分数最高的一个，保持原顺序；空地址互不影响", () => {
+    const items = [
+      { id: "a", url: "https://cdn.example.com/live/1.m3u8?sign=a", score: 1 },
+      { id: "b", url: "https://CDN.EXAMPLE.COM/live/1.m3u8/?sign=b", score: 9 },
+      { id: "c", url: "https://cdn.example.com/live/2.m3u8", score: 2 },
+      { id: "d", url: "", score: 100 },
+      { id: "e", url: null, score: 100 },
+    ];
+    const out = dedupeByPlaybackAddress(items, (x) => x.url, (x) => x.score);
+    expect(out.map((x) => x.id)).toEqual(["b", "c", "d", "e"]);
   });
 });

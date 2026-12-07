@@ -37,6 +37,7 @@ import { config } from "../config/config";
 import { MixService } from "../mix/mix.service";
 import { mixPlaybackUrl, mixStreamKey } from "../mix/mix.service";
 import { listContentTagNamesBatch } from "../tags/tag-store";
+import { normalizePlaybackUrl } from "../tvbox/channel-dedupe";
 import { isRestreamRoom, restreamPath } from "./on-demand-pull.service";
 import { PlazaPoolService } from "./plaza-pool.service";
 import { StreamService } from "../stream/stream.service";
@@ -68,6 +69,39 @@ function slugify(s: string): string {
 
 function hashPassword(pwd: string): string {
   return createHash("sha256").update(pwd).digest("hex");
+}
+
+/**
+ * 列表 / 广场输出按「归一化播放地址」防御性去重（用户反馈：历史导入数据里名字不同、
+ * 同一路流的房间会在广场重复展示）。
+ *
+ * 这里只处理输出：同一个归一化地址（忽略 query 签名/大小写/末尾斜杠）只保留一个房间，
+ * 优先人气高、其次有标签的（scoreOf 由调用方按 viewerCount + tags 计算），
+ * 保持原数组顺序（列表按创建时间、广场按人气池顺序）。空地址不参与去重。
+ */
+export function dedupeByPlaybackAddress<T>(
+  items: T[],
+  addressOf: (item: T) => string | null | undefined,
+  scoreOf: (item: T) => number = () => 0,
+): T[] {
+  const bestAt = new Map<string, number>();
+  const dropped = new Set<number>();
+  items.forEach((item, index) => {
+    const key = normalizePlaybackUrl(addressOf(item) ?? "");
+    if (!key) return;
+    const prev = bestAt.get(key);
+    if (prev === undefined) {
+      bestAt.set(key, index);
+      return;
+    }
+    if (scoreOf(item) > scoreOf(items[prev]!)) {
+      dropped.add(prev);
+      bestAt.set(key, index);
+    } else {
+      dropped.add(index);
+    }
+  });
+  return dropped.size === 0 ? items : items.filter((_, i) => !dropped.has(i));
 }
 
 @Injectable()
@@ -348,7 +382,23 @@ export class RoomsService {
       ),
     ]);
 
-    return rooms.map((rm) => {
+    // 防御性去重：历史上按不同名字导入的同一路流（源地址归一化后相同）只展示一个房间。
+    // 注意用的是 rm.playbackUrl（导入频道的源地址）而不是对外的 restreamPath——
+    // restreamPath 按房间 id 生成、天然唯一，用它看不到重复。「我的」列表是房主自管口径，不去重。
+    const visibleRooms =
+      mode === "mine"
+        ? rooms
+        : dedupeByPlaybackAddress(
+            rooms,
+            (rm) => rm.playbackUrl,
+            (rm) => {
+              const viewers = countsMap.get(rm._roomId)?.viewerCount ?? 0;
+              const tagged = tagNames.get(rm._roomId)?.length ? 1 : 0;
+              return viewers * 10 + tagged * 5 + (rm.status === "active" ? 1 : 0);
+            },
+          );
+
+    return visibleRooms.map((rm) => {
       const { _roomId, ...rest } = rm;
       // 活跃混流：列表播放地址也切到 mix_<roomId>（观众点击即看合成流）
       const mixOn = rm.status === "active" && this.mix.hasActiveMix(_roomId);

@@ -19,7 +19,7 @@ import path from "node:path";
 import { ErrorCode } from "@starlive/shared";
 import { genId, writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
-import { exec, q1 } from "../common/mysql";
+import { exec, q, q1 } from "../common/mysql";
 import { createRedirectRoom, deleteRoomsBatch } from "../common/room-store";
 import { config } from "../config/config";
 import { classifyChannel } from "../content-import/auto-classify";
@@ -37,6 +37,7 @@ import {
   type ResolvedSource,
   type SourceEntry,
 } from "./source-file";
+import { normalizePlaybackUrl } from "./channel-dedupe";
 import { planSourceSync, type SourceSyncPlan } from "./source-sync-plan";
 import {
   bindSubRooms,
@@ -397,18 +398,45 @@ export class SourceSyncService implements OnModuleInit, OnModuleDestroy {
       const resolved = await resolveSourceFile(text);
       if (resolved.live.length + resolved.vod.length === 0) throw new SourceFileError(UNKNOWN_FORMAT_MSG);
 
-      const [ownedRooms, otherTitles, ownedVod, existingVodUrls, ownerId] = await Promise.all([
-        listSubRooms(sub.id),
-        listOtherRoomTitles(sub.id),
-        listVodBySub(sub.id),
-        listExistingVodUrls(resolved.vod.map((v) => v.url)),
-        pickSystemOwnerId(),
-      ]);
+      // 全局按地址去重的「已占用地址」：别的订阅的 redirect 房 + 后台外部直播源的源地址
+      // （本订阅名下的房间单独由 ownedRooms 处理，不放进这里，避免把自己的房当成占用者）。
+      const [ownedRooms, otherTitles, otherRoomUrls, externalUrls, ownedVod, existingVodUrls, ownerId] =
+        await Promise.all([
+          listSubRooms(sub.id),
+          listOtherRoomTitles(sub.id),
+          q<{ playback_url: string | null }>(
+            `SELECT r.playback_url FROM rooms r
+              WHERE r.room_type = 'redirect' AND r.banned = 0
+                AND r.playback_url IS NOT NULL AND r.playback_url <> ''
+                AND NOT EXISTS (
+                  SELECT 1 FROM tvbox_sub_rooms s WHERE s.room_id = r.id AND s.sub_id = ?
+                )`,
+            [sub.id],
+          ).catch(() => []),
+          q<{ source_url: string | null; origin_url: string | null }>(
+            `SELECT source_url, origin_url FROM external_sources`,
+          ).catch(() => []),
+          listVodBySub(sub.id),
+          listExistingVodUrls(resolved.vod.map((v) => v.url)),
+          pickSystemOwnerId(),
+        ]);
+      const occupiedUrls = new Set<string>();
+      for (const r of otherRoomUrls) {
+        const key = normalizePlaybackUrl(r.playback_url ?? "");
+        if (key) occupiedUrls.add(key);
+      }
+      for (const s of externalUrls) {
+        const key = normalizePlaybackUrl(s.source_url ?? "");
+        if (key) occupiedUrls.add(key);
+        const originKey = normalizePlaybackUrl(s.origin_url ?? "");
+        if (originKey) occupiedUrls.add(originKey);
+      }
       const plan = planSourceSync({
         live: resolved.live,
         vod: resolved.vod,
         ownedRooms,
         otherTitles,
+        occupiedUrls,
         ownedVod,
         existingVodUrls,
         allowMassRemoval: opts.force === true,

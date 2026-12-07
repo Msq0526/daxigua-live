@@ -11,7 +11,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(() => {
   const state = {
     /** 候选房间（SQL 的 WHERE 条件由各用例自己用 active 标记表达） */
-    rooms: [] as Array<{ id: string; active: boolean; created_at: number; last_ok_at: number | null; viewers: number }>,
+    rooms: [] as Array<{
+      id: string;
+      active: boolean;
+      created_at: number;
+      last_ok_at: number | null;
+      viewers: number;
+      playback_url?: string | null;
+    }>,
     /** 房间 id → 标签 id 列表 */
     tagsOf: new Map<string, string[]>(),
     tagNames: new Map<string, string>(),
@@ -31,7 +38,12 @@ const db = vi.hoisted(() => {
         .filter((r) => r.active)
         .sort((a, b) => b.created_at - a.created_at)
         .slice(0, Number(params[0]))
-        .map((r) => ({ id: r.id, created_at: r.created_at, last_ok_at: r.last_ok_at }));
+        .map((r) => ({
+          id: r.id,
+          created_at: r.created_at,
+          last_ok_at: r.last_ok_at,
+          playback_url: r.playback_url ?? null,
+        }));
     }
     if (s.includes("FROM content_tags ct JOIN tags t")) {
       const ids = params.map(String);
@@ -62,13 +74,24 @@ vi.mock("../common/room-store", () => ({
 
 import { PLAZA_IMPORTED_LIMIT, PlazaPoolService, UNTAGGED_TAG_ID } from "./plaza-pool.service";
 
-function room(id: string, opts: { viewers?: number; okAt?: number; createdAt?: number; active?: boolean; tags?: string[] } = {}) {
+function room(
+  id: string,
+  opts: {
+    viewers?: number;
+    okAt?: number;
+    createdAt?: number;
+    active?: boolean;
+    tags?: string[];
+    playbackUrl?: string;
+  } = {},
+) {
   db.state.rooms.push({
     id,
     active: opts.active ?? true,
     created_at: opts.createdAt ?? 1,
     last_ok_at: opts.okAt ?? null,
     viewers: opts.viewers ?? 0,
+    playback_url: opts.playbackUrl,
   });
   if (opts.tags) db.state.tagsOf.set(id, opts.tags);
   if (opts.viewers !== undefined) {
@@ -151,6 +174,18 @@ describe("PlazaPoolService：广场导入直播间池", () => {
     expect(ids).not.toContain("r51");
     expect(ids).toContain("r1");
     expect(ids[0]).toBe("r50");
+  });
+
+  it("同一归一化播放地址的重复房间只占一个名额（优先人气高的），不被历史重复数据占满广场", async () => {
+    room("dup_low", { viewers: 3, playbackUrl: "https://cdn.example.com/live/1.m3u8?sign=a" });
+    room("dup_high", { viewers: 30, playbackUrl: "https://CDN.EXAMPLE.COM/live/1.m3u8/?sign=b" });
+    room("other", { viewers: 10, playbackUrl: "https://cdn.example.com/live/2.m3u8" });
+    const svc = new PlazaPoolService();
+    await svc.refresh();
+    const pool = svc.snapshot();
+    expect(pool.ids).toEqual(["dup_high", "other"]);
+    // 标签计数也按去重后的房间算
+    expect(pool.tags).toEqual([{ id: UNTAGGED_TAG_ID, name: "未分类", count: 2 }]);
   });
 
   it("refreshIfNeeded：10 秒内只算一次，多个请求同时到共用同一次；失败沿用上一份", async () => {

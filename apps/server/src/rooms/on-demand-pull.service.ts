@@ -7,18 +7,21 @@
  *    流固化到 MediaMTX 后观众侧与签名无关；
  * 3) CORS/跨域——服务端拉流不受浏览器限制。
  *
- * 生命周期（2026-11-25 起默认「常驻」）：
- * - 房间在播（status=active）就一直推，跟有没有观众无关：服务启动时自动拉起全部在播频道，
- *   之后每 20 秒对账一次——在播缺进程就补、进程挂了就按退避重试、房间下播/被封才停。
+ * 生命周期（2026-11-25 起「常驻」，2026-12 起彻底取消无观众回收）：
+ * - 用户口径：**不管有没有人看，直播流都一直推**，不能没人看就停推。
+ *   房间在播（status=active）就一直推：服务启动时自动拉起全部在播频道，
+ *   之后每 20 秒对账一次——在播缺进程就补、进程挂了就按退避重试。
+ * - 只有这些情况才停：房间被删 / 被封 / 播放源不再是第三方直链 / 房间下播（源下线）
+ *   / 播放地址被刷新后换新地址重启。**绝不因为 MediaMTX readersCount=0 或无观众超时而停**。
  * - 「在播 / 下播」由巡检（RoomHealthService）看服务器自己转推出来的流有没有新画面来决定：
  *   流断了房间置 idle，这里就停推；源恢复后巡检调 restartPull 重新拉起，等流出了画面才把房间置回在播。
  *   观众看到的播放地址恒为 restreamPath(roomId)（/hls/od_<roomId>/index.m3u8），源站地址不下发。
  * - 宽限期：转推起不满 idleGraceMs（90 秒）时，对账不会因为房间不在播就掐它
  *   （巡检重新拉起后要等流出了画面才会把房间置回在播，这期间房间还是 idle），
- *   超过宽限期仍不在播才停。被封 / 被删 / 播放源换了不受宽限期保护，照旧立即停。
- * - 源地址被同步机器人刷新（新签名）时，对账检测到 URL 变了会自动用新地址重启。
- * - `OD_ALWAYS_ON=0` 可退回旧的「按需」模式：观众打开房间才拉，无观众 OD_IDLE_KILL_MINUTES
- *   分钟后回收。
+ *   超过宽限期仍不在播才停（这是「源没出画面」的判定，不是观众数）。被封 / 被删 / 播放源换了不受宽限期保护，立即停。
+ * - 资源上限 OD_MAX_PULLS 可显式配置（0=不限，默认不限）：这是机器容量限制（带宽/CPU），
+ *   与观众数无关；超出的在播频道会在对账里等槽位，不会因为有观众才拉。
+ * - 旧的 OD_ALWAYS_ON / OD_IDLE_KILL_MINUTES 已移除：即使环境里还写着也不会再进入按需模式。
  *
  * 路径命名 od_<roomId>，鉴权钩子（stream.controller hook）对 od_ 前缀放行
  * （校验 roomId 对应 redirect 房存在）。
@@ -85,8 +88,6 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OnDemandPullService.name);
   /** roomId → 转推进程 */
   private readonly procs = new Map<string, PullRec>();
-  /** roomId → 最后一次观众触发时间（仅按需模式使用） */
-  private readonly lastActive = new Map<string, number>();
   /** roomId → 是否已自动升级转码（直拷 DTS 报错后升级一次，防循环升级） */
   private readonly upgraded = new Set<string>();
   /** 运行超过这个时长视为「跑稳了」，失败计数清零 */
@@ -98,11 +99,13 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly idleGraceMs = 90_000;
   private sweepTimer: NodeJS.Timeout | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
-  /** 常驻模式：房间在播就一直推（默认开）；设 OD_ALWAYS_ON=0 退回按需 */
-  private readonly alwaysOn = (process.env.OD_ALWAYS_ON ?? "1") !== "0";
 
+  /**
+   * 兼容巡检（RoomHealthService）的旧判断：现在恒为常驻模式。
+   * 无观众回收已彻底删除，不再存在「按需模式」这个状态。
+   */
   get alwaysOnMode(): boolean {
-    return this.alwaysOn;
+    return true;
   }
 
   /** 这间房的转推是什么时候起的；没有在推返回 undefined（巡检据此认出「转推重启了」） */
@@ -110,18 +113,15 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
     return this.procs.get(roomId)?.startedAt;
   }
   /**
-   * 并发上限：常驻模式默认不设上限（要求是「在播就必须推」）；
-   * 机器带宽/内存吃紧时用 OD_MAX_PULLS 显式限制（超出的频道会排队，等有槽位再拉）。
+   * 并发上限：默认不设上限（用户要求「在播就必须推」，不能因为路数限制把在播频道停掉）。
+   * 机器带宽/CPU 吃紧时用 OD_MAX_PULLS 显式限制——这是资源上限，与观众数无关；
+   * 超出的在播频道在对账里等槽位，不会因为有/没有观众而改变。
    */
-  private readonly maxPulls = Number(
-    process.env.OD_MAX_PULLS ?? (this.alwaysOn ? 0 : (config.maxTotalPulls ?? 8)),
-  );
-  private readonly idleKillMs = Number(process.env.OD_IDLE_KILL_MINUTES ?? 5) * 60_000;
+  private readonly maxPulls = Number(process.env.OD_MAX_PULLS ?? 0);
   /** 上限打满时别每分钟刷日志 */
   private lastCapLogAt = 0;
 
   onModuleInit(): void {
-    if (!this.alwaysOn) return;
     // 等数据库 / MediaMTX 就绪再拉起；之后每 20 秒对账（补拉、重启、停掉已下播的）
     this.bootTimer = setTimeout(() => void this.sweep(), 5_000);
     this.bootTimer.unref?.();
@@ -139,7 +139,6 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
       }
     }
     this.procs.clear();
-    this.lastActive.clear();
   }
 
   /**
@@ -155,20 +154,19 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
     if (!room || room.roomType !== "redirect" || !isDirectSourceUrl(room.playbackUrl)) {
       throw new BizException(ErrorCode.NOT_FOUND, "频道不存在或无可用播放源", 404);
     }
-    // 常驻模式 + 巡检开着：「在播」只认巡检的结论（服务器自己的流出画面才算）。巡检判过线的频道
+    // 常驻 + 巡检开着：「在播」只认巡检的结论（服务器自己的流出画面才算）。巡检判过线的频道
     // 拉起来也会在宽限期后被对账掐掉，所以干脆不拉，等巡检确认源恢复后自动上架。
     // 巡检关着时没有谁去把频道置为在播，只能照旧让观众自己触发。
-    const mustBeLive = (this.alwaysOn && config.roomHealthEnabled) || opts.guest;
+    const mustBeLive = config.roomHealthEnabled || opts.guest;
     if (mustBeLive && room.status !== "active") {
       throw new BizException(ErrorCode.NOT_FOUND, "频道暂时无法播放，请稍后再试", 404);
     }
-    this.lastActive.set(roomId, Date.now());
 
     const playUrl = restreamPath(roomId);
     const running = this.procs.get(roomId);
     if (running) {
-      // 常驻模式下源地址可能已被同步机器人刷新：观众触发时顺便校正
-      if (this.alwaysOn && running.src !== room.playbackUrl) {
+      // 源地址可能已被同步机器人刷新：观众触发时顺便校正
+      if (running.src !== room.playbackUrl) {
         this.logger.log(`[od:${roomId}] 源地址已更新，用新地址重启转推`);
         this.stopPull(roomId);
       } else {
@@ -239,23 +237,20 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    // 退出：源断流 / 签名过期 / 房间下播停推。常驻模式下由对账按退避自动重拉。
+    // 退出：源断流 / 签名过期 / 房间下播停推。只要房间还在播，对账就按退避自动重拉——
+    // 与有没有观众无关（用户口径：没人看也要一直推）。
     proc.on("close", (code) => {
       const cur = this.procs.get(roomId);
       if (cur?.proc !== proc) return; // 已被替换/手动停止
       this.procs.delete(roomId);
       const ranMs = Date.now() - rec.startedAt;
       const retries = ranMs >= this.stableMs ? 0 : rec.retries + 1;
-      if (this.alwaysOn) {
-        this.logger.warn(
-          `[od:${roomId}] 转推进程退出 code=${code}（跑了 ${Math.round(ranMs / 1000)}s），` +
-            `${Math.round(retryDelayMs(retries) / 1000)}s 后重试`,
-        );
-        // 记录退避时间，对账循环据此决定何时重拉（房间已下播则不会再拉）
-        this.pendingRetry.set(roomId, { at: Date.now() + retryDelayMs(retries), retries });
-      } else {
-        this.logger.log(`[od:${roomId}] 转推进程退出 code=${code}`);
-      }
+      this.logger.warn(
+        `[od:${roomId}] 转推进程退出 code=${code}（跑了 ${Math.round(ranMs / 1000)}s），` +
+          `${Math.round(retryDelayMs(retries) / 1000)}s 后重试`,
+      );
+      // 记录退避时间，对账循环据此决定何时重拉（房间已下播则不会再拉）
+      this.pendingRetry.set(roomId, { at: Date.now() + retryDelayMs(retries), retries });
     });
     proc.on("error", (e) => {
       this.logger.warn(`[od:${roomId}] ffmpeg 错误: ${e.message}`);
@@ -283,19 +278,14 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * 对账（常驻模式每 20 秒）：
+   * 对账（每 20 秒）：
    * 1) 被封 / 被删 / 播放源不再是第三方直链 → 立即停推；房间还在、只是不在播（status≠active）的，
-   *    转推起不满 idleGraceMs 的先留着等巡检确认，超过宽限期才停；
+   *    转推起不满 idleGraceMs 的先留着等巡检确认，超过宽限期才停（判据是源没出画面，不是观众数）；
    * 2) 在播房间的源地址变了（同步机器人换了新签名）→ 用新地址重启；
-   * 3) 在播但没进程（服务刚启动 / 进程挂了 / 之前被上限挡住）→ 补拉（带退避）；
-   * 4) 按需模式额外做旧的「无观众回收」。
+   * 3) 在播但没进程（服务刚启动 / 进程挂了 / 之前被上限挡住）→ 补拉（带退避）。
+   * 这里没有任何按 audience / readersCount 回收的逻辑（用户要求：没人看也一直推）。
    */
   private async sweep(): Promise<void> {
-    if (!this.alwaysOn) {
-      await this.sweepOnDemand();
-      return;
-    }
-
     // roomId → 源地址：在播且没被封（该推的）
     let active: Map<string, string> | null = null;
     // roomId → 源地址：没被封、源还是直链，但 status 不是 active（不主动拉，只用来判断要不要停）
@@ -370,36 +360,6 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
             retryDelayMs(retries) / 1000,
           )}s 后重试）`,
         );
-      }
-    }
-  }
-
-  /** 旧行为（OD_ALWAYS_ON=0）：无观众超时回收 */
-  private async sweepOnDemand(): Promise<void> {
-    if (this.procs.size === 0) return;
-    let readers: Map<string, number> | null = null;
-    try {
-      const api = (config.mediamtxApi ?? "").replace(/\/+$/, "");
-      if (api) {
-        const resp = await fetch(`${api}/v3/paths/list`, { signal: AbortSignal.timeout(4000) });
-        const body = (await resp.json()) as { items?: { name: string; readersCount?: number }[] };
-        readers = new Map((body.items ?? []).map((it) => [it.name, it.readersCount ?? 0]));
-      }
-    } catch {
-      /* MediaMTX 不可达时跳过本轮 readers 判定，仅按时间兜底 */
-    }
-    const now = Date.now();
-    for (const [roomId, v] of [...this.procs]) {
-      const rc = readers?.get(`od_${roomId}`);
-      const idleFor = now - Math.max(this.lastActive.get(roomId) ?? v.startedAt, v.startedAt);
-      const hasReader = readers === null ? true : (rc ?? 0) > 0;
-      if (hasReader) {
-        this.lastActive.set(roomId, now);
-        continue;
-      }
-      if (idleFor >= this.idleKillMs || now - v.startedAt > 30 * 60_000) {
-        this.logger.log(`[od:${roomId}] 无观众超过 ${Math.round(idleFor / 60_000)} 分钟，回收转推`);
-        this.stopPull(roomId);
       }
     }
   }

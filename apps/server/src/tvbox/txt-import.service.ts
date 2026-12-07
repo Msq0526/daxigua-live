@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
 import { probePlayable } from "../rooms/room-health.service";
+import { normalizePlaybackUrl } from "./channel-dedupe";
 import { fetchSubscriptionText } from "./tvbox-sub-parser";
 import { TvboxService, type TvboxIngestResult } from "./tvbox.service";
 
@@ -335,15 +336,20 @@ export function parseTxtFiles(files: UploadedTxtFile[]): TxtEntry[] {
   return entries;
 }
 
-/** 批内同 URL 去重（多文件/重复行只保留首条） */
+/**
+ * 批内同地址去重（多文件/重复行只保留首条）。
+ * 按 normalizePlaybackUrl 归一化后比较：同一路流只换了名字/签名 query/大小写/末尾斜杠，
+ * 在探活和建房前就当重复去掉（用户反馈：名字不同、内容相同的频道不要重复导入）。
+ */
 export function dedupeByUrl(channels: { name: string; url: string }[]): {
   name: string;
   url: string;
 }[] {
   const seen = new Set<string>();
   return channels.filter((c) => {
-    if (seen.has(c.url)) return false;
-    seen.add(c.url);
+    const key = normalizePlaybackUrl(c.url);
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }

@@ -2,10 +2,7 @@ import { BadRequestException, Injectable } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
 import { getRoom, setRoomStatus } from "../common/room-store";
-import {
-  createExternalSource,
-  type ExternalSource,
-} from "./external-store";
+import { createExternalSource, type ExternalSource } from "./external-store";
 import { addContentTag } from "../tags/tag-store";
 import {
   probeTxtEntries,
@@ -48,6 +45,8 @@ export interface ExternalTxtItemResult {
   roomId?: string;
   /** 失败原因（探活过但解析失败/建房失败等） */
   error?: string;
+  /** 同一路流已接入过（normalizePlaybackUrl 归一化地址判重命中）：跳过不建，不算失败 */
+  skipped?: boolean;
 }
 
 export interface ExternalTxtImportResult {
@@ -60,6 +59,8 @@ export interface ExternalTxtImportResult {
   dead: number;
   /** 新建源数（= results 中 ok=true 的条数） */
   imported: number;
+  /** 因同一归一化播放地址已存在而跳过的条数（用户需求：同一条流不要重复建） */
+  skipped: number;
   /** 逐条结果 */
   results: ExternalTxtItemResult[];
 }
@@ -120,6 +121,7 @@ export class ExternalTxtImportService {
     const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
     const results: ExternalTxtItemResult[] = [];
     let imported = 0;
+    let skipped = 0;
     for (const ch of alive) {
       const title = (ch.name || "未命名频道").slice(0, 120);
       try {
@@ -141,11 +143,14 @@ export class ExternalTxtImportService {
         });
         imported += 1;
       } catch (e) {
-        // 探活过了但解析/建房失败（平台源下播/风控/房间写入失败）：单条跳过不阻断
+        // 同一路流已接入（不同名字 / 只差签名）→ 计「跳过」；其余按失败如实返回
+        const duplicate = (e as { duplicateSource?: boolean } | null)?.duplicateSource === true;
+        if (duplicate) skipped += 1;
         results.push({
           name: title,
           url: ch.url,
           ok: false,
+          ...(duplicate ? { skipped: true } : {}),
           error: e instanceof Error ? e.message : String(e),
         });
       }
@@ -156,6 +161,7 @@ export class ExternalTxtImportService {
       alive: alive.length,
       dead: dead.length,
       imported,
+      skipped,
       results,
     };
   }

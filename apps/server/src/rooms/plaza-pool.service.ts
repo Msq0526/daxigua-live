@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { q } from "../common/mysql";
 import { countViewersBatch } from "../common/room-store";
+import { normalizePlaybackUrl } from "../tvbox/channel-dedupe";
 
 /**
  * 广场上导入直播间的数量（用户拍板）：要保证广场上一直有这么多「能正常播放」的，
@@ -35,6 +36,8 @@ interface CandidateRow {
   id: string;
   created_at: string | number;
   last_ok_at: string | number | null;
+  /** 归一化地址去重用的源播放地址（外部源房是 /hls/ext_…，每源唯一） */
+  playback_url: string | null;
 }
 
 /**
@@ -86,7 +89,7 @@ export class PlazaPoolService implements OnModuleInit, OnModuleDestroy {
   async refresh(): Promise<void> {
     // 候选：在播 + 没被判死链 + 没被封。能不能播由健康检查写进 status / last_check_failed，这里只认结果
     const rows = await q<CandidateRow>(
-      `SELECT r.id, r.created_at, r.last_ok_at FROM rooms r
+      `SELECT r.id, r.created_at, r.last_ok_at, r.playback_url FROM rooms r
         WHERE r.room_type = 'redirect' AND r.banned = 0 AND r.status = 'active'
           AND (r.last_check_failed = 0 OR r.last_check_failed IS NULL)
         ORDER BY r.created_at DESC LIMIT ?`,
@@ -96,12 +99,25 @@ export class PlazaPoolService implements OnModuleInit, OnModuleDestroy {
     const rank = rows
       .map((r) => ({
         id: r.id,
+        url: r.playback_url ?? "",
         viewers: counts.get(r.id)?.viewerCount ?? 0,
         okAt: Number(r.last_ok_at ?? 0),
         createdAt: Number(r.created_at ?? 0),
       }))
       .sort((a, b) => b.viewers - a.viewers || b.okAt - a.okAt || b.createdAt - a.createdAt);
-    const ids = rank.slice(0, PLAZA_IMPORTED_LIMIT).map((r) => r.id);
+
+    // 按归一化播放地址去重（用户反馈：名字不同、同一路流的历史房间会占满广场）：
+    // 同一路流只留当前排序更靠前的那一个（人气 → 最近恢复 → 创建时间）；
+    // 空地址用房间 id 兜底，避免互相误并。
+    const bestByUrl = new Map<string, (typeof rank)[number]>();
+    for (const r of rank) {
+      const key = normalizePlaybackUrl(r.url) || `room:${r.id}`;
+      if (!bestByUrl.has(key)) bestByUrl.set(key, r); // rank 已排序，先出现的就是最优
+    }
+    const ids = [...bestByUrl.values()]
+      .sort((a, b) => b.viewers - a.viewers || b.okAt - a.okAt || b.createdAt - a.createdAt)
+      .slice(0, PLAZA_IMPORTED_LIMIT)
+      .map((r) => r.id);
 
     // 这些房间身上的标签（直播间在 content_tags 里按 tvbox_channel 口径、用房间 id 记）
     const byTag = new Map<string, string[]>();

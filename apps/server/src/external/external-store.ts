@@ -1,6 +1,26 @@
+import { ErrorCode } from "@starlive/shared";
+import { BizException } from "../common/errors";
 import { exec, q, q1 } from "../common/mysql";
 
 export type ExternalSourceStatus = "pulling" | "stopped" | "error";
+
+/**
+ * 同一推流/播放地址已经接入过（用户需求：同一条流不要重复建直播间）。
+ * 单独成类便于批量导入把它计成「跳过」而不是「失败」。
+ */
+export class DuplicateExternalSourceError extends BizException {
+  /** 标记位：批量导入靠它区分「跳过」与「失败」（跨 mock 比 instanceof 稳） */
+  readonly duplicateSource = true;
+
+  constructor(roomTitle?: string) {
+    super(
+      ErrorCode.INVALID_AMOUNT,
+      roomTitle
+        ? `该直播源已存在（与「${roomTitle}」是同一推流地址），已跳过重复添加`
+        : "该直播源已存在（同一推流地址），已跳过重复添加",
+    );
+  }
+}
 
 export interface ExternalSource {
   id: string;

@@ -3,7 +3,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { ErrorCode } from "@starlive/shared";
 import { genId, writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
+import { q } from "../common/mysql";
 import { config } from "../config/config";
+import { normalizePlaybackUrl } from "../tvbox/channel-dedupe";
 import {
   createRedirectRoom,
   deleteRoom,
@@ -33,6 +35,7 @@ import {
   createExternalSource,
   deleteExternalSource,
   deleteExternalSources,
+  DuplicateExternalSourceError,
   getExternalSource,
   listAllExternalSources,
   listExternalSources,
@@ -156,10 +159,47 @@ export class ExternalService implements OnModuleInit {
   }
 
   /**
+   * 同一路流是否已接入：归一化地址（忽略 query/hash/大小写/末尾斜杠）后，
+   * 比对 ① 已接入的外部源（当前生效地址 + 管理员原始输入）② 所有 redirect 房的源地址
+   * （tvbox / 内容导入建的房 playback_url 就是第三方直链）。
+   * 外部源房的 playback_url 是平台自己的 /hls/ext_…（每源唯一），不会误判。
+   */
+  private async findDuplicateSource(
+    resolvedUrl: string,
+    originInput: string,
+  ): Promise<{ roomId?: string; title?: string } | null> {
+    const keys = new Set(
+      [resolvedUrl, originInput].map((u) => normalizePlaybackUrl(u)).filter(Boolean),
+    );
+    if (keys.size === 0) return null;
+
+    const [sources, rooms] = await Promise.all([
+      listAllExternalSources().catch(() => [] as ExternalSource[]),
+      q<{ id: string; title: string; playback_url: string | null }>(
+        `SELECT id, title, playback_url FROM rooms
+          WHERE room_type = 'redirect' AND banned = 0
+            AND playback_url IS NOT NULL AND playback_url <> ''`,
+      ).catch(() => []),
+    ]);
+    for (const s of sources) {
+      if (keys.has(normalizePlaybackUrl(s.sourceUrl)) || keys.has(normalizePlaybackUrl(s.originUrl))) {
+        return { roomId: s.roomId };
+      }
+    }
+    for (const r of rooms) {
+      if (r.playback_url && keys.has(normalizePlaybackUrl(r.playback_url))) {
+        return { roomId: r.id, title: r.title };
+      }
+    }
+    return null;
+  }
+
+  /**
    * 添加源并自动建房：
-   * 1. 建 room_type=redirect 房间（owner=操作管理员，title=源名称，status=idle）
-   * 2. 写 external_sources.room_id = 新房间 id
-   * 3. 启动 ffmpeg 拉流 → 拉流即置房间 active
+   * 1. 按推流/播放地址全局去重（同一路流已有房 → DuplicateExternalSourceError）
+   * 2. 建 room_type=redirect 房间（owner=操作管理员，title=源名称，status=idle）
+   * 3. 写 external_sources.room_id = 新房间 id
+   * 4. 启动 ffmpeg 拉流 → 拉流即置房间 active
    */
   async create(
     userId: string,
@@ -183,6 +223,12 @@ export class ExternalService implements OnModuleInit {
     if (resolvedUrl.length > 2048) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "源地址过长");
     }
+
+    // 全局按地址去重（用户需求：同一条流被不同名称重复接入会让广场出现重复房间）：
+    // 归一化后比对已有的 external_sources 与所有 redirect 房（含 tvbox 导入频道）。
+    // 放在探活之前：重复源不必再打一次源站。
+    const duplicate = await this.findDuplicateSource(resolvedUrl, sourceUrl);
+    if (duplicate) throw new DuplicateExternalSourceError(duplicate.title);
 
     // 添加前预检（用户核心需求）：源不可达 → 拒绝创建（防止死链房上架后才暴露）
     const reachable = await probePlayable(resolvedUrl, 8000);
@@ -655,7 +701,8 @@ export class ExternalService implements OnModuleInit {
     // 性能自适应（不硬编码低性能）：env > config > CPU 自适应（0.5 核/路），见 import-platforms.ts。
     const MAX_CONCURRENT_TRANSCODE = effectiveImportConcurrency();
     // 总量熔断：每路转码常驻进程会累积（实测 8 核机 20 路 → Load 200+）。
-    // 档位：env MAX_TOTAL_PULLS > config.maxTotalPulls > CPU 自适应（2 路/核）。
+    // 档位：env MAX_TOTAL_PULLS > 显式配置 > CPU 自适应，默认至少 50 路。
+    // 这是**服务器资源上限**，与观众数无关：不会因为没人看就停推；
     // 达到上限后剩余候选进入等待队列分批拉完（不丢候选），而非按跳过丢弃。
     const MAX_TOTAL_PULLS = effectiveMaxTotalPulls();
     let active = 0;
@@ -716,10 +763,15 @@ export class ExternalService implements OnModuleInit {
           release();
         }
       } catch (e) {
-        progress.failed++;
-        this.logger.warn(
-          `[auto-import:${platform}] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        // 同一路流（归一化地址相同）已接入：按幂等跳过计数，不算失败
+        if ((e as { duplicateSource?: boolean } | null)?.duplicateSource === true) {
+          progress.skipped++;
+        } else {
+          progress.failed++;
+          this.logger.warn(
+            `[auto-import:${platform}] 房间接入失败 roomId=${room.roomId}: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
       }
       saveSnap();
       // 限流：逐房间小随机延时（对列表/解析接口友好）

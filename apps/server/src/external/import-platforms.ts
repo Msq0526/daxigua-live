@@ -3,8 +3,10 @@
  *
  * 性能自适应（不硬编码低性能，用户明确要求）：
  *   - 单路转码约 0.5 核（ultrafast 720p 档）→ 并发 = max(2, floor(cores * 0.5))；
- *   - 常驻拉流累积按每路 0.5 核预留 → 总量熔断 = max(8, cores * 2)；
- *   - 本机 8 核 → 并发 4 / 总量 16；16 核服务器 → 并发 8 / 总量 32。
+ *   - 常驻拉流累积按每路 0.5 核预留 → 总量熔断默认至少 50 路（用户要求：
+ *     外部源默认上限不能太小，否则「在播的流」会因为路数上限排队/停推）。
+ *     这是**服务器资源上限**，与有没有观众无关；显式 MAX_TOTAL_PULLS 仍可调低/调高。
+ *   - 本机 8 核 → 并发 4 / 总量 50；16 核服务器 → 并发 8 / 总量 50。
  *   - 优先级：env（IMPORT_CONCURRENCY / MAX_TOTAL_PULLS，兼容旧 BILI_IMPORT_CONCURRENCY）
  *     > 旧 config 字段（biliImportConcurrency / maxTotalPulls，即同名 env 的旧入口）
  *     > CPU 自适应。
@@ -43,9 +45,13 @@ export function cpuAdaptiveConcurrency(): number {
   return Math.max(2, Math.floor(os.cpus().length * 0.5));
 }
 
-/** 活跃拉流总量熔断（常驻进程累积上限；每路常驻约 0.5 核，留 2 倍余量排队分批） */
+/**
+ * 活跃拉流总量熔断（常驻进程累积上限）。
+ * 默认至少 50 路（用户要求：默认上限不能小到把在播频道挡在外面）；核多的机器按 2 路/核上调。
+ * 这是资源限制（CPU/带宽），与观众数无关，也不会因为没人看就停推。
+ */
 export function cpuAdaptiveMaxTotalPulls(): number {
-  return Math.max(8, os.cpus().length * 2);
+  return Math.max(50, os.cpus().length * 2);
 }
 
 function envInt(name: string): number | undefined {
@@ -69,8 +75,11 @@ export function effectiveImportConcurrency(): number {
 }
 
 /**
- * 一键遍历生效总量熔断：env MAX_TOTAL_PULLS > 旧 config.maxTotalPulls > CPU 自适应。
- * （config.ts 名下其他 agent 维护，这里动态读其字段，缺省回落 CPU 自适应）
+ * 一键遍历生效总量熔断：env MAX_TOTAL_PULLS > 旧 config.maxTotalPulls（仅当显式配置得足够大）
+ * > CPU 自适应（默认至少 50）。
+ * 说明：config.maxTotalPulls 的缺省值是 12（历史低配默认），低于 50 时不再当作默认上限，
+ * 否则在播流会被这个旧默认值挡在外面；部署方想限制到更低，显式设置 MAX_TOTAL_PULLS 即可
+ * （env 分支优先，12 也会被尊重）。这是资源限制，与观众数无关。
  */
 export function effectiveMaxTotalPulls(): number {
   const cpu = cpuAdaptiveMaxTotalPulls();
@@ -81,7 +90,7 @@ export function effectiveMaxTotalPulls(): number {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const cfg = require("../../config/config") as { config?: { maxTotalPulls?: number } };
     const v = cfg.config?.maxTotalPulls;
-    if (typeof v === "number" && v > 0) return v;
+    if (typeof v === "number" && v >= 50) return v;
   } catch {
     /* 走 CPU 自适应 */
   }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { normalizePlaybackUrl } from "./channel-dedupe";
 import { MASS_REMOVAL_MIN, planSourceSync, type OwnedRoom } from "./source-sync-plan";
 import type { SourceEntry } from "./source-file";
 
@@ -67,6 +68,56 @@ describe("planSourceSync：直播频道", () => {
       ownedRooms: [room("r1", "CCTV5", "http://a/5"), room("r1b", "CCTV5 超清", "http://a/5b")],
     });
     expect([p.kept, p.removeRoomIds, p.update]).toEqual([2, [], []]);
+  });
+
+  it("不同名字、同一归一化地址（含签名 query 变化）：本清单只新增一条", () => {
+    const p = planSourceSync({
+      ...base,
+      live: [
+        entry("甲台", "https://cdn.example.com/live/1.m3u8?sign=a"),
+        entry("乙台", "https://CDN.EXAMPLE.COM/live/1.m3u8?sign=b"),
+        entry("丙台", "https://cdn.example.com/live/2.m3u8"),
+      ],
+      ownedRooms: [],
+    });
+    expect(p.add.map((e) => e.name)).toEqual(["甲台", "丙台"]);
+    expect(p.duplicated).toBe(1);
+  });
+
+  it("同一归一化地址已被别的订阅 / 外部直播源占用：不建新房", () => {
+    const occupiedUrl = "https://cdn.example.com/live/1.m3u8?sign=other";
+    const p = planSourceSync({
+      ...base,
+      live: [entry("新名字", "https://cdn.example.com/live/1.m3u8?sign=new")],
+      ownedRooms: [],
+      occupiedUrls: new Set([normalizePlaybackUrl(occupiedUrl)]),
+    });
+    expect(p.add).toEqual([]);
+    expect(p.duplicated).toBe(1);
+  });
+
+  it("同名换地址：新地址没被别人占用 → 仍原地更新（保留签名轮换）", () => {
+    const p = planSourceSync({
+      ...base,
+      live: [entry("CCTV5", "https://cdn.example.com/live/5.m3u8?sign=new")],
+      ownedRooms: [room("r5", "CCTV5", "https://cdn.example.com/live/5.m3u8?sign=old")],
+    });
+    expect(p.update).toEqual([
+      { roomId: "r5", url: "https://cdn.example.com/live/5.m3u8?sign=new" },
+    ]);
+  });
+
+  it("同名换地址，但新地址已被别的房间占用：不更新、不建新房，计重复", () => {
+    const occupied = new Set([normalizePlaybackUrl("https://cdn.example.com/live/9.m3u8")]);
+    const p = planSourceSync({
+      ...base,
+      live: [entry("CCTV5", "https://cdn.example.com/live/9.m3u8?sign=new")],
+      ownedRooms: [room("r5", "CCTV5", "https://cdn.example.com/live/5.m3u8")],
+      occupiedUrls: occupied,
+    });
+    expect(p.update).toEqual([]);
+    expect(p.add).toEqual([]);
+    expect(p.duplicated).toBe(1);
   });
 
   it("名字为空的频道按地址认", () => {

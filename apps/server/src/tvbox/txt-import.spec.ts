@@ -97,6 +97,7 @@ vi.mock("../mix/mix.service", () => ({
 
 import {
   applyGenrePrefix,
+  dedupeByUrl,
   defaultTxtSubName,
   nameFromBareUrl,
   parseTvboxTxt,
@@ -183,6 +184,19 @@ describe("parseTvboxTxt：三格式解析（纯函数）", () => {
     ).toEqual([
       { name: "央视频道-CCTV1", url: "http://a/1" },
       { name: "裸台", url: "http://a/2" },
+    ]);
+  });
+
+  it("dedupeByUrl：不同名字、签名 query/大小写/末尾斜杠不同，视为同一路流只留首条", () => {
+    const out = dedupeByUrl([
+      { name: "甲台", url: "https://cdn.example.com/live/1.m3u8?sign=a" },
+      { name: "乙台", url: "https://CDN.EXAMPLE.COM/live/1.m3u8/?sign=b" },
+      { name: "丙台", url: "https://cdn.example.com/live/2.m3u8" },
+      { name: "丁台", url: "https://cdn.example.com/live/2.m3u8?sign=c" },
+    ]);
+    expect(out).toEqual([
+      { name: "甲台", url: "https://cdn.example.com/live/1.m3u8?sign=a" },
+      { name: "丙台", url: "https://cdn.example.com/live/2.m3u8" },
     ]);
   });
 });

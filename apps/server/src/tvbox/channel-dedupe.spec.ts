@@ -12,6 +12,7 @@ import { ErrorCode } from "@starlive/shared";
 import {
   ChannelDedupeIndex,
   normalizeChannelName,
+  normalizePlaybackUrl,
 } from "./channel-dedupe";
 
 describe("normalizeChannelName：频道名归一化", () => {
@@ -69,6 +70,38 @@ describe("normalizeChannelName：频道名归一化", () => {
   });
 });
 
+describe("normalizePlaybackUrl：播放/推流地址归一化", () => {
+  it("scheme/host 小写、去 query/hash、去末尾斜杠、路径解码", () => {
+    expect(normalizePlaybackUrl("HTTPS://CDN.Example.com/Live/1.m3u8?sign=abc&t=1#x")).toBe(
+      "https://cdn.example.com/Live/1.m3u8",
+    );
+    expect(normalizePlaybackUrl("http://cdn.example.com/live/1.m3u8/")).toBe(
+      "http://cdn.example.com/live/1.m3u8",
+    );
+    // 带 query 签名 / 只有大小写/末尾斜杠不同 → 同一个归一化地址
+    expect(normalizePlaybackUrl("https://cdn.example.com/live/1.m3u8?sign=old")).toBe(
+      normalizePlaybackUrl("HTTPS://CDN.EXAMPLE.COM/live/1.m3u8/?sign=new"),
+    );
+    // 路径百分号编码解码后比较
+    expect(normalizePlaybackUrl("http://a/%E4%B8%AD%E6%96%87/1.flv")).toBe(
+      normalizePlaybackUrl("http://a/中文/1.flv"),
+    );
+  });
+
+  it("rtmp 同样处理；默认端口归一", () => {
+    expect(normalizePlaybackUrl("RTMP://Live.Example.com:1935/live/room1?token=1")).toBe(
+      "rtmp://live.example.com:1935/live/room1",
+    );
+    expect(normalizePlaybackUrl("http://a.example.com:80/x")).toBe("http://a.example.com/x");
+    expect(normalizePlaybackUrl("https://a.example.com:443/x")).toBe("https://a.example.com/x");
+  });
+
+  it("无法解析的地址按原字符串 trim 比较（不做改名/猜测）", () => {
+    expect(normalizePlaybackUrl("  custom://not a url  ")).toBe("custom://not a url");
+    expect(normalizePlaybackUrl("")).toBe("");
+  });
+});
+
 describe("ChannelDedupeIndex：同名同址/同名异址判定", () => {
   it("同归一名+同地址 → same_url（跳过不入库，计 duplicate）", () => {
     const idx = new ChannelDedupeIndex();
@@ -95,6 +128,25 @@ describe("ChannelDedupeIndex：同名同址/同名异址判定", () => {
     idx.add("新台", "http://x.example.com/a.m3u8"); // 模拟批内刚入库一条
     expect(idx.match("新台", "http://x.example.com/a.m3u8")).toMatchObject({ type: "same_url" });
     expect(idx.match("新台", "http://y.example.com/a.m3u8")).toMatchObject({ type: "same_name" });
+  });
+
+  it("全局按地址判重：不同名字、同归一化地址（忽略 query/大小写/末尾斜杠）也命中", () => {
+    const idx = new ChannelDedupeIndex();
+    idx.add("甲台", "https://cdn.example.com/live/1.m3u8?sign=a", "room_1");
+    expect(idx.matchUrl("HTTPS://CDN.EXAMPLE.COM/live/1.m3u8?sign=b")).toEqual({ roomId: "room_1" });
+    expect(idx.matchUrl("https://cdn.example.com/live/1.m3u8/?sign=c")).toEqual({ roomId: "room_1" });
+    // 不同地址不误判
+    expect(idx.matchUrl("https://cdn.example.com/live/2.m3u8")).toBeNull();
+  });
+
+  it("只登记地址（外部源表）：无频道名也能挡住同址导入；换地址后旧地址释放", () => {
+    const idx = new ChannelDedupeIndex();
+    idx.addUrl("http://src.example.com/a.flv?sign=1", "room_ext");
+    expect(idx.matchUrl("http://src.example.com/a.flv?sign=2")).toEqual({ roomId: "room_ext" });
+    // 同一间房换到新地址：旧地址不再占用，新地址占用
+    idx.addUrl("http://src.example.com/b.flv", "room_ext");
+    expect(idx.matchUrl("http://src.example.com/a.flv")).toBeNull();
+    expect(idx.matchUrl("http://src.example.com/b.flv")).toEqual({ roomId: "room_ext" });
   });
 });
 
@@ -209,6 +261,41 @@ describe("ingestSub 跨订阅去重真链路", () => {
     // 名字按原样入库（归一只用于判重，不改展示名）
     expect(db.redirectRooms.map((r) => r.title).sort()).toEqual(["CCTV1", "CCTV5"]);
     expect(r.channelCount).toBe(2);
+  });
+
+  it("不同名字同地址（query 签名/大小写/末尾斜杠不同）：只建一个房，其余计 duplicated", async () => {
+    const text = [
+      "综合,#genre#",
+      "甲台,https://cdn.example.com/live/1.m3u8?sign=a",
+      "乙台,https://CDN.EXAMPLE.COM/live/1.m3u8?sign=b",
+      "丙台,https://cdn.example.com/live/1.m3u8/?sign=c",
+      "丁台,https://cdn.example.com/live/2.m3u8",
+    ].join("\n");
+    await stubFetchWith(text);
+    const svc = makeSvc();
+    const r = await svc.ingestSub("admin1", {
+      name: "订阅-不同名同址",
+      subUrl: "https://sub.example.com/same-url.txt",
+    });
+    vi.unstubAllGlobals();
+    // 甲台先入；乙/丙是同一归一化地址 → 跳过；丁台是另一路流 → 正常建
+    expect(r.imported).toBe(2);
+    expect(r.duplicated).toBe(2);
+    expect(r.skipped).toBe(0);
+    expect(roomStore.createRedirectRoom).toHaveBeenCalledTimes(2);
+    expect(db.redirectRooms.map((x) => x.title).sort()).toEqual(["丁台", "甲台"]);
+  });
+
+  it("跨订阅不同名同址（签名轮换）：第二次导入只计重复，不建新房", async () => {
+    await stubFetchWith("甲台,https://cdn.example.com/live/1.m3u8?sign=a");
+    const svc = makeSvc();
+    await svc.ingestSub("admin1", { name: "订阅A", subUrl: "https://sub.example.com/a.txt" });
+    await stubFetchWith("乙台,https://cdn.example.com/live/1.m3u8/?sign=b");
+    const r2 = await svc.ingestSub("admin1", { name: "订阅B", subUrl: "https://sub.example.com/b.txt" });
+    vi.unstubAllGlobals();
+    expect(r2.imported).toBe(0);
+    expect(r2.duplicated).toBe(1);
+    expect(roomStore.createRedirectRoom).toHaveBeenCalledTimes(1);
   });
 
   it("第二次导入同订阅：可达 4 条全判重 → imported=0、duplicated=4，不新建房，订阅行 channelCount=0", async () => {

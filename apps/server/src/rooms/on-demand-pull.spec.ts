@@ -108,6 +108,10 @@ describe("常驻转推：只要房间在播就一直推", () => {
     // getRoom 只在 ensurePull 用到：清掉上一个用例留下的返回值，默认「查不到房间」
     vi.mocked(getRoom).mockReset();
   });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
 
   it("启动后对账：在播频道自动拉起，无需观众", async () => {
     rows.push({ id: "r1", playback_url: "http://src/a.flv", status: "active", banned: 0 });
@@ -118,15 +122,24 @@ describe("常驻转推：只要房间在播就一直推", () => {
     svc.onModuleDestroy();
   });
 
-  it("没有观众也不回收（常驻模式不再看 readers）", async () => {
+  it("没有观众也不回收：不查 MediaMTX readersCount，远超旧 5/30 分钟阈值也继续推", async () => {
     rows.push({ id: "r1", playback_url: "http://src/a.flv", status: "active", banned: 0 });
+    // 若还有按观众数回收的逻辑，一定会去读 MediaMTX 的 paths/list（readersCount）
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
     const svc = new OnDemandPullService();
     await (svc as unknown as { sweep: () => Promise<void> }).sweep();
-    // 再跑几轮对账：进程还在推，不能被回收
+    expect(spawned.length).toBe(1);
+
+    // 模拟已经无人观看很久（旧实现 5 分钟 / 硬上限 30 分钟都会回收）
+    svc["procs"].get("r1")!.startedAt = Date.now() - 31 * 60_000;
     await (svc as unknown as { sweep: () => Promise<void> }).sweep();
     await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+
     expect(svc["procs"].has("r1")).toBe(true);
     expect(spawned[0].killed).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
     svc.onModuleDestroy();
   });
 
@@ -388,19 +401,42 @@ describe("观众打开频道（ensurePull）与巡检的配合", () => {
     svc.onModuleDestroy();
   });
 
-  it("按需模式（OD_ALWAYS_ON=0）：观众打开就拉，和巡检无关；路数有上限", async () => {
+  it("旧的 OD_ALWAYS_ON=0 不再生效：仍是常驻，不会退回「观众打开才拉」的按需模式", async () => {
     vi.stubEnv("OD_ALWAYS_ON", "0");
     config.roomHealthEnabled = true;
     const svc = new OnDemandPullService();
-    expect(svc.alwaysOnMode).toBe(false);
+    expect(svc.alwaysOnMode).toBe(true);
+    // 巡检没确认在播的频道，登录观众也不能把它点起来（和常驻模式口径一致）
     vi.mocked(getRoom).mockResolvedValue(roomRow("r1", "http://src/a.flv", "idle"));
-    await expect(svc.ensurePull("r1")).resolves.toMatchObject({ reused: false });
+    await expect(svc.ensurePull("r1")).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    expect(spawned.length).toBe(0);
+    // 在播频道由对账自动拉起，不需要观众
+    rows.push({ id: "r1", playback_url: "http://src/a.flv", status: "active", banned: 0 });
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
     expect(spawned.length).toBe(1);
     svc.onModuleDestroy();
   });
 
-  it("默认是常驻模式", () => {
+  it("恒为常驻模式（无观众回收已删除，巡检的旧判断恒为 true）", () => {
     expect(new OnDemandPullService().alwaysOnMode).toBe(true);
+  });
+
+  it("路数上限只受 OD_MAX_PULLS 资源限制，和观众数无关", async () => {
+    vi.stubEnv("OD_MAX_PULLS", "2");
+    for (let i = 1; i <= 3; i++) {
+      rows.push({ id: `r${i}`, playback_url: `http://src/${i}.flv`, status: "active", banned: 0 });
+    }
+    const svc = new OnDemandPullService();
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+    expect(spawned.length).toBe(2); // 达到资源上限，第 3 路等槽位
+    expect(svc["procs"].has("r3")).toBe(false);
+    // r1 下播（不再需要推）释放一个槽位 → 下一轮补上 r3（不需要任何观众）
+    rows[0].status = "idle";
+    svc.stopPull("r1");
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+    expect(spawned.length).toBe(3);
+    expect(svc["procs"].has("r3")).toBe(true);
+    svc.onModuleDestroy();
   });
 });
 
@@ -446,8 +482,8 @@ describe("restartPull：巡检探到源恢复后重新拉起转推", () => {
     svc.onModuleDestroy();
   });
 
-  it("转推路数满了 → 返回 false（巡检据此按间隔再探）", async () => {
-    vi.stubEnv("OD_ALWAYS_ON", "0"); // 按需模式才有路数上限（这里是 8）
+  it("转推路数达到 OD_MAX_PULLS 资源上限 → 返回 false（巡检据此按间隔再探）", async () => {
+    vi.stubEnv("OD_MAX_PULLS", "8"); // 资源限制可配置，与观众数无关
     const svc = new OnDemandPullService();
     for (let i = 1; i <= 8; i++) await expect(svc.restartPull(`r${i}`, `http://src/${i}.flv`)).resolves.toBe(true);
     await expect(svc.restartPull("r9", "http://src/9.flv")).resolves.toBe(false);

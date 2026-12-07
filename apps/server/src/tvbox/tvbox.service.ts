@@ -42,7 +42,7 @@ import {
   type TvboxSub,
 } from "./tvbox-sub-store";
 import { fetchSubscriptionText, parseSubscription } from "./tvbox-sub-parser";
-import { ChannelDedupeIndex } from "./channel-dedupe";
+import { ChannelDedupeIndex, normalizePlaybackUrl } from "./channel-dedupe";
 
 /** 平台名（直播源分组名，三个接口共用） */
 export const TVBOX_GROUP = "大西瓜直播";
@@ -70,6 +70,7 @@ export interface TvboxUrls {
 export type TvboxIngestResult = TvboxSub & {
   imported: number;
   skipped: number;
+  /** 去重跳过数：同名同址 / 不同名同址 / 批内归一化地址重复 */
   duplicated: number;
   /** 同名异址的既有房地址更新数（聚合站地址轮换场景） */
   updated: number;
@@ -240,11 +241,11 @@ export class TvboxService {
   /**
    * 摄入订阅源：拉取 → 解析（TXT/M3U/config.json 自动探测，单条失败跳过）→
    * 每条频道**先预检**（5s 超时浏览器 UA，不可达跳过不入库）→ 跨订阅**去重**
-   * （归一名+地址，重复频道不建新房）→ 批量创建 room_type=redirect 房间
+   * （归一名+地址 + 全局地址去重，重复频道不建新房）→ 批量创建 room_type=redirect 房间
    * （归影视区 + 绑定所选标签）→ 登记订阅与映射。
    * 返回 { imported, skipped, duplicated, rooms }：
    * imported=入库频道数，skipped=预检不可达跳过数，duplicated=重复去重合并数
-   * （同名同址跳过 + 同名不同址保留先入）。
+   * （同名同址跳过 + 同名不同址更新已有房 + 不同名同址跳过）。
    */
   async ingestSub(
     userId: string,
@@ -279,13 +280,13 @@ export class TvboxService {
   }
 
   /**
-   * 订阅摄入公共管道（URL 订阅 ingestSub 与本地 JSON 导入 json-import.service 共用）：
-   * 逐条**先预检**（并发窗口 8，不可达跳过不入库）→ 跨订阅**去重**
-   * （归一名+地址，重复频道不建新房）→ 批量创建 room_type=redirect 房间
+   * 订阅摄入公共管道（URL 订阅 ingestSub、本地 JSON/TXT 导入、统一内容导入共用）：
+   * 逐条**先预检**（并发窗口 8，不可达跳过不入库）→ 跨订阅 / 跨导入入口**去重**
+   * （归一名+地址 + 全局地址，重复频道不建新房）→ 批量创建 room_type=redirect 房间
    * （归影视区 + 绑定所选标签）→ 登记订阅与映射。
    * 返回 { imported, skipped, duplicated, rooms }：
    * imported=入库频道数，skipped=预检不可达跳过数，duplicated=重复去重合并数
-   * （同名同址跳过 + 同名不同址保留先入）。
+   * （同名同址跳过 + 同名不同址更新已有房 + 不同名同址跳过）。
    */
   async ingestChannels(
     userId: string,
@@ -313,8 +314,21 @@ export class TvboxService {
 
     // 逐条预检（并发窗口 8，防大订阅几十条并发探测打爆源站）；
     // 不可达频道直接跳过不入库（用户拍板：死链不进库，导入统计里如实汇报）。
-    // skipProbe=true（txt 导入）：探活已在 txt-import.service 内置完成，跳过避免重复探测
-    const candidates = input.channels.slice(0, 500).filter((ch) => ch.url);
+    // skipProbe=true（txt 导入）：探活已在 txt-import.service 内置完成，跳过避免重复探测。
+    // 先把批内「归一化后同一地址」的重复条目去掉：同一路流被源站换了名字（或只换了签名 query）
+    // 时不必重复探活，也不该走到建房（用户反馈：名字不同内容相同的频道会在广场重复）。
+    const rawCandidates = input.channels.slice(0, 500).filter((ch) => ch.url);
+    let duplicated = 0;
+    const seenCandidateUrls = new Set<string>();
+    const candidates = rawCandidates.filter((ch) => {
+      const key = normalizePlaybackUrl(ch.url);
+      if (seenCandidateUrls.has(key)) {
+        duplicated += 1;
+        return false;
+      }
+      seenCandidateUrls.add(key);
+      return true;
+    });
     const importedChans: { name: string; url: string }[] = [];
     let skipped = 0;
     if (input.skipProbe) {
@@ -343,11 +357,13 @@ export class TvboxService {
       }
     }
 
-    // 跨订阅去重（用户需求：多订阅上传直播间不重复）。
-    // 索引 = 全局现存 redirect 房（title+playback_url+roomId），批内入库一条登记一条。
+    // 跨订阅 / 跨导入入口去重（用户需求：名字不同、内容相同的直播间不要在广场重复）。
+    // 索引 = 全局现存 redirect 房（title+playback_url+roomId）+ 后台「外部直播源」的源地址，
+    // 批内入库一条登记一条。
     // - 同归一名同址 → 跳过建新房（计 duplicated）
     // - 同归一名异址 → **更新已有房 playback_url**（聚合站等源站地址会轮换，
     //   同名频道以最新地址为准；旧房不删不重建，on-demand 转推下次打开用新地址）
+    // - 不同名同归一化地址 → 跳过建新房（计 duplicated；无论 query 签名是否不同）
     const dedupe = new ChannelDedupeIndex();
     const existingRooms = await q<{ id: string; title: string; playback_url: string | null }>(
       `SELECT id, title, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
@@ -355,13 +371,22 @@ export class TvboxService {
     for (const r of existingRooms) {
       if (r.playback_url) dedupe.add(r.title, r.playback_url, r.id);
     }
+    // 外部直播源（external_sources）的 redirect 房 playback_url 是平台自己的 /hls/ext_…，
+    // 源地址只存在源表里；把它们也登记进地址索引，避免同一条流被 tvbox 再导入一次。
+    // 查询失败不影响导入（退化为只按 redirect 房地址去重）。
+    const externalSources = await q<{ source_url: string | null; origin_url: string | null; room_id: string | null }>(
+      `SELECT source_url, origin_url, room_id FROM external_sources`,
+    ).catch(() => []);
+    for (const s of externalSources) {
+      if (s?.source_url) dedupe.addUrl(s.source_url, s.room_id ?? undefined);
+      if (s?.origin_url) dedupe.addUrl(s.origin_url, s.room_id ?? undefined);
+    }
 
     // 每条可达频道一个 redirect 观看房（归影视区）；单条失败跳过不阻断
     const tagIds = Array.isArray(input.tagIds) ? input.tagIds : [];
     const createdRooms: { id: string; title: string; status: string }[] = [];
     const roomIds: string[] = [];
     let imported = 0;
-    let duplicated = 0;
     let updated = 0;
     for (const ch of importedChans) {
       // 频道名兜底清洗（解析层已清洗，防御性再过一遍）
@@ -372,6 +397,13 @@ export class TvboxService {
       const hit = dedupe.match(title, ch.url);
       if (hit) {
         if (hit.type === "same_url" || !hit.roomId) {
+          duplicated += 1;
+          continue;
+        }
+        // 新地址若已被另一间房占用（不同名同址），更新会制造「两房同一地址」——
+        // 直接按重复跳过，保证一个地址只对应一间 redirect 房。
+        const urlHit = dedupe.matchUrl(ch.url);
+        if (urlHit?.roomId && urlHit.roomId !== hit.roomId) {
           duplicated += 1;
           continue;
         }
@@ -388,6 +420,11 @@ export class TvboxService {
         } catch {
           duplicated += 1;
         }
+        continue;
+      }
+      // 不同名同址：已有 redirect 房（含其它订阅 / 外部直播源）占用同一路流 → 不建新房
+      if (dedupe.matchUrl(ch.url)) {
+        duplicated += 1;
         continue;
       }
       const roomId = genId("room_");

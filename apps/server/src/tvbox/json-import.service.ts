@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { ErrorCode } from "@starlive/shared";
 import { BizException } from "../common/errors";
+import { normalizePlaybackUrl } from "./channel-dedupe";
 import { TvboxService, type TvboxIngestResult } from "./tvbox.service";
 
 /**
@@ -125,11 +126,13 @@ function parseStreamsResults(
     }
   }
   const out: { name: string; url: string }[] = [];
+  // 按归一化地址去重：同名/不同名的同一路流（含只差签名 query）只保留首条
   const seenUrls = new Set<string>();
   for (const s of streamsRoot.streams as unknown[]) {
     if (!isPlainObj(s)) continue;
     const url = typeof s.address === "string" ? s.address.trim() : "";
-    if (!url || !/^https?:\/\//i.test(url) || seenUrls.has(url)) continue;
+    const urlKey = normalizePlaybackUrl(url);
+    if (!url || !/^https?:\/\//i.test(url) || seenUrls.has(urlKey)) continue;
     // results 为 null（单传 streams.json 的放宽模式）：全部视为候选，交给预检验活
     if (results) {
       const r = results[url];
@@ -143,7 +146,7 @@ function parseStreamsResults(
     const code = typeof s.code === "string" ? s.code.trim() : "";
     const platformName = platformField || (code ? platformNames.get(code) ?? "" : "");
     const name = platformName ? `${platformName}-${rawTitle}` : rawTitle;
-    seenUrls.add(url);
+    seenUrls.add(urlKey);
     out.push({ name: cleanChannelName(name) || hostFromUrl(url), url });
   }
   return out;
@@ -328,11 +331,13 @@ export class JsonImportService {
         "JSON 中没有存活源（存活过滤后剩 0 条），已取消导入",
       );
     }
-    // 多文件合并时同名通道去重（不同文件里重复出现的源只保留首条）
+    // 多文件合并时同地址去重（不同文件里重复出现的源只保留首条）。
+    // 按归一化地址比较：不同名字、只差签名 query 的同一路流也只保留一条。
     const seen = new Set<string>();
     const channels = merged.filter((c) => {
-      if (seen.has(c.url)) return false;
-      seen.add(c.url);
+      const key = normalizePlaybackUrl(c.url);
+      if (seen.has(key)) return false;
+      seen.add(key);
       return true;
     });
 
