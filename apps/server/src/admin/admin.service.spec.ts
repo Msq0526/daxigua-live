@@ -725,8 +725,9 @@ describe("AdminService 支付通道设置", () => {
       userName: "爱丽丝",
       username: "alice",
     });
-    // 时间戳_申请日期_订单ID：日期部分按本地时区取 YYYYMMDD
-    expect(rows[0]!.displayNo).toMatch(/^1796643460958_\d{8}_ord_x$/);
+    // 短订单号：YYYYMMDD-HHMMSS-XXX（东八区，3 位校验码由订单 ID 稳定生成）
+    expect(rows[0]!.displayNo).toMatch(/^\d{8}-\d{6}-\d{3}$/);
+    expect(rows[0]!.displayNo).not.toContain("ord_x");
   });
 });
 

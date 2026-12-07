@@ -126,6 +126,7 @@ import {
   getPaymentOrder,
   listPaymentOrders,
   markPaymentOrderPaid,
+  orderDisplayNo,
   type PaymentOrderRow,
 } from "./payment-store";
 
@@ -297,5 +298,25 @@ describe("listPaymentOrders", () => {
       tradeNo: "GW1",
       paidAt: 123,
     });
+  });
+});
+
+describe("orderDisplayNo：后台展示的短订单号", () => {
+  it("YYYYMMDD-HHMMSS-XXX，按东八区时间；同一笔单每次都一样", () => {
+    // 2026-12-07 22:13:05 +08:00
+    const ts = Date.UTC(2026, 11, 7, 14, 13, 5);
+    const a = orderDisplayNo(ts, "ord_mxdb3nggc599aaab");
+    expect(a).toMatch(/^20261207-221305-\d{3}$/);
+    expect(orderDisplayNo(ts, "ord_mxdb3nggc599aaab")).toBe(a);
+    expect(a.length).toBe(19);
+  });
+
+  it("不同订单的校验码大多不同，且不包含内部 ID", () => {
+    const ts = Date.UTC(2026, 11, 7, 14, 13, 5);
+    const codes = new Set(
+      ["ord_a1", "ord_b2", "ord_c3", "ord_d4", "ord_e5"].map((id) => orderDisplayNo(ts, id).slice(-3)),
+    );
+    expect(codes.size).toBeGreaterThan(2);
+    expect(orderDisplayNo(ts, "ord_x")).not.toContain("ord_");
   });
 });

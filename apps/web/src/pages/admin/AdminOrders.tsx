@@ -83,12 +83,8 @@ const fmtShort = (ts?: number) => {
   const d = new Date(ts);
   return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 };
-/** 后台展示的订单号（老接口没下发 displayNo 时按同样规则补一个） */
-const fmtOrderNo = (o: Order) => o.displayNo ?? `${o.createdAt}_${fmtYmd(o.createdAt)}_${o.id}`;
-const fmtYmd = (ts: number) => {
-  const d = new Date(ts);
-  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
-};
+/** 后台展示的短订单号（服务端下发 YYYYMMDD-HHMMSS-XXX；老接口没有就退回内部 ID） */
+const fmtOrderNo = (o: Order) => o.displayNo ?? o.id;
 
 export default function AdminOrders() {
   const [orders, setOrders] = useState<Order[]>([]);
@@ -291,15 +287,11 @@ export default function AdminOrders() {
               const shot = safeScreenshotUrl(o.screenshotUrl);
               return (
                 <tr key={o.id} style={{ whiteSpace: "nowrap" }}>
-                  <td className="muted small" style={{ maxWidth: 200, fontSize: 11, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                  <td className="muted small" style={{ whiteSpace: "nowrap" }}>
                     {fmtOrderNo(o)}
                   </td>
                   <td style={{ maxWidth: 180, whiteSpace: "normal", overflowWrap: "anywhere" }}>
-                    <div>{o.userName || o.username || "-"}</div>
-                    {o.username && o.username !== o.userName && <div className="muted small">@{o.username}</div>}
-                    <div className="muted small" style={{ fontSize: 11 }}>
-                      {o.userId}
-                    </div>
+                    {o.userName || o.username || "-"}
                   </td>
                   <td>¥{o.amount}</td>
                   <td>⭐ {o.coins}</td>

@@ -21,7 +21,7 @@ import {
   updateInviteCode as updateInviteCodeRow,
   type InviteCodeRecord,
 } from "../common/invite-store";
-import { getPaymentOrder, getWithdrawal } from "../common/payment-store";
+import { getPaymentOrder, getWithdrawal, orderDisplayNo } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
@@ -35,13 +35,6 @@ import { CLAIM_SHOT_DIR, WalletService } from "../wallet/wallet.service";
 
 /** 敏感词条数上限：每条弹幕都要过一遍全部词条，太多了会拖慢发言 */
 const MAX_SENSITIVE_WORDS = 2000;
-
-/** 订单号里用的申请日期（本地时区）：YYYYMMDD */
-function ymdOf(ts: number): string {
-  const d = new Date(ts);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
-}
 
 @Injectable()
 export class AdminService {
@@ -932,8 +925,8 @@ export class AdminService {
       const reviewer = users.get(o.reviewedBy ?? "");
       return {
         id: o.orderId,
-        // 后台看的可读订单号：申请时间戳_申请日期_订单ID。内部 ID 不动——网关的 out_trade_no 有长度限制
-        displayNo: `${o.createdAt}_${ymdOf(o.createdAt)}_${o.orderId}`,
+        // 后台看的短订单号：YYYYMMDD-HHMMSS-XXX（内部 ID 不动——网关的 out_trade_no 有长度限制）
+        displayNo: orderDisplayNo(o.createdAt, o.orderId),
         userId: o.userId,
         userName: u?.name ?? "",
         username: u?.username ?? "",

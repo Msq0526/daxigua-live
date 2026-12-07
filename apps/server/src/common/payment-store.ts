@@ -2,6 +2,24 @@ import { genId } from "./audit";
 import { q, q1, exec } from "./mysql";
 
 /**
+ * 后台 / 用户看到的短订单号：YYYYMMDD-HHMMSS-XXX（东八区）。
+ * 3 位校验码由订单 ID 稳定哈希得到：同一笔单永远同一个号、不同单基本不会重号；
+ * 内部 ID（ord_…）仍用于网关 out_trade_no（微信/支付宝有长度限制），不对外展示。
+ */
+export function orderDisplayNo(createdAt: number, orderId: string): string {
+  const d = new Date(createdAt + 8 * 3600_000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  const ymd = `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}`;
+  const hms = `${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+  // FNV-1a：稳定、短
+  let h = 2166136261;
+  for (let i = 0; i < orderId.length; i += 1) {
+    h = Math.imul(h ^ orderId.charCodeAt(i), 16777619) >>> 0;
+  }
+  return `${ymd}-${hms}-${String(h % 1000).padStart(3, "0")}`;
+}
+
+/**
  * 支付订单 / 提现申请 —— MySQL 实现（P1 迁移）
  * 金额一律存"分"（整数），避免浮点；对外仍返回元/币的语义由调用方换算。
  */
