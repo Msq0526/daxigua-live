@@ -67,9 +67,10 @@ export class RoomsController {
       if (!file) {
         // 现截要起 ffmpeg：按来源 IP 限流（30 次/分），防止循环换 roomId 打成 CPU DoS。
         // 已经截好的封面走不到这里，不受这个限制。
-        const ip = req.socket?.remoteAddress ?? "unknown";
-        const { assertRateLimit } = await import("../common/rate-limit");
-        await assertRateLimit(`thumb:${ip}`, 30, 60, "封面请求过于频繁，请稍后再试");
+        // 按真实客户端 IP 算（开了 TRUST_PROXY 时取 X-Forwarded-For）：部署在反向代理后面时直接取连接的对端地址，
+        // 拿到的是代理自己的地址——所有用户共用一个额度，人一多谁的封面都截不出来
+        const { assertRateLimit, clientIp } = await import("../common/rate-limit");
+        await assertRateLimit(`thumb:${clientIp(req)}`, 30, 60, "封面请求过于频繁，请稍后再试");
         file = await this.thumbs.resolve(roomId, 4000);
       }
       if (!file) return res.status(404).end();

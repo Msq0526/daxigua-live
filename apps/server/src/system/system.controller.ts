@@ -2,7 +2,7 @@ import { Controller, Get } from "@nestjs/common";
 import { createHash } from "crypto";
 import { readFileSync, existsSync, statSync } from "fs";
 import path from "path";
-import { DEFAULT_CATEGORIES, parseBackupDomains } from "../common/config-store";
+import { parseBackupDomains } from "../common/config-store";
 import { WEB_DOWNLOADS_DIR } from "../common/web-dist";
 import { findLatestApk, type AppLatestInfo } from "./app-latest";
 import { SystemService } from "./system.service";
@@ -22,23 +22,6 @@ function computeWebVersion(): string {
 }
 
 const WEB_VERSION = computeWebVersion();
-
-/** categories 允许存字符串或 JSON 数组，解析失败回退预定义分区 */
-function parseCategories(raw: unknown): string[] {
-  let v = raw;
-  if (typeof v === "string") {
-    try {
-      v = JSON.parse(v);
-    } catch {
-      v = null;
-    }
-  }
-  if (Array.isArray(v)) {
-    const arr = v.filter((x): x is string => typeof x === "string" && x.length > 0);
-    if (arr.length > 0) return arr;
-  }
-  return [...DEFAULT_CATEGORIES];
-}
 
 @Controller("system")
 export class SystemController {
@@ -93,11 +76,11 @@ export class SystemController {
       coinRatio: Number(cfg.gift_coin_ratio ?? 100) || 100,
       minWithdrawal: Number(cfg.min_withdrawal ?? 10),
       withdrawalFee: Number(cfg.withdrawal_fee ?? 20),
+      // 收款码图片地址和提示、下面两个单档会员价格：新版客户端（网页、App 1.6.0 起）已经不读，留着给旧版 App（≤ 1.5.2）
       manualQrAlipay: cfg.manual_qr_alipay ?? "",
       manualQrWechat: cfg.manual_qr_wechat ?? "",
       manualPayTip: cfg.manual_pay_tip ?? "",
       vipEnabled: (cfg.vip_enabled ?? "true") !== "false",
-      // 下面两个是旧的单档价格，留着给旧版客户端；新版看 vipPackages（后台配置的档位）
       vipPriceCoins: Number(cfg.vip_price_coins ?? 500) || 500,
       vipDurationHours: Number(cfg.vip_duration_hours ?? 24) || 24,
       vipPackages: parsePackages(cfg.vip_packages, Number(cfg.vip_duration_hours ?? 24) || 24, Number(cfg.vip_price_coins ?? 500) || 500),
@@ -106,7 +89,7 @@ export class SystemController {
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",
       customerServiceQq: cfg.customer_service_qq ?? "",
       customerServiceHours: cfg.customer_service_hours ?? "9:00-24:00",
-      categories: parseCategories(cfg.categories),
+      // 广场分区（categories）不再下发：广场改成了一行细分标签，网页和 App 都不读它了
     };
   }
 }
