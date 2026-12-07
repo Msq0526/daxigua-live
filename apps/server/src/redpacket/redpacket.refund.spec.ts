@@ -1,5 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as crypto from "node:crypto";
+
+// 这组用例连的是真实 MySQL：全量跑的时候几十个文件抢 CPU 和数据库连接，首个用例（建连接池 + 建表锁等待）
+// 偶发超过默认的 5 秒。逻辑本身不依赖时间，放宽超时就行
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 /**
  * 红包过期退回（真实 MySQL）：

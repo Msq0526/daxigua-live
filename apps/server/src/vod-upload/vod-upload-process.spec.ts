@@ -5,6 +5,9 @@ import path from "path";
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** 每条用例都要真跑 ffmpeg（合并、探测、重新封装、截封面）：机器忙的时候单条会超过默认的 5 秒，整组放宽 */
+const FF_TIMEOUT = 30_000;
+
 /**
  * 后台处理（vod-upload-process.ts）单测：用真实的 ffmpeg / ffprobe 把整条链路跑一遍——
  *   合并分片 → 探测编码 → 原样保留 / 重新封装 / 只转音频 / 转码 / WebM 原样 → 截封面 → 写入影视库。
@@ -229,7 +232,7 @@ function disarmGlitch(): void {
 
 beforeAll(() => {
   if (hasFfmpeg) ensureSamples();
-});
+}, FF_TIMEOUT);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -237,14 +240,14 @@ beforeEach(() => {
   biz.cfg = { vod_upload_transcode: "auto" };
   disarmGlitch();
   fs.rmSync(F.vodRoot(), { recursive: true, force: true });
-});
+}, FF_TIMEOUT);
 
 afterEach(() => {
   disarmGlitch();
   fs.rmSync(F.vodRoot(), { recursive: true, force: true });
-});
+}, FF_TIMEOUT);
 
-describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", () => {
+describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { timeout: FF_TIMEOUT }, () => {
   it("能直接播的 MP4（H.264 + AAC、索引在前）：原样保留，截封面，写入影视库并绑定标签", async () => {
     const { id, buf } = stage("fast.mp4");
     const row = await run(new VodUploadProcessor(), id);

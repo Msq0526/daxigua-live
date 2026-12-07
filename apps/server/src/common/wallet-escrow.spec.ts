@@ -11,6 +11,8 @@ import * as crypto from "node:crypto";
 const RUN = crypto.randomBytes(4).toString("hex");
 const PAYER = `u_esc_p_${RUN}`;
 const PAYEE = `u_esc_r_${RUN}`;
+/** 每条都连真实 MySQL：全量一起跑时建连接、等行锁会慢，单条放宽到 30 秒（逻辑本身不依赖时间） */
+const SLOW = 30_000;
 
 async function sql(query: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
   const { q } = await import("../common/mysql");
@@ -47,13 +49,13 @@ beforeEach(async () => {
      VALUES (?, 100, 0, 100, 0, 0, ?), (?, 0, 0, 0, 0, 0, ?)`,
     [PAYER, now, PAYEE, now],
   );
-});
+}, SLOW);
 
 afterEach(async () => {
   await cleanup();
-});
+}, SLOW);
 
-describe("escrowCoins：冻结", () => {
+describe("escrowCoins：冻结", { timeout: SLOW }, () => {
   it("可用余额减少、冻结增加，流水记一笔负数（钱没离开付款方的钱包行）", async () => {
     const { escrowCoins } = await import("../common/wallet-store");
     await expect(escrowCoins(PAYER, 60, "mic_pay", "mic_1")).resolves.toEqual({ coinsAfter: 40, frozenAfter: 60 });
@@ -81,7 +83,7 @@ describe("escrowCoins：冻结", () => {
   });
 });
 
-describe("settleEscrow：履约结算", () => {
+describe("settleEscrow：履约结算", { timeout: SLOW }, () => {
   it("付款方冻结减少、收款方入账并累计收礼；收款方没有钱包行也能结算", async () => {
     const { escrowCoins, settleEscrow } = await import("../common/wallet-store");
     await escrowCoins(PAYER, 60, "mic_pay", "mic_1");
@@ -111,7 +113,7 @@ describe("settleEscrow：履约结算", () => {
   });
 });
 
-describe("releaseEscrow：未履约退回", () => {
+describe("releaseEscrow：未履约退回", { timeout: SLOW }, () => {
   it("冻结减少、可用余额恢复；收款方余额为 0 也完全不受影响", async () => {
     const { escrowCoins, releaseEscrow } = await import("../common/wallet-store");
     await escrowCoins(PAYER, 80, "pv_pay", "pv_1");
