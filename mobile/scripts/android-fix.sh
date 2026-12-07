@@ -73,9 +73,16 @@ if os.path.exists(gp):
     add = []
     if "android.ndkVersion" not in s:
         add.append("android.ndkVersion=28.2.13676358")
-    # 真机 arm64 + 模拟器 x86_64（只编 arm64 的话模拟器装不上）
-    if "reactNativeArchitectures=arm64-v8a,x86_64" not in s:
-        s = re.sub(r"reactNativeArchitectures=.*", "reactNativeArchitectures=arm64-v8a,x86_64", s)
+    # 只编真机 arm64（模板默认四个架构全编）：x86_64 模拟器装不上这个包，要在模拟器上调试得手动改回 arm64-v8a,x86_64
+    # 按整行匹配，不能用「文件里包含 reactNativeArchitectures=arm64-v8a」来判断：旧值 arm64-v8a,x86_64 也包含这个子串
+    if re.search(r"^[ \t]*reactNativeArchitectures[ \t]*=[ \t]*arm64-v8a[ \t]*$", s, re.M):
+        arch_note = "已是只编 arm64-v8a"
+    elif re.search(r"^[ \t]*reactNativeArchitectures[ \t]*=", s, re.M):
+        s = re.sub(r"^[ \t]*reactNativeArchitectures[ \t]*=.*$", "reactNativeArchitectures=arm64-v8a", s, flags=re.M)
+        arch_note = "已改成只编 arm64-v8a"
+    else:
+        add.append("reactNativeArchitectures=arm64-v8a")
+        arch_note = "已加上只编 arm64-v8a"
     # 关闭 R8 混淆：react-native-webrtc 引用了 Dav1dDecoder$Natives，R8 找不到该类会直接构建失败
     # （app.json 的 expo-build-properties 里也关了一份，这里兜底 prebuild --clean 之后的旧模板）
     if re.search(r"android\.enableMinifyInReleaseBuilds=", s):
@@ -85,7 +92,7 @@ if os.path.exists(gp):
     if add:
         s = s.rstrip() + "\n" + "\n".join(add) + "\n"
     open(gp, "w", encoding="utf-8").write(s)
-    print("   gradle.properties 已设置 ndkVersion / 只编 arm64-v8a")
+    print(f"   gradle.properties 已设置 ndkVersion / {arch_note}（x86_64 模拟器装不上这个包）")
 PY
 else
   echo "   跳过：android/ 不存在，先跑 npx expo prebuild --platform android"

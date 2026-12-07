@@ -88,7 +88,7 @@ const HOST = Platform.OS === "android" ? "10.0.2.2" : "localhost";
 | `react-native/gradle/libs.versions.toml` NDK 27.1 → 28.2.13676358 | 27.1 下载卡在 0 字节，本机已有 28.2 |
 | 注释 `@react-native/gradle-plugin` 的 foojay 插件 | 该插件要联网拉 JDK，本机已有 JDK 17 |
 | `android/build.gradle`、`android/settings.gradle` 加阿里云镜像 | Maven Central/Google 直连不稳 |
-| `android/gradle.properties` 指定 ndkVersion、只编 arm64-v8a | 四架构全编时间翻倍，首版只需真机/主流模拟器 |
+| `android/gradle.properties` 指定 ndkVersion、只编 arm64-v8a | 四架构全编时间翻倍、包体大一倍；只出真机包，x86_64 模拟器装不上（要在模拟器上调试，把 `reactNativeArchitectures` 改成 `arm64-v8a,x86_64` 再编） |
 | `~/.gradle/gradle.properties` 注释掉 4 行 proxy | 全局代理指向 127.0.0.1:7897，Java 走代理下 Maven 全部失败（已备份 .bak） |
 
 ## 七、实测记录（模拟器 Pixel_6 / Android 15）

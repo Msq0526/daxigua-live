@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.5.2";
+const APP_VERSION = "1.6.0";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
 const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
-const UPDATED_AT = "2026-12-06";
+const UPDATED_AT = "2026-12-07";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
 const FALLBACK_SIZE = 82798022;
 
@@ -38,6 +38,8 @@ const STEPS = [
 export default function AppDownload() {
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [apkSize, setApkSize] = useState<number | null>(null);
+  /** 服务器上还没有这个版本的安装包（部署时跳过了编安装包，或者还在编）：不能拿旧包的大小冒充 */
+  const [apkMissing, setApkMissing] = useState(false);
 
   // 二维码内容 = 当前页绝对地址 + APK 路径，手机扫码直接下载
   useEffect(() => {
@@ -51,6 +53,7 @@ export default function AppDownload() {
       .then((r) => {
         const len = Number(r.headers.get("content-length"));
         if (r.ok && Number.isFinite(len) && len > 0) setApkSize(len);
+        else if (r.status === 404) setApkMissing(true);
       })
       .catch(() => undefined);
   }, []);
@@ -81,9 +84,9 @@ export default function AppDownload() {
         </a>
         <div className="small muted" style={{ display: "flex", justifyContent: "center", gap: 14, flexWrap: "wrap" }}>
           <span>版本 v{APP_VERSION}</span>
-          <span>{fmtSize(size)}</span>
+          {apkMissing ? <span>安装包正在生成，稍后再来下载</span> : <span>{fmtSize(size)}</span>}
           <span>更新于 {UPDATED_AT}</span>
-          <span>Android 7.0+</span>
+          <span>Android 7.0+（arm64 真机）</span>
         </div>
       </div>
 
