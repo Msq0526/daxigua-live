@@ -10,12 +10,25 @@ import {
 } from "@nestjs/common";
 import {
   AdminPerm,
+  AdminPermAny,
   AdminPermGuard,
   RequireAdminGuard,
   SuperAdminGuard,
   type AuthedRequest,
 } from "../common/guards";
+import { adminHasAnyPerm } from "../common/admin";
+import { BizException } from "../common/errors";
+import { ErrorCode } from "@starlive/shared";
 import { AdminService } from "./admin.service";
+
+/** 封禁要 users.ban；禁言要 users.mute 或 users.ban（已有封禁权限的角色默认同时能禁言） */
+async function assertUserFlagPerm(adminId: string, field: "banned" | "muted"): Promise<void> {
+  const ok =
+    field === "banned"
+      ? await adminHasAnyPerm(adminId, ["users.ban"])
+      : await adminHasAnyPerm(adminId, ["users.mute", "users.ban"]);
+  if (!ok) throw new BizException(ErrorCode.FORBIDDEN, "no_permission", 403);
+}
 
 /**
  * 管理接口的权限分两道：
@@ -61,12 +74,17 @@ export class AdminController {
     return this.admin.listUsers();
   }
 
+  /**
+   * 封禁 / 全站禁言。两个权限点分开：封禁要 users.ban，禁言要 users.mute 或 users.ban
+   * （已经有「封禁」权限的角色默认同时能禁言）。
+   */
   @Post("user-flag")
-  @AdminPerm("users.ban")
-  setUserFlag(
+  @AdminPermAny("users.ban", "users.mute")
+  async setUserFlag(
     @Req() req: AuthedRequest,
     @Body() body: { userId: string; field: "banned" | "muted"; value: boolean },
   ) {
+    await assertUserFlagPerm(req.user!.sub, body.field);
     return this.admin.setUserFlag(body.userId, body.field, body.value, req.user!.sub);
   }
 
@@ -104,13 +122,14 @@ export class AdminController {
     return this.admin.clearUserPerms(body.userId, req.user!.sub);
   }
 
-  /** 批量封禁/禁言 */
+  /** 批量封禁 / 全站禁言（权限同 user-flag） */
   @Post("users-batch-flag")
-  @AdminPerm("users.ban")
-  usersBatchFlag(
+  @AdminPermAny("users.ban", "users.mute")
+  async usersBatchFlag(
     @Req() req: AuthedRequest,
     @Body() body: { userIds: string[]; field: "banned" | "muted"; value: boolean },
   ) {
+    await assertUserFlagPerm(req.user!.sub, body.field);
     return this.admin.batchUserFlag(body.userIds, body.field, body.value, req.user!.sub);
   }
 

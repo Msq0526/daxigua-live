@@ -6,6 +6,7 @@ import { cached, invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
 import { issueRoomPlaySession, PLAY_SESSION_TTL_MS } from "../common/play-session";
 import { roomPublishToken, withPublishToken } from "../common/publish-token";
+import { assertRoomEntry, roomAuthority, roomEntryDenial } from "../common/room-authority";
 import { busyView, findActiveCallOfRoom } from "../private-call/pv-store";
 import {
   bindStreamKey,
@@ -18,6 +19,7 @@ import {
   getViewerIds,
   heartbeatViewer,
   listRooms,
+  removeViewer,
   setRoomField,
   setRoomStatus,
   updateRoomStream,
@@ -185,6 +187,16 @@ export class RoomsService {
         throw new BizException(ErrorCode.ROOM_PASSWORD_WRONG, "密码错误");
       }
     }
+    // 被房主 / 房管踢出（时限内）、拉黑的不能进
+    if (!isOwner) {
+      await assertRoomEntry(roomId, { userId: viewer.userId, guestId: viewer.guestId });
+    }
+    // 能不能管这个房间（禁言 / 踢出 / 拉黑）：房主、房管、有内容治理权限的管理员、持有「房管」权限点的账号
+    const canModerate =
+      isOwner ||
+      (viewer.userId
+        ? (await roomAuthority(roomId, room.ownerId, viewer.userId, room.roomType)) !== null
+        : false);
 
     // 播放会话：能走到这里说明已通过封禁 / 密码检查，签发看这个房间所有流（主画面、混流、麦位）的凭据。
     // - 房主：免票
@@ -218,6 +230,7 @@ export class RoomsService {
       // 游客被拒的原因：前端据此直接弹付费墙（登录 / 开通会员），而不是让播放器对着 403 黑屏
       ...(deny ? { watchDenied: deny } : {}),
       ...(hostBusy ? { hostBusy } : {}),
+      ...(canModerate ? { canModerate: true } : {}),
       // redirect 房（外部拉流源）：ffmpeg 转码 RTMP 入流的 WHEP 会话不稳定且冷路径必 404，
       // 前端先试 WHEP 失败再回落 HLS 白等 1.5s+ → 直接不给 whepUrl，前端走纯 HLS 起播更快。
       ...(room.roomType === "redirect"
@@ -519,6 +532,11 @@ export class RoomsService {
     roomId: string,
     identity: { userId?: string; guestId?: string },
   ) {
+    // 被踢出 / 拉黑的人：心跳不认，顺手从在线名单里摘掉（刚被踢时已经摘过一次，这里防他自己又加回来）
+    if (await roomEntryDenial(roomId, identity).catch(() => false)) {
+      await removeViewer(roomId, identity).catch(() => undefined);
+      throw new BizException(ErrorCode.FORBIDDEN, "你已被请出这个直播间", 403);
+    }
     return heartbeatViewer(roomId, identity);
   }
 

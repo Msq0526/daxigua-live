@@ -388,6 +388,20 @@ export class VipService {
     // watch_trials 的键：登录用户一直是裸用户 ID（存量数据，不能改，否则升级后所有人白得一轮试看）；游客带 g: 前缀
     const trialKey = isGuest ? subject : userId;
 
+    // 被踢出 / 拉黑的人：心跳不续期，手里的凭据也作废（流几秒内断掉）
+    const { roomEntryDenial } = await import("../common/room-authority");
+    const denied = isGuest
+      ? await roomEntryDenial(roomId, { guestId: userIdOrSubject.slice(2) }).catch(() => null)
+      : await roomEntryDenial(roomId, { userId }).catch(() => null);
+    if (denied) {
+      if (sid) await revokePlaySession(sid);
+      throw new BizException(
+        denied === "blacklisted" ? ErrorCode.ROOM_BLACKLISTED : ErrorCode.ROOM_KICKED,
+        denied === "blacklisted" ? "你已被房主拉黑，无法观看这个直播间" : "你已被踢出直播间",
+        403,
+      );
+    }
+
     const exempt = async (): Promise<WatchHeartbeat> => ({
       ok: true,
       mode: "owner",
@@ -486,6 +500,17 @@ export class VipService {
     const room = await getRoom(roomId);
     if (!room) throw new BizException(ErrorCode.NOT_FOUND, "房间不存在", 404);
     if (room.isPaid && (room.pricePerMinCoins ?? 0) > 0) return { reason: "insufficient_balance" };
+
+    // 被踢出（时限内）/ 拉黑的游客拿不到播放凭据：进房接口会拒，这里是绕开进房接口直接调它的情况
+    const { roomEntryDenial } = await import("../common/room-authority");
+    const denied = await roomEntryDenial(roomId, { guestId: guestSubject.slice(2) }).catch(() => null);
+    if (denied) {
+      throw new BizException(
+        denied === "blacklisted" ? ErrorCode.ROOM_BLACKLISTED : ErrorCode.ROOM_KICKED,
+        denied === "blacklisted" ? "你已被房主拉黑，无法观看这个直播间" : "你已被踢出直播间",
+        403,
+      );
+    }
 
     const s = await this.settings();
     const used = await this.usedTrialOf(guestSubject, roomId, s.trialScope);

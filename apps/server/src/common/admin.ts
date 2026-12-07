@@ -1,7 +1,7 @@
 import { config } from "../config/config";
 import { cached, invalidateCache } from "./cache";
 import { q1 } from "./mysql";
-import { DEFAULT_ADMIN_PERMISSIONS } from "./permissions";
+import { DEFAULT_ADMIN_PERMISSIONS, matchPermission } from "./permissions";
 import { getUserAdminPerms } from "./user-admin-perms";
 
 export interface AdminContext {
@@ -61,12 +61,29 @@ export async function resolveAdmin(userId: string): Promise<AdminContext> {
 }
 
 /**
- * 是否真有管理权限：超管，或至少持有一个权限键。
+ * 只在直播间里生效的权限：「房管」。拿着它的账号在自己所在的直播间里可以禁言 / 踢出 / 拉黑观众，
+ * 但不算管理员——进不了后台，也不会因为是「管理员」而拿到别的房间的推流信息。
+ */
+export const ROOM_MOD_PERMISSION = "moderation.room";
+export const ROOM_ONLY_PERMISSIONS: ReadonlySet<string> = new Set([ROOM_MOD_PERMISSION]);
+
+/**
+ * 是否真有管理权限：超管，或至少持有一个后台权限键（只有「房管」不算）。
  * resolveAdmin 对普通用户/已注销用户同样返回对象（permissions 为空），不会返回 null——
  * 「是不是管理员」必须看字段；直接拿对象做真值判断（`!admin` / `Boolean(admin)`）对任何登录用户恒为真。
  */
 export function hasAdminAccess(a: AdminContext | null | undefined): boolean {
-  return !!a && (a.isSuperAdmin || (a.permissions?.length ?? 0) > 0);
+  if (!a) return false;
+  return a.isSuperAdmin || (a.permissions ?? []).some((p) => !ROOM_ONLY_PERMISSIONS.has(p));
+}
+
+/**
+ * 这个人是不是有后台权限的管理员（超管恒是）。多个候选键里命中任何一个即可，
+ * 用来给「一个接口按参数不同要不同权限」的路由做判定（比如 user-flag：封禁要 users.ban、禁言要 users.mute 或 users.ban）。
+ */
+export async function adminHasAnyPerm(userId: string, perms: string[]): Promise<boolean> {
+  const a = await resolveAdmin(userId);
+  return a.isSuperAdmin || perms.some((p) => matchPermission(p, a.permissions));
 }
 
 /** 按用户 ID 判定是否管理员；查询异常按非管理员处理（fail-closed） */

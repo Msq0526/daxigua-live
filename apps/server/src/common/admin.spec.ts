@@ -15,7 +15,7 @@ vi.mock("../config/config", () => ({
   config: { adminUserIds: ["u_env_admin"] },
 }));
 
-import { hasAdminAccess, isAdminUser, invalidateAdminContext, resolveAdmin } from "./admin";
+import { adminHasAnyPerm, hasAdminAccess, isAdminUser, invalidateAdminContext, resolveAdmin } from "./admin";
 import { invalidateCache } from "./cache";
 import { DEFAULT_ADMIN_PERMISSIONS } from "./permissions";
 
@@ -148,5 +148,45 @@ describe("isAdminUser / hasAdminAccess", () => {
     expect(hasAdminAccess({ isSuperAdmin: false } as never)).toBe(false);
     expect(hasAdminAccess({ isSuperAdmin: false, permissions: ["rooms.*"] })).toBe(true);
     expect(hasAdminAccess({ isSuperAdmin: true } as never)).toBe(true);
+  });
+});
+
+describe("「房管」权限点（moderation.room）：只在直播间里有效，不算管理员", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    db.q1.mockResolvedValue(null);
+    invalidateCache();
+  });
+
+  it("hasAdminAccess：只有房管权限点 → 不是管理员；房管再加任意后台权限 → 是", () => {
+    expect(hasAdminAccess({ isSuperAdmin: false, permissions: ["moderation.room"] })).toBe(false);
+    expect(hasAdminAccess({ isSuperAdmin: false, permissions: ["moderation.room", "users.mute"] })).toBe(true);
+    expect(hasAdminAccess({ isSuperAdmin: true, permissions: ["moderation.room"] })).toBe(true);
+    expect(hasAdminAccess({ isSuperAdmin: false, permissions: [] })).toBe(false);
+    expect(hasAdminAccess(null)).toBe(false);
+  });
+
+  it("isAdminUser：只有房管权限点的账号不是管理员（后台守卫据此拒绝）", async () => {
+    mockRoleLookup("roommod", 0, JSON.stringify(["moderation.room"]));
+    expect(await isAdminUser("u_roommod")).toBe(false);
+    expect((await resolveAdmin("u_roommod")).permissions).toEqual(["moderation.room"]); // 权限点本身还在：直播间里要用
+  });
+
+  it("adminHasAnyPerm：几个候选键命中任何一个即可；通配键和超管恒真；普通用户恒假", async () => {
+    mockRoleLookup("ops", 0, JSON.stringify(["users.mute"]));
+    expect(await adminHasAnyPerm("u_ops", ["users.ban", "users.mute"])).toBe(true); // 只能禁言
+    expect(await adminHasAnyPerm("u_ops", ["users.ban"])).toBe(false); // 不能封禁
+    invalidateCache();
+    mockRoleLookup("ops2", 0, JSON.stringify(["users.*"]));
+    expect(await adminHasAnyPerm("u_ops2", ["users.ban", "users.mute"])).toBe(true);
+    expect(await adminHasAnyPerm("u_ops2", ["rooms.write"])).toBe(false);
+    invalidateCache();
+    mockRoleLookup(null, 0);
+    expect(await adminHasAnyPerm("u_plain", ["users.ban", "users.mute"])).toBe(false);
+    // 账号级权限（直接勾选的）同样算
+    db.q.mockResolvedValueOnce([{ perm: "users.ban" }]);
+    expect(await adminHasAnyPerm("u_granted", ["users.ban", "users.mute"])).toBe(true);
+    // 超管不看点
+    expect(await adminHasAnyPerm("u_env_admin", ["anything.here"])).toBe(true);
   });
 });

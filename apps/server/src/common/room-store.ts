@@ -508,6 +508,18 @@ export async function heartbeatViewer(
 
 const lastPresence = new Map<string, { viewerCount: number; ts: number }>();
 
+/** 把某个观众从在线名单里摘掉（被踢出 / 拉黑时调用）；之后他的心跳会被拒绝，不会再加回来 */
+export async function removeViewer(
+  roomId: string,
+  identity: { userId?: string; guestId?: string },
+): Promise<void> {
+  const r = redis();
+  await Promise.all([
+    identity.userId ? r.zrem(Keys.roomViewersUser(roomId), identity.userId) : Promise.resolve(),
+    identity.guestId ? r.zrem(Keys.roomViewersGuest(roomId), identity.guestId) : Promise.resolve(),
+  ]);
+}
+
 /** 在线观众名单数据源（仍在 Redis） */
 export async function getViewerIds(
   roomId: string,

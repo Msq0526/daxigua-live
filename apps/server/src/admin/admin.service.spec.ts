@@ -17,6 +17,9 @@ vi.mock("../common/mysql", () => db);
 
 const redisMock = vi.hoisted(() => {
   const store = new Map<string, string>();
+  /** hash：键 → (字段 → 值)；set：键 → 成员 */
+  const hashes = new Map<string, Map<string, string>>();
+  const sets = new Map<string, Set<string>>();
   const client = {
     get: vi.fn(async (key: string) => store.get(key) ?? null),
     set: vi.fn(async (key: string, v: string) => {
@@ -26,14 +29,46 @@ const redisMock = vi.hoisted(() => {
     zcard: vi.fn(async () => 0),
     lpush: vi.fn(async () => 1),
     ltrim: vi.fn(async () => "OK"),
-    hgetall: vi.fn(async () => ({})),
+    hgetall: vi.fn(async (key: string) => Object.fromEntries(hashes.get(key) ?? [])),
+    hset: vi.fn(async (key: string, a: unknown, b?: unknown) => {
+      const h = hashes.get(key) ?? new Map<string, string>();
+      if (a && typeof a === "object") {
+        for (const [f, v] of Object.entries(a as Record<string, unknown>)) h.set(f, String(v));
+      } else {
+        h.set(String(a), String(b));
+      }
+      hashes.set(key, h);
+      return 1;
+    }),
+    hdel: vi.fn(async (key: string, ...fields: string[]) => {
+      const h = hashes.get(key);
+      let n = 0;
+      for (const f of fields) if (h?.delete(f)) n += 1;
+      return n;
+    }),
     zrevrange: vi.fn(async () => [] as string[]),
-    smembers: vi.fn(async () => [] as string[]),
+    smembers: vi.fn(async (key: string) => [...(sets.get(key) ?? [])]),
+    scard: vi.fn(async (key: string) => sets.get(key)?.size ?? 0),
     zadd: vi.fn(async () => 1),
-    sadd: vi.fn(async () => 1),
-    srem: vi.fn(async () => 1),
+    sadd: vi.fn(async (key: string, ...members: string[]) => {
+      const set = sets.get(key) ?? new Set<string>();
+      let n = 0;
+      for (const m of members) {
+        if (!set.has(m)) {
+          set.add(m);
+          n += 1;
+        }
+      }
+      sets.set(key, set);
+      return n;
+    }),
+    srem: vi.fn(async (key: string, ...members: string[]) => {
+      let n = 0;
+      for (const m of members) if (sets.get(key)?.delete(m)) n += 1;
+      return n;
+    }),
   };
-  return { client, store };
+  return { client, store, hashes, sets };
 });
 
 vi.mock("../common/redis", () => ({
@@ -123,6 +158,7 @@ vi.mock("../system/system.service", () => ({
 
 import { ErrorCode } from "@starlive/shared";
 import { AdminService } from "./admin.service";
+import { invalidateCache } from "../common/cache";
 
 /** 最小依赖构造（未触达的服务传 null as never） */
 const svc = () =>
@@ -433,5 +469,176 @@ describe("AdminService 邀请码", () => {
     const users = await svc().listUsers();
     expect(users.map((u) => u.inviteCode)).toEqual(["PROMO2026", ""]);
     expect(String(db.q.mock.calls[0][0])).toContain("u.invite_code");
+  });
+});
+
+describe("AdminService 支付通道设置", () => {
+  /** 只用到 payment 的服务：别的东西传空的 */
+  const withPayment = () =>
+    new AdminService({ adminListOrders: vi.fn() } as never, null as never, {} as never, {} as never);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    redisMock.hashes.clear();
+  });
+
+  it("微信和收款码也有可配置项了（以前后台选「微信」会报未知支付网关、收款码没有开关）", async () => {
+    const svc = withPayment();
+    const wechat = await svc.getPaymentConfig("wechat");
+    expect(wechat.provider).toBe("wechat");
+    expect(Object.keys(wechat.config).sort()).toEqual(["apiV3Key", "appId", "enabled", "mchId", "privateKey", "serialNo"]);
+    expect(await svc.getPaymentConfig("manual")).toEqual({ provider: "manual", config: { enabled: "" } });
+    expect(Object.keys((await svc.getPaymentConfig("epay")).config).sort()).toEqual(["enabled", "gateway", "key", "pid"]);
+    await expect(svc.getPaymentConfig("nope")).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND, message: "未知支付网关" });
+    await expect(svc.updatePaymentConfig("nope", { enabled: "true" }, "admin_1")).rejects.toMatchObject({
+      message: "未知支付网关",
+    });
+  });
+
+  it("开关能保存；密钥回显是掩码，掩码原样提交 = 没改；空字符串 = 清除", async () => {
+    const svc = withPayment();
+    const API_KEY = "0123456789abcdef0123456789abcdef";
+    await svc.updatePaymentConfig("wechat", { enabled: "false", apiV3Key: API_KEY, appId: "wx_app" }, "admin_1");
+
+    let out = await svc.getPaymentConfig("wechat");
+    expect(out.config.enabled).toBe("false");
+    expect(out.config.appId).toBe("wx_app"); // 不是密钥的字段原样回显
+    expect(out.config.apiV3Key).toBe("0123••••cdef");
+    expect(JSON.stringify(out)).not.toContain(API_KEY);
+
+    // 管理员只想改开关，把整张表单（带着掩码）原样提交：密钥不会被掩码覆盖
+    await svc.updatePaymentConfig("wechat", { ...out.config, enabled: "true" }, "admin_1");
+    out = await svc.getPaymentConfig("wechat");
+    expect(out.config.enabled).toBe("true");
+    expect(out.config.apiV3Key).toBe("0123••••cdef");
+    expect(redisMock.hashes.get("payment:config:wechat")!.get("apiV3Key")).toBe(API_KEY);
+
+    // 清空 = 清除（回退到环境变量）
+    await svc.updatePaymentConfig("wechat", { apiV3Key: "" }, "admin_1");
+    expect((await svc.getPaymentConfig("wechat")).config.apiV3Key).toBe("");
+    expect(redisMock.hashes.get("payment:config:wechat")!.has("apiV3Key")).toBe(false);
+  });
+
+  it("审计只记改了哪些字段，不落密钥；白名单外的字段不保存", async () => {
+    const svc = withPayment();
+    await svc.updatePaymentConfig("epay", { key: "secret_key_value", enabled: "true", notAField: "x" }, "admin_1");
+
+    const auditCall = audit.writeAdminAuditLog.mock.calls.at(-1);
+    expect(auditCall).toEqual(["payment_config_update", "admin_1", { provider: "epay", changed: ["key", "enabled"] }]);
+    expect(JSON.stringify(auditCall)).not.toContain("secret_key_value");
+    const stored = redisMock.hashes.get("payment:config:epay")!;
+    expect(stored.get("key")).toBe("secret_key_value");
+    expect(stored.has("notAField")).toBe(false);
+  });
+
+  it("收款码通道只有开关（收款码图片在「收款与货币」卡片里传）；微信的 APIv3 密钥按密钥处理", async () => {
+    const svc = withPayment();
+    const manual = await svc.getPaymentConfig("manual");
+    expect(Object.keys(manual.config)).toEqual(["enabled"]);
+    await svc.updatePaymentConfig("manual", { enabled: "false", key: "whatever" }, "admin_1");
+    expect([...redisMock.hashes.get("payment:config:manual")!.keys()]).toEqual(["enabled"]);
+
+    await svc.updatePaymentConfig("wechat", { apiV3Key: "k".repeat(32) }, "admin_1");
+    expect((await svc.getPaymentConfig("wechat")).config.apiV3Key).toBe("kkkk••••kkkk");
+  });
+
+  it("订单列表：可以按通道筛选；每行带网关交易号、支付时间和用户提交的截图", async () => {
+    const wallet = {
+      adminListOrders: vi.fn(async () => [
+        {
+          orderId: "o1",
+          userId: "u1",
+          amount: 10,
+          coins: 1000,
+          provider: "epay",
+          status: "paid",
+          remarkCode: "ABC234",
+          payerNote: undefined,
+          screenshotUrl: "/uploads/a.png",
+          reviewedBy: "admin_1",
+          reviewedAt: 1,
+          tradeNo: "GW1",
+          paidAt: 2,
+          createdAt: 3,
+        },
+      ]),
+    };
+    const svc = new AdminService(wallet as never, null as never, {} as never, null as never);
+    const rows = await svc.listOrders("paid", "epay");
+    expect(wallet.adminListOrders).toHaveBeenCalledWith("paid", 200, "epay");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+        id: "o1",
+        userId: "u1",
+        amount: 10,
+        coins: 1000,
+        provider: "epay",
+        status: "paid",
+        remarkCode: "ABC234",
+        payerNote: undefined,
+        screenshotUrl: "/uploads/a.png",
+        reviewedBy: "admin_1",
+        reviewedAt: 1,
+        tradeNo: "GW1",
+        paidAt: 2,
+        createdAt: 3,
+      });
+    expect(Object.keys(rows[0]!)).toEqual(
+      expect.arrayContaining(["provider", "status", "remarkCode", "payerNote", "screenshotUrl", "tradeNo", "paidAt"]),
+    );
+    await svc.listOrders();
+    expect(wallet.adminListOrders).toHaveBeenLastCalledWith(undefined, 200, undefined);
+  });
+});
+
+describe("AdminService.addSensitiveWord：先校验再保存", () => {
+  const svc = () => new AdminService({} as never, null as never, {} as never, {} as never);
+  const words = () => redisMock.sets.get("admin:sensitive_words") ?? new Set<string>();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    redisMock.sets.clear();
+    invalidateCache("sensitive_words");
+  });
+
+  it("关键字：去掉首尾空格后保存，记审计；发弹幕那边读到的是新词", async () => {
+    expect(await svc().addSensitiveWord("  赌博 ", "admin_1")).toEqual({ ok: true });
+    expect([...words()]).toEqual(["赌博"]);
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith("sensitive_word_add", "admin_1", { word: "赌博" });
+  });
+
+  it("正则：写得对、试跑不慢就存", async () => {
+    expect(await svc().addSensitiveWord("/微信\\s*[0-9]{5,}/i", "admin_1")).toEqual({ ok: true });
+    expect([...words()]).toEqual(["/微信\\s*[0-9]{5,}/i"]);
+  }, 15_000);
+
+  it("写法不对 / 量词套量词 / 会命中空内容 / 空词条 → 拒绝并说明原因，不保存、不记审计", async () => {
+    const cases: Array<[string, string]> = [
+      ["/(/", "正则写法不对"],
+      ["/(a+)+$/", "量词套量词"],
+      ["/x*/", "命中空内容"],
+      ["/微信/x", "只支持 i / m / s / u"],
+      ["   ", "敏感词不能为空"],
+      ["字".repeat(121), "单条最长 120 个字符"],
+    ];
+    for (const [word, reason] of cases) {
+      await expect(svc().addSensitiveWord(word, "admin_1"), word).rejects.toMatchObject({
+        code: ErrorCode.INVALID_AMOUNT,
+        message: expect.stringContaining(reason),
+      });
+    }
+    expect(words().size).toBe(0);
+    expect(audit.writeAdminAuditLog).not.toHaveBeenCalledWith("sensitive_word_add", expect.anything(), expect.anything());
+  });
+
+  it("最多 2000 条（每条弹幕都要过一遍全部词条）", async () => {
+    redisMock.sets.set(
+      "admin:sensitive_words",
+      new Set(Array.from({ length: 2000 }, (_, i) => `词${i}`)),
+    );
+    await expect(svc().addSensitiveWord("新词", "admin_1")).rejects.toMatchObject({
+      message: "敏感词最多 2000 条",
+    });
+    expect(words().size).toBe(2000);
   });
 });

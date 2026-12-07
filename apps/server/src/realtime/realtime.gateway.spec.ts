@@ -17,7 +17,14 @@ const mocks = vi.hoisted(() => ({
   eventBusOn: vi.fn(),
   /** 会话快照：默认「有效且未被吊销」，需要时在用例里改成已吊销 / 已封禁 */
   getSessionGuard: vi.fn(),
+  /** 进房准入：默认没被踢出 / 拉黑 */
+  roomEntryDenial: vi.fn(),
+  /** 握手 Cookie 里的游客身份：默认没有 */
+  guestIdOfHandshake: vi.fn(),
 }));
+
+vi.mock("../common/room-authority", () => ({ roomEntryDenial: mocks.roomEntryDenial }));
+vi.mock("../common/guest-identity", () => ({ guestIdOfHandshake: mocks.guestIdOfHandshake }));
 
 vi.mock("../common/room-store", () => ({ getRoom: mocks.getRoom }));
 vi.mock("../common/user-store", () => ({
@@ -28,7 +35,13 @@ vi.mock("../common/level-store", () => ({ buildEntryEffect: mocks.buildEntryEffe
 vi.mock("../common/admin", () => ({ resolveAdmin: mocks.resolveAdmin }));
 vi.mock("../common/jwt", () => ({ verifyJwt: mocks.verifyJwt }));
 vi.mock("../common/event-bus", () => ({
-  EVT: { ROOM_ENTRY: "room.entry", SYSTEM_RELOAD: "system.reload", PV_UPDATED: "pv.updated" },
+  EVT: {
+    ROOM_ENTRY: "room.entry",
+    SYSTEM_RELOAD: "system.reload",
+    PV_UPDATED: "pv.updated",
+    ROOM_KICK: "room.kick",
+    MUTE: "mute",
+  },
   INTERNAL_EVENTS: { SESSIONS_REVOKED: "internal:sessions.revoked" },
   eventBus: { on: mocks.eventBusOn },
   publishEvent: mocks.publishEvent,
@@ -58,6 +71,8 @@ beforeEach(() => {
   mocks.getRoom.mockResolvedValue(ROOM);
   mocks.resolveAdmin.mockResolvedValue({ isSuperAdmin: false, permissions: [] });
   mocks.getSessionGuard.mockResolvedValue({ tokenVersion: 0, banned: false, disabled: false });
+  mocks.roomEntryDenial.mockResolvedValue(null);
+  mocks.guestIdOfHandshake.mockReturnValue(undefined);
 });
 
 describe("RealtimeGateway 握手身份：登录态被吊销的 token 不再被当成已登录用户", () => {
@@ -180,5 +195,125 @@ describe("RealtimeGateway 私密通话事件（pv.updated）定向投递", () =>
     expect(registered.filter((e) => e === "pv.updated")).toHaveLength(1);
     // 通用房间广播里仍包含普通事件（证明通用转发器工作正常，只是排除了 pv.updated）
     expect(registered).toContain("room.entry");
+  });
+});
+
+describe("RealtimeGateway 进房准入：被踢出 / 拉黑的人进不来", () => {
+  it("登录用户被踢出（时限内）→ join_denied reason=kicked：不加入房间、不广播进场", async () => {
+    const gw = new RealtimeGateway();
+    mocks.verifyJwt.mockResolvedValue({ sub: "u_kicked" });
+    mocks.roomEntryDenial.mockResolvedValue("kicked");
+
+    const client = makeSocket({ handshake: { auth: { token: "t" }, headers: {} } });
+    await gw.handleJoinRoom(client, { roomId: "r1" });
+
+    expect(mocks.roomEntryDenial).toHaveBeenCalledWith("r1", { userId: "u_kicked", guestId: undefined });
+    expect(client.emit).toHaveBeenCalledWith("join_denied", { roomId: "r1", reason: "kicked" });
+    expect(client.join).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it("被拉黑 → reason=blacklisted；进房准入检查出错时按没被拦处理（不影响正常观众）", async () => {
+    const gw = new RealtimeGateway();
+    mocks.verifyJwt.mockResolvedValue({ sub: "u_bad" });
+    mocks.roomEntryDenial.mockResolvedValue("blacklisted");
+    const bad = makeSocket({ handshake: { auth: { token: "t" }, headers: {} } });
+    await gw.handleJoinRoom(bad, { roomId: "r1" });
+    expect(bad.emit).toHaveBeenCalledWith("join_denied", { roomId: "r1", reason: "blacklisted" });
+
+    mocks.roomEntryDenial.mockRejectedValue(new Error("redis down"));
+    const ok = makeSocket({ handshake: { auth: { token: "t" }, headers: {} } });
+    await gw.handleJoinRoom(ok, { roomId: "r1" });
+    expect(ok.join).toHaveBeenCalledWith("room:r1");
+  });
+
+  it("游客按握手 Cookie 里签发的身份认：被踢的游客也进不来", async () => {
+    const gw = new RealtimeGateway();
+    mocks.verifyJwt.mockResolvedValue(undefined);
+    mocks.guestIdOfHandshake.mockReturnValue("g_kicked");
+    mocks.roomEntryDenial.mockResolvedValue("kicked");
+    const guest = makeSocket({ handshake: { auth: {}, headers: { cookie: "viewer=g_kicked.sig" } } });
+    await gw.handleJoinRoom(guest, { roomId: "r1" });
+    expect(mocks.guestIdOfHandshake).toHaveBeenCalledWith("viewer=g_kicked.sig");
+    expect(mocks.roomEntryDenial).toHaveBeenCalledWith("r1", { userId: undefined, guestId: "g_kicked" });
+    expect(guest.join).not.toHaveBeenCalled();
+
+    // 没被拦的游客：正常进房，并把游客身份记在这条连接上
+    mocks.roomEntryDenial.mockResolvedValue(null);
+    const fine = makeSocket({ handshake: { auth: {}, headers: { cookie: "viewer=g_ok.sig" } } });
+    mocks.guestIdOfHandshake.mockReturnValue("g_ok");
+    await gw.handleJoinRoom(fine, { roomId: "r1" });
+    expect(fine.join).toHaveBeenCalledWith("room:r1");
+    expect(fine.data.guestId).toBe("g_ok");
+    // 登录用户不再去看游客身份
+    mocks.verifyJwt.mockResolvedValue({ sub: "u_vip3" });
+    mocks.getUserById.mockResolvedValue({ id: "u_vip3", name: "小明", username: "xm" });
+    mocks.buildEntryEffect.mockResolvedValue({ level: 1, levelBadge: "", effectTier: 0 });
+    const user = makeSocket({ handshake: { auth: { token: "t" }, headers: { cookie: "viewer=g_ok.sig" } } });
+    await gw.handleJoinRoom(user, { roomId: "r1" });
+    expect(user.data.guestId).toBeUndefined();
+  });
+});
+
+describe("RealtimeGateway 踢出 / 拉黑（room.kick）", () => {
+  /** 造一个带 5 个在线 socket 的网关：被踢的用户 / 同名的别人 / 被踢的游客 / 房主 / 没身份的连接 */
+  function gatewayWithSockets() {
+    const gw = new RealtimeGateway();
+    const sockets = {
+      target: { data: { userId: "u_target" }, emit: vi.fn(), leave: vi.fn() },
+      guest: { data: { guestId: "g_target" }, emit: vi.fn(), leave: vi.fn() },
+      other: { data: { userId: "u_other", guestId: "g_target" }, emit: vi.fn(), leave: vi.fn() },
+      owner: { data: { userId: "u_owner" }, emit: vi.fn(), leave: vi.fn() },
+      anon: { data: {}, emit: vi.fn(), leave: vi.fn() },
+    };
+    const room = { emit: vi.fn(), fetchSockets: async () => Object.values(sockets) };
+    (gw as unknown as { server: unknown }).server = { to: vi.fn(() => room) };
+    gw.onModuleInit();
+    const handlers = mocks.eventBusOn.mock.calls.filter((c) => c[0] === "room.kick").map((c) => c[1]);
+    return { gw, sockets, room, handlers };
+  }
+
+  it("只注册一次（不走通用房间广播，由专门的处理器发）", () => {
+    const { handlers } = gatewayWithSockets();
+    expect(handlers).toHaveLength(1);
+    expect(mocks.eventBusOn.mock.calls.map((c) => c[0])).toContain("room.entry");
+  });
+
+  it("踢出：房间里的人都能收到事件（本人的客户端据此退出），并把被踢的人的连接从房间里摘掉", async () => {
+    const { sockets, room, handlers } = gatewayWithSockets();
+    const payload = { roomId: "r1", userId: "u_target", guestId: undefined, until: 123, permanent: false };
+    handlers[0]!(payload);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(room.emit).toHaveBeenCalledWith("room.kick", payload);
+    expect(sockets.target.leave).toHaveBeenCalledWith("room:r1");
+    for (const name of ["guest", "other", "owner", "anon"]) {
+      expect(sockets[name as keyof typeof sockets].leave, name).not.toHaveBeenCalled();
+    }
+  });
+
+  it("拉黑：permanent=true；踢游客时按游客身份摘连接（别人的游客身份相同但登录了，不受影响）", async () => {
+    const { sockets, room, handlers } = gatewayWithSockets();
+    const payload = { roomId: "r1", userId: undefined, guestId: "g_target", permanent: true };
+    handlers[0]!(payload);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(room.emit).toHaveBeenCalledWith("room.kick", payload);
+    expect(sockets.guest.leave).toHaveBeenCalledWith("room:r1");
+    // 已登录的连接按账号认，不会被同名的游客身份误伤
+    for (const name of ["target", "other", "owner", "anon"]) {
+      expect(sockets[name as keyof typeof sockets].leave, name).not.toHaveBeenCalled();
+    }
+  });
+
+  it("取不到房间里的连接列表时不抛错（事件照发）", async () => {
+    const gw = new RealtimeGateway();
+    const room = { emit: vi.fn(), fetchSockets: async () => { throw new Error("adapter down"); } };
+    (gw as unknown as { server: unknown }).server = { to: () => room };
+    gw.onModuleInit();
+    const handler = mocks.eventBusOn.mock.calls.find((c) => c[0] === "room.kick")![1] as (p: unknown) => void;
+    expect(() => handler({ roomId: "r1", userId: "u_target", permanent: false })).not.toThrow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(room.emit).toHaveBeenCalledTimes(1);
   });
 });

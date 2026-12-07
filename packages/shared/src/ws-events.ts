@@ -21,6 +21,8 @@ export const WS_EVENTS = {
   PRESENCE: "presence",
   ROOM_STATUS: "room.status",
   MUTE: "mute",
+  /** 有人被踢出直播间 / 拉黑：客户端发现是自己就退出房间并提示（服务端同时掐掉播放凭据） */
+  ROOM_KICK: "room.kick",
   /** 连麦麦位变化（申请/上麦/下麦） */
   MIC_UPDATED: "mic.updated",
   /** 1v1 私密视频通话状态变化（仅双方与后台消费） */
@@ -101,6 +103,27 @@ export interface RoomStatusMessage {
   roomId: string;
   status: "idle" | "connected" | "active";
   ts: number;
+}
+
+/** 房间里有人被禁言（房管操作 / 刷屏自动禁言）：userId 或 guestId 命中自己的客户端显示禁言提示 */
+export interface RoomMuteMessage {
+  roomId: string;
+  userId?: string;
+  guestId?: string;
+  /** 禁言多少秒；0 / 缺省 = 永久 */
+  durationSec?: number;
+  /** 原因（自动禁言时带给被禁言的人看） */
+  reason?: string;
+}
+
+/** 房间里有人被踢出 / 拉黑：userId 或 guestId 命中自己的客户端退出房间 */
+export interface RoomKickMessage {
+  roomId: string;
+  userId?: string;
+  guestId?: string;
+  /** 到什么时候不能再进（ms 时间戳）；permanent = 拉黑 */
+  until?: number;
+  permanent?: boolean;
 }
 
 /** 红包事件 */

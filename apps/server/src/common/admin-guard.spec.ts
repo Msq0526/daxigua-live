@@ -37,6 +37,7 @@ import { Reflector } from "@nestjs/core";
 import { invalidateCache } from "./cache";
 import {
   AdminPerm,
+  AdminPermAny,
   AdminPermGuard,
   AuthGuard,
   OptionalAuthGuard,
@@ -179,6 +180,25 @@ describe("RequireAdminGuard（admin 路由全覆盖权限闸）", () => {
     await expect(guard.canActivate(ctxOf(reqWith("valid_admin")))).resolves.toBe(true);
   });
 
+  it("只有「房管」权限点的账号 → 403：房管只在直播间里有效（禁言 / 踢出 / 拉黑观众），进不了后台", async () => {
+    db.q1.mockImplementation(async (sql: string) => {
+      if (String(sql).includes("token_version, banned, disabled")) return sessions.u_admin;
+      if (String(sql).includes("FROM users")) return { role_id: "roommod", is_super_admin: 0 };
+      if (String(sql).includes("FROM roles")) return { permissions: JSON.stringify(["moderation.room"]) };
+      return null;
+    });
+    await expect(guard.canActivate(ctxOf(reqWith("valid_admin")))).rejects.toThrow(ForbiddenException);
+    // 「房管」再加任何一个后台权限，就又是管理员了
+    invalidateCache();
+    db.q1.mockImplementation(async (sql: string) => {
+      if (String(sql).includes("token_version, banned, disabled")) return sessions.u_admin;
+      if (String(sql).includes("FROM users")) return { role_id: "ops", is_super_admin: 0 };
+      if (String(sql).includes("FROM roles")) return { permissions: JSON.stringify(["moderation.room", "users.mute"]) };
+      return null;
+    });
+    await expect(guard.canActivate(ctxOf(reqWith("valid_admin")))).resolves.toBe(true);
+  });
+
   it("登录态已吊销的管理员 → 401（角色再高也没用）", async () => {
     jwt.verifyJwt.mockResolvedValueOnce({ sub: "u_admin", tv: 0, permissions: ["rooms.*"] });
     sessions.u_admin = { token_version: 2, banned: 0, disabled: 0 };
@@ -199,6 +219,22 @@ class AnnotatedController {
   }
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   unannotated() {
+    return undefined;
+  }
+}
+
+/** 封禁 / 全站禁言共用一个接口：两个权限键有任何一个就能调（接口里再按参数细分） */
+@AdminPermAny("users.ban", "users.mute")
+class FlagController {
+  setUserFlag() {
+    return undefined;
+  }
+}
+
+/** 直播间治理工具：房管权限点（或内容治理全权）可以调 */
+@AdminPermAny("moderation.room", "moderation.*")
+class RoomToolController {
+  tool() {
     return undefined;
   }
 }
@@ -277,6 +313,32 @@ describe("AdminPermGuard（按权限键逐路由校验）", () => {
 
   it("受限管理员：接口没标注权限键 → 默认只有超管能调（403）", async () => {
     mockAdmin(["users.*"]);
+    await expect(
+      guard.canActivate(permCtx(adminReq(), BareController.prototype.doThing, BareController)),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it("@AdminPermAny：几个权限键里有任何一个就能调（封禁 / 禁言共用一个接口）", async () => {
+    const call = () => guard.canActivate(permCtx(adminReq(), FlagController.prototype.setUserFlag, FlagController));
+    for (const perms of [["users.mute"], ["users.ban"], ["users.*"]]) {
+      mockAdmin(perms);
+      invalidateCache();
+      await expect(call(), perms.join(",")).resolves.toBe(true);
+    }
+    mockAdmin(["rooms.read"]);
+    invalidateCache();
+    await expect(call()).rejects.toThrow(ForbiddenException);
+  });
+
+  it("只有「房管」权限点的账号：只能调标注了它的接口，别的管理接口一律 403", async () => {
+    mockAdmin(["moderation.room"]);
+    invalidateCache();
+    await expect(
+      guard.canActivate(permCtx(adminReq(), RoomToolController.prototype.tool, RoomToolController)),
+    ).resolves.toBe(true);
+    await expect(
+      guard.canActivate(permCtx(adminReq(), FlagController.prototype.setUserFlag, FlagController)),
+    ).rejects.toThrow(ForbiddenException);
     await expect(
       guard.canActivate(permCtx(adminReq(), BareController.prototype.doThing, BareController)),
     ).rejects.toThrow(ForbiddenException);

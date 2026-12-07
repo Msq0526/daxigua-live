@@ -120,6 +120,16 @@ export async function revokePlaySession(sid: string | undefined): Promise<void> 
   invalidateCache(`playsess:${sid}`);
 }
 
+/**
+ * 按身份吊销某人在某房间的播放会话（被踢出 / 拉黑时用）：他手里的播放地址立刻失效，
+ * 下一个分片就会被拒。subject 是 u:<userId> 或 g:<guestId>。
+ */
+export async function revokeRoomPlaySession(subject: string, roomId: string): Promise<void> {
+  const sid = await redis().get(subjectRoomKey(subject, roomId));
+  await redis().del(subjectRoomKey(subject, roomId));
+  if (sid) await revokePlaySession(sid);
+}
+
 /* ───────── 私密通话 ───────── */
 
 /** 通话级会话：双方共用一个 sid（只允许看这路通话的 pv_<id> / pvo_<id>） */

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import MiniBars from "../../components/MiniBars";
+import { useAuth } from "../../context/AuthContext";
 import { get, post } from "../../lib/api";
+import { hasAdminPerm } from "./permission-labels";
 
 interface Revenue {
   rechargeTotal: number;
@@ -141,6 +143,10 @@ export default function AdminOverview() {
   const [giftStats, setGiftStats] = useState<GiftStat[]>([]);
   const [pubCfg, setPubCfg] = useState<PublicConfigView | null>(null);
   const [flagBusy, setFlagBusy] = useState<string | null>(null);
+  // 封禁 / 禁言是两个权限点：没有对应权限的不显示按钮（服务端同样会拒）
+  const { user: me } = useAuth();
+  const canBan = hasAdminPerm(me?.permissions, "users.ban");
+  const canMute = canBan || hasAdminPerm(me?.permissions, "users.mute");
 
   const load = useCallback(() => {
     get<Stats>("/admin/stats")
@@ -468,22 +474,28 @@ export default function AdminOverview() {
                   {!u.banned && !u.muted && <span className="badge badge-ok">正常</span>}
                 </td>
                 <td>
-                  <div className="flex" style={{ gap: 6 }}>
-                    <button
-                      className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
-                      disabled={flagBusy === `${u.id}:banned`}
-                      onClick={() => flag(u.id, "banned", !u.banned)}
-                    >
-                      {u.banned ? "解封" : "封禁"}
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      disabled={flagBusy === `${u.id}:muted`}
-                      onClick={() => flag(u.id, "muted", !u.muted)}
-                    >
-                      {u.muted ? "解除禁言" : "禁言"}
-                    </button>
-                  </div>
+                  {(canBan || canMute) && (
+                    <div className="flex" style={{ gap: 6 }}>
+                      {canBan && (
+                        <button
+                          className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
+                          disabled={flagBusy === `${u.id}:banned`}
+                          onClick={() => flag(u.id, "banned", !u.banned)}
+                        >
+                          {u.banned ? "解封" : "封禁"}
+                        </button>
+                      )}
+                      {canMute && (
+                        <button
+                          className="btn btn-sm"
+                          disabled={flagBusy === `${u.id}:muted`}
+                          onClick={() => flag(u.id, "muted", !u.muted)}
+                        >
+                          {u.muted ? "解除禁言" : "禁言"}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </td>
               </tr>
             ))}

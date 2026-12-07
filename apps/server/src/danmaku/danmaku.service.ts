@@ -1,10 +1,11 @@
 import { Injectable } from "@nestjs/common";
 import { randomInt } from "crypto";
-import { ErrorCode, Keys, type DanmakuMessage } from "@starlive/shared";
+import { ErrorCode, Keys, maskSensitive, type DanmakuMessage } from "@starlive/shared";
 import { cached } from "../common/cache";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
-import { redis } from "../common/redis";
+import { pushModerationLog, setRoomMute } from "../common/room-mute";
+import { redis, redisPipeline } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
 import { runtimeConfig } from "../common/runtime-config";
@@ -16,12 +17,47 @@ const RATE_MAX = 8;
 const WINDOW_MS = 10 * 60 * 1000;
 const MAX_KEEP = 150;
 
+/**
+ * 刷屏 / 违禁自动禁言（用户拍板，只在能发弹幕的直播间生效）：
+ *   10 分钟内发言超过 60 条，或 1 分钟内超过 25 条，或 10 分钟内命中违禁词 5 次 → 本房间禁言；
+ * 第一次 10 分钟，再犯翻倍（最长 12 小时）；24 小时内没再犯就从头算。
+ */
+export const SPAM_LIMITS = { per10m: 60, per1m: 25, hits10m: 5 } as const;
+const AUTO_MUTE_BASE_SEC = 600;
+const AUTO_MUTE_MAX_SEC = 12 * 3600;
+const STRIKE_TTL_SEC = 24 * 3600;
+
+/** 三个计数一次往返：10 分钟条数、1 分钟条数、10 分钟命中违禁词次数（最后那个只在 ARGV 是 1 时才加） */
+const SPAM_SCRIPT =
+  "local a = redis.call('INCR', KEYS[1]) if a == 1 then redis.call('EXPIRE', KEYS[1], 600) end " +
+  "local b = redis.call('INCR', KEYS[2]) if b == 1 then redis.call('EXPIRE', KEYS[2], 60) end " +
+  "local h = tonumber(redis.call('GET', KEYS[3]) or '0') " +
+  "if ARGV[1] == '1' then h = redis.call('INCR', KEYS[3]) if h == 1 then redis.call('EXPIRE', KEYS[3], 600) end end " +
+  "return {a, b, h}";
+
 const COLORS = ["#ff6b6b", "#ffa94d", "#ffd43b", "#69db7c", "#4dabf7", "#9775fa", "#f783ac", "#38d9a9"];
 
 function pickColor(seed: string): string {
   let h = 0;
   for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
   return COLORS[h % COLORS.length];
+}
+
+/** 自动禁言时长（秒）：第 1 次 10 分钟，之后每次翻倍，最长 12 小时 */
+export function autoMuteDurationSec(strikes: number): number {
+  const n = Math.max(1, Math.trunc(strikes) || 1);
+  return Math.min(AUTO_MUTE_MAX_SEC, AUTO_MUTE_BASE_SEC * 2 ** (n - 1));
+}
+
+/** 发言次数有没有踩到刷屏线；踩到了返回原因 */
+export function spamReason(
+  counts: { per10m: number; per1m: number; hits10m: number },
+  limits = SPAM_LIMITS,
+): string | null {
+  if (counts.per10m > limits.per10m) return `10 分钟内发言超过 ${limits.per10m} 条`;
+  if (counts.per1m > limits.per1m) return `1 分钟内发言超过 ${limits.per1m} 条`;
+  if (counts.hits10m >= limits.hits10m) return `10 分钟内 ${limits.hits10m} 次发送违禁内容`;
+  return null;
 }
 
 @Injectable()
@@ -63,14 +99,16 @@ export class DanmakuService {
     if (globalMute === "true") throw new BizException(ErrorCode.MUTED, "全站禁言中");
     if (user?.banned === "true") throw new BizException(ErrorCode.BANNED, "账号已被封禁", 403);
     if (user?.muted === "true") throw new BizException(ErrorCode.MUTED, "你已被禁言");
-    if (roomMuted) throw new BizException(ErrorCode.ROOM_MUTED, "你已被房间禁言");
+    if (roomMuted) throw new BizException(ErrorCode.ROOM_MUTED, await this.mutedMessage(input.roomId, identity));
     if (!rateOk) throw new BizException(ErrorCode.RATE_LIMITED, "发送太频繁，请稍后再试");
 
-    const lower = content.toLowerCase();
-    for (const w of words) {
-      if (w && lower.includes(w.toLowerCase())) {
-        throw new BizException(ErrorCode.SENSITIVE_WORD, "内容包含敏感词");
-      }
+    // 敏感词：命中的部分换成 ***，消息照发（不再整条拒绝）
+    const masked = maskSensitive(content, words);
+    const counts = await this.countSpam(input.roomId, identity, masked.hits > 0);
+    const reason = spamReason(counts);
+    if (reason) {
+      const durationSec = await this.autoMute(input, identity, user ? user.name || user.username : input.name, reason);
+      throw new BizException(ErrorCode.ROOM_MUTED, `${reason}，已被禁言 ${Math.round(durationSec / 60)} 分钟`);
     }
 
     const msg: DanmakuMessage = {
@@ -82,13 +120,12 @@ export class DanmakuService {
       name: user ? user.name || user.username : input.name || "游客",
       avatar: user ? user.avatarUrl : input.avatar,
       color: pickColor(identity),
-      content,
+      content: masked.text,
       ts: Date.now(),
     };
 
     // 写入 + 截断 + 更新时间戳合并为一次 pipeline 往返
     // （zremrangebyrank 负 rank 无条件保留最新 MAX_KEEP 条，无需先 zcard）
-    const { redisPipeline } = await import("../common/redis");
     await redisPipeline((p) => {
       p.zadd(Keys.danmakuZset(input.roomId), msg.ts, JSON.stringify(msg));
       p.zremrangebyrank(Keys.danmakuZset(input.roomId), 0, -(MAX_KEEP + 1));
@@ -97,6 +134,66 @@ export class DanmakuService {
 
     publishEvent(EVT.DANMAKU, msg);
     return msg;
+  }
+
+  /** 被房间禁言时给出还剩多久（定时禁言）；永久 / 本场的只说被禁言了 */
+  private async mutedMessage(roomId: string, identity: string): Promise<string> {
+    const left = await redis().ttl(Keys.roomMuted(roomId, identity)).catch(() => -2);
+    if (left > 0) {
+      const min = Math.max(1, Math.ceil(left / 60));
+      const h = Math.floor(min / 60);
+      const m = min % 60;
+      const leftText = h ? `${h} 小时${m ? ` ${m} 分钟` : ""}` : `${m} 分钟`;
+      return `你已被房间禁言，${leftText}后恢复`;
+    }
+    return "你已被房间禁言";
+  }
+
+  private async countSpam(
+    roomId: string,
+    identity: string,
+    hasHit: boolean,
+  ): Promise<{ per10m: number; per1m: number; hits10m: number }> {
+    const res = (await redis().eval(
+      SPAM_SCRIPT,
+      3,
+      Keys.roomSpam10m(roomId, identity),
+      Keys.roomSpam1m(roomId, identity),
+      Keys.roomSpamHits(roomId, identity),
+      hasHit ? "1" : "0",
+    )) as number[];
+    const [a, b, h] = Array.isArray(res) ? res : [0, 0, 0];
+    return { per10m: Number(a) || 0, per1m: Number(b) || 0, hits10m: Number(h) || 0 };
+  }
+
+  /** 自动禁言：写禁言、记治理日志、通知本人；返回禁言了多少秒 */
+  private async autoMute(
+    input: { roomId: string; userId?: string; guestId?: string },
+    identity: string,
+    name: string,
+    reason: string,
+  ): Promise<number> {
+    const r = redis();
+    const strikeKey = Keys.roomAutoMuteCount(input.roomId, identity);
+    const strikes = await r.incr(strikeKey).catch(() => 1);
+    if (Number(strikes) === 1) await r.expire(strikeKey, STRIKE_TTL_SEC).catch(() => undefined);
+    const durationSec = autoMuteDurationSec(Number(strikes));
+    // 重新开始计：禁言结束以后不算旧账
+    await Promise.all([
+      r.del(Keys.roomSpam10m(input.roomId, identity)).catch(() => undefined),
+      r.del(Keys.roomSpam1m(input.roomId, identity)).catch(() => undefined),
+      r.del(Keys.roomSpamHits(input.roomId, identity)).catch(() => undefined),
+      setRoomMute(input.roomId, identity, durationSec),
+      pushModerationLog(input.roomId, "system", "auto_mute", { identity, name, durationSec, reason }),
+    ]);
+    publishEvent(EVT.MUTE, {
+      roomId: input.roomId,
+      userId: input.userId,
+      guestId: input.guestId,
+      durationSec,
+      reason,
+    });
+    return durationSec;
   }
 
   async list(roomId: string, since?: number): Promise<DanmakuMessage[]> {

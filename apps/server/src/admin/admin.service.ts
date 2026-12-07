@@ -30,6 +30,9 @@ import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
 import { WalletService } from "../wallet/wallet.service";
 
+/** 敏感词条数上限：每条弹幕都要过一遍全部词条，太多了会拖慢发言 */
+const MAX_SENSITIVE_WORDS = 2000;
+
 @Injectable()
 export class AdminService {
   constructor(
@@ -955,11 +958,20 @@ export class AdminService {
     return redis().smembers(Keys.adminSensitiveWords);
   }
 
+  /**
+   * 添加敏感词：关键字，或者 /正则/i。
+   * 先校验（正则要能编译、不能有量词套量词、实际试跑不能超时），不合法的直接拒绝并说明原因。
+   */
   async addSensitiveWord(word: string, adminId: string) {
-    if (!word) return { ok: true };
-    await redis().sadd(Keys.adminSensitiveWords, word);
+    const { validateSensitiveWord } = await import("../common/sensitive-words");
+    const check = await validateSensitiveWord(word);
+    if (!check.ok) throw new BizException(ErrorCode.INVALID_AMOUNT, check.error);
+    if ((await redis().scard(Keys.adminSensitiveWords)) >= MAX_SENSITIVE_WORDS) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, `敏感词最多 ${MAX_SENSITIVE_WORDS} 条`);
+    }
+    await redis().sadd(Keys.adminSensitiveWords, check.word);
     invalidateCache("sensitive_words");
-    await writeAdminAuditLog("sensitive_word_add", adminId, { word });
+    await writeAdminAuditLog("sensitive_word_add", adminId, { word: check.word });
     return { ok: true };
   }
 

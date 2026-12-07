@@ -13,6 +13,10 @@ export const ErrorCode = {
   ROOM_BANNED: 1002,
   MUTED: 1003,
   ROOM_MUTED: 1004,
+  /** 被房主 / 房管踢出本房间（一段时间内不能再进） */
+  ROOM_KICKED: 1005,
+  /** 被房主 / 房管拉黑（不能再进这个房间） */
+  ROOM_BLACKLISTED: 1006,
 
   INSUFFICIENT_BALANCE: 2001,
   INVALID_AMOUNT: 2002,

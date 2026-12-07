@@ -5,7 +5,8 @@ import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
 import { get, post } from "../../lib/api";
 import { downloadCsv } from "../../lib/csv";
 import { batchResultText, useSelection, type BatchResult } from "../../lib/use-selection";
-import { ROLE_LABELS, permissionLabel, roleLabel } from "./permission-labels";
+import { useAuth } from "../../context/AuthContext";
+import { ROLE_LABELS, hasAdminPerm, permissionLabel, roleLabel } from "./permission-labels";
 
 const PAGE_SIZE = 20;
 
@@ -227,6 +228,10 @@ export default function AdminUsers() {
   const [roleNames, setRoleNames] = useState<Record<string, string>>({});
   const [userPerms, setUserPerms] = useState<Record<string, string[]>>({});
   const { selected, toggle, toggleAll, clear, allChecked } = useSelection();
+  // 封禁 / 禁言是两个权限点：没有对应权限的不显示按钮（服务端同样会拒）。有封禁权限的默认也能禁言
+  const { user: me } = useAuth();
+  const canBan = hasAdminPerm(me?.permissions, "users.ban");
+  const canMute = canBan || hasAdminPerm(me?.permissions, "users.mute");
 
   /** 权限列数据：逐账号 GET /admin/user-perms?userId= 拿账号级后台权限（超管恒有全部，跳过） */
   const loadPerms = (users: AdminUser[]) => {
@@ -364,18 +369,26 @@ export default function AdminUsers() {
       {selected.size > 0 && (
         <div className="batch-bar">
           <span>已选 {selected.size} 项</span>
-          <button className="btn btn-sm btn-danger" onClick={() => batchFlag("banned", true, "封禁")}>
-            批量封禁
-          </button>
-          <button className="btn btn-sm" onClick={() => batchFlag("banned", false, "解封")}>
-            批量解封
-          </button>
-          <button className="btn btn-sm" onClick={() => batchFlag("muted", true, "禁言")}>
-            批量禁言
-          </button>
-          <button className="btn btn-sm" onClick={() => batchFlag("muted", false, "解除禁言")}>
-            批量解禁
-          </button>
+          {canBan && (
+            <>
+              <button className="btn btn-sm btn-danger" onClick={() => batchFlag("banned", true, "封禁")}>
+                批量封禁
+              </button>
+              <button className="btn btn-sm" onClick={() => batchFlag("banned", false, "解封")}>
+                批量解封
+              </button>
+            </>
+          )}
+          {canMute && (
+            <>
+              <button className="btn btn-sm" onClick={() => batchFlag("muted", true, "禁言")}>
+                批量禁言
+              </button>
+              <button className="btn btn-sm" onClick={() => batchFlag("muted", false, "解除禁言")}>
+                批量解禁
+              </button>
+            </>
+          )}
           <button className="btn btn-sm btn-ghost" onClick={clear}>
             取消选择
           </button>
@@ -500,15 +513,19 @@ export default function AdminUsers() {
                     </button>
                   ) : (
                     <>
-                      <button
-                        className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
-                        onClick={() => flag(u.id, "banned", !u.banned)}
-                      >
-                        {u.banned ? "解封" : "封禁"}
-                      </button>
-                      <button className="btn btn-sm" onClick={() => flag(u.id, "muted", !u.muted)}>
-                        {u.muted ? "解除禁言" : "禁言"}
-                      </button>
+                      {canBan && (
+                        <button
+                          className={`btn btn-sm ${u.banned ? "" : "btn-danger"}`}
+                          onClick={() => flag(u.id, "banned", !u.banned)}
+                        >
+                          {u.banned ? "解封" : "封禁"}
+                        </button>
+                      )}
+                      {canMute && (
+                        <button className="btn btn-sm" onClick={() => flag(u.id, "muted", !u.muted)}>
+                          {u.muted ? "解除禁言" : "禁言"}
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -517,7 +534,11 @@ export default function AdminUsers() {
                     ? u.disabled
                       ? "管理员账号已禁用，无法登录；点「启用」恢复"
                       : "管理员账号不可封禁/禁言，可用「禁用」整体停用"
-                    : "直播平台只封不删，账号封禁后不可登录，但数据保留"}
+                    : canBan
+                      ? "直播平台只封不删，账号封禁后不可登录，但数据保留"
+                      : canMute
+                        ? "禁言后不能发弹幕，随时可以解除；不影响观看和充值"
+                        : "没有封禁 / 禁言的权限"}
                 </div>
               </td>
             </tr>

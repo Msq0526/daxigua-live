@@ -48,7 +48,7 @@ export default function ChatPanel({
   onSend: (content: string) => void;
   /** 仅观看房：隐藏输入区（服务端也会拒绝，这里只是体验层） */
   readOnly?: boolean;
-  /** 房主/房管：在消息上展示禁言按钮 */
+  /** 房主/房管：在消息上展示「管理」按钮（禁言 / 踢出 / 拉黑） */
   canModerate?: boolean;
   onMute?: (m: DanmakuMessage) => void;
   /** 我被禁言到（ms 时间戳；Infinity = 永久；0 = 未禁言） */
@@ -106,11 +106,11 @@ export default function ChatPanel({
             {canModerate && onMute && (m.userId || m.guestId) && (
               <button
                 className="chat-mute-btn"
-                title={`禁言 ${m.name}`}
-                aria-label={`禁言 ${m.name}`}
+                title={`管理 ${m.name}（禁言 / 踢出 / 拉黑）`}
+                aria-label={`管理 ${m.name}`}
                 onClick={() => onMute(m)}
               >
-                🔇
+                🛡️
               </button>
             )}
           </div>

@@ -60,6 +60,8 @@ interface RoomData {
   pricePerMinCoins?: number;
   /** 内容源观看房：仅观看（隐藏弹幕输入/礼物/连麦入口） */
   roomType?: "normal" | "redirect";
+  /** 服务端判定：我在这个房间里能不能管观众（房主 / 房管 / 有内容治理权限的管理员 / 持有「房管」权限点的账号） */
+  canModerate?: boolean;
 }
 
 /** /system/config 的 VIP 相关可选字段（camelCase） */
@@ -109,6 +111,9 @@ export default function Room() {
   const [moderatorIds, setModeratorIds] = useState<string[]>([]);
   const [muteTarget, setMuteTarget] = useState<DanmakuMessage | null>(null);
   const [mutedUntil, setMutedUntil] = useState(0);
+  const [modBusy, setModBusy] = useState(false);
+  /** 我被踢出 / 拉黑：服务端已经断流，这里换成提示页并送回广场 */
+  const [kickedOut, setKickedOut] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
   const [resetMsg, setResetMsg] = useState("");
   const [danmakuOn, setDanmakuOn] = useState(true);
@@ -170,7 +175,8 @@ export default function Room() {
       onBuyVip={() => setVipOpen(true)}
     />
   );
-  const canModerate = isOwner || (!!user && moderatorIds.includes(user.id));
+  const canModerate =
+    room?.canModerate === true || isOwner || (!!user && moderatorIds.includes(user.id));
   /** 内容源观看房：仅观看，隐藏连麦 / 私密通话入口（礼物、红包、抽奖照常） */
   const viewOnly = room?.roomType === "redirect";
 
@@ -272,8 +278,12 @@ export default function Room() {
           getSocket().emit("join_room", { roomId, password: pwd });
         }
       } catch (e) {
-        if ((e as ApiError).code === 3001) {
+        const err = e as ApiError;
+        if (err.code === 3001) {
           setNeedPassword(true);
+        } else if (err.code === 1005 || err.code === 1006) {
+          // 被踢出（时限内）/ 被拉黑：进不来，换成提示页
+          setKickedOut(err.message || "你已被请出这个直播间");
         } else {
           setError((e as Error).message);
         }
@@ -352,6 +362,16 @@ export default function Room() {
           }
           heartbeatPausedRef.current = true;
           setPaywall(reason);
+          return;
+        }
+        if (res.status === 403) {
+          // 被踢出 / 拉黑：服务端拒绝续期（WS 事件没收到时的兜底，播放凭据随之失效）
+          try {
+            const b = (await res.json()) as { code?: number; message?: string };
+            if (b?.code === 1005 || b?.code === 1006) setKickedOut(b.message || "你已被请出这个直播间");
+          } catch {
+            /* body 非 JSON 时忽略 */
+          }
           return;
         }
         if (!res.ok) return;
@@ -531,13 +551,32 @@ export default function Room() {
           : prev,
       );
     };
-    // 被禁言反馈：命中当前身份时禁用聊天输入并倒计时
-    const onMute = (p: { userId?: string; guestId?: string; durationSec?: number }) => {
+    // 被禁言反馈：命中当前身份时禁用聊天输入并倒计时（刷屏自动禁言会带原因）
+    const onMute = (p: { userId?: string; guestId?: string; durationSec?: number; reason?: string }) => {
       const me = user?.id;
       const guest = getGuestId();
       if ((p.userId && p.userId === me) || (p.guestId && p.guestId === guest)) {
         setMutedUntil(p.durationSec && p.durationSec > 0 ? Date.now() + p.durationSec * 1000 : Infinity);
+        if (p.reason) {
+          setError(`🔇 ${p.reason}，已被禁言`);
+          setTimeout(() => setError(""), 6000);
+        }
       }
+    };
+    // 被踢出 / 拉黑：服务端已经断流、不再让进，这里直接退出房间
+    const onKick = (p: { userId?: string; guestId?: string; permanent?: boolean }) => {
+      const me = user?.id;
+      const guest = getGuestId();
+      if ((p.userId && p.userId === me) || (p.guestId && p.guestId === guest)) {
+        socket.emit("leave_room", { roomId });
+        setKickedOut(p.permanent ? "你已被房主拉黑，无法再进入这个直播间" : "你已被踢出直播间，10 分钟后才能再进");
+      }
+    };
+    // 重新加入房间被拒（还在被踢的时限内 / 已被拉黑）：换成提示页
+    const onJoinDenied = (d: { roomId?: string; reason?: string }) => {
+      if (d?.roomId !== roomId) return;
+      if (d.reason === "kicked") setKickedOut("你已被踢出直播间，10 分钟后才能再进");
+      else if (d.reason === "blacklisted") setKickedOut("你已被房主拉黑，无法再进入这个直播间");
     };
 
     socket.on("danmaku", onDanmaku);
@@ -575,6 +614,8 @@ export default function Room() {
     socket.on("lottery.joined", onLotteryEvent);
     socket.on("lottery.drawn", onLotteryDrawn);
     socket.on("mute", onMute);
+    socket.on("room.kick", onKick);
+    socket.on("join_denied", onJoinDenied);
 
     // presence 心跳：观众计数/在线列表依赖，保留原逻辑
     const heartbeat = setInterval(() => {
@@ -601,6 +642,8 @@ export default function Room() {
       socket.off("lottery.joined", onLotteryEvent);
       socket.off("lottery.drawn", onLotteryDrawn);
       socket.off("mute", onMute);
+      socket.off("room.kick", onKick);
+      socket.off("join_denied", onJoinDenied);
       clearInterval(heartbeat);
       clearInterval(watchTimer);
     };
@@ -783,23 +826,33 @@ export default function Room() {
     }
   };
 
-  // 房管禁言：从聊天消息发起，选择时长后提交
-  const onMuteUser = async (durationSec: number) => {
-    if (!muteTarget) return;
+  // 房管操作：从聊天消息发起——禁言（10 分钟 / 1 小时 / 本场 / 永久）、踢出、拉黑
+  const moderate = async (
+    path: "room-user-mute" | "room-user-kick" | "room-user-blacklist",
+    body: Record<string, unknown>,
+    doneMsg: string,
+  ) => {
+    if (!muteTarget || modBusy) return;
+    setModBusy(true);
     try {
-      await post("/room-user-mute", {
-        roomId,
-        userId: muteTarget.userId,
-        guestId: muteTarget.guestId,
-        name: muteTarget.name,
-        durationSec: durationSec > 0 ? durationSec : undefined,
-      });
+      await post(`/${path}`, { roomId, userId: muteTarget.userId, guestId: muteTarget.guestId, ...body });
       setMuteTarget(null);
+      setError(`✅ ${doneMsg}`);
+      setTimeout(() => setError(""), 3000);
     } catch (e) {
       setError((e as Error).message);
-      setTimeout(() => setError(""), 3000);
+      setTimeout(() => setError(""), 4000);
+    } finally {
+      setModBusy(false);
     }
   };
+  /** 禁言时长（秒）：10 分钟 / 1 小时 / 本场（-1，下播自动解除）/ 永久（0） */
+  const MUTE_CHOICES: Array<[label: string, sec: number]> = [
+    ["10 分钟", 600],
+    ["1 小时", 3600],
+    ["本场", -1],
+    ["永久", 0],
+  ];
 
   const onCreateLottery = useCallback(
     async (title: string, winnerCount: number, durationSec: number) => {
@@ -827,6 +880,24 @@ export default function Room() {
     }
     setDockPanel((cur) => (cur === key ? null : key));
   }, []);
+
+  // 被踢出 / 拉黑：播放凭据已被服务端吊销，留在这一页也看不了，换成提示页
+  if (kickedOut) {
+    return (
+      <div className="container">
+        <div className="auth-wrap" style={{ maxWidth: 380 }}>
+          <div className="auth-head">
+            <span className="auth-mark">🚪</span>
+            <h2>无法观看</h2>
+            <p>{kickedOut}</p>
+          </div>
+          <button className="btn btn-primary" style={{ width: "100%" }} onClick={() => navigate("/live-list", { replace: true })}>
+            返回直播广场
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (needPassword) {
     return (
@@ -1329,7 +1400,7 @@ export default function Room() {
             readOnly={viewOnly}
             canModerate={canModerate}
             onMute={(m) => {
-              // 不能禁言自己与房主
+              // 不能管自己与房主（服务端同样会拒）
               if (m.userId === user?.id || m.userId === room.ownerId) return;
               setMuteTarget(m);
             }}
@@ -1436,6 +1507,7 @@ export default function Room() {
         <RoomModPanel
           roomId={roomId}
           isOwner={isOwner}
+          canManage={canModerate}
           ownerId={room.ownerId}
           onlineUsers={onlineUsers}
           onClose={() => {
@@ -1446,23 +1518,44 @@ export default function Room() {
       )}
 
       {muteTarget && (
-        <Modal title={`禁言 ${muteTarget.name}`} onClose={() => setMuteTarget(null)}>
-          <p className="muted small" style={{ margin: "0 0 12px" }}>
-            禁言后该用户将无法在本房间发送弹幕
+        <Modal title={`管理 ${muteTarget.name}`} onClose={() => setMuteTarget(null)}>
+          <p className="muted small" style={{ margin: "0 0 8px" }}>
+            禁言后对方不能在本房间发弹幕（只影响这个房间）
           </p>
           <div className="chips">
-            {(
-              [
-                ["10 分钟", 600],
-                ["1 小时", 3600],
-                ["24 小时", 86400],
-                ["永久", 0],
-              ] as const
-            ).map(([label, sec]) => (
-              <button key={label} type="button" className="chip" onClick={() => onMuteUser(sec)}>
-                {label}
+            {MUTE_CHOICES.map(([label, sec]) => (
+              <button
+                key={label}
+                type="button"
+                className="chip"
+                disabled={modBusy}
+                onClick={() => void moderate("room-user-mute", { durationSec: sec }, `已禁言 ${muteTarget.name}（${label}）`)}
+              >
+                禁言 {label}
               </button>
             ))}
+          </div>
+          <div className="flex" style={{ gap: 8, marginTop: 14 }}>
+            <button
+              className="btn"
+              disabled={modBusy}
+              onClick={() =>
+                void moderate("room-user-kick", {}, `已把 ${muteTarget.name} 踢出直播间（10 分钟内不能再进）`)
+              }
+            >
+              踢出直播间
+            </button>
+            <button
+              className="btn btn-danger"
+              disabled={modBusy}
+              onClick={() => {
+                if (window.confirm(`拉黑 ${muteTarget.name}？对方将永远不能进入这个直播间。`)) {
+                  void moderate("room-user-blacklist", {}, `已拉黑 ${muteTarget.name}`);
+                }
+              }}
+            >
+              拉黑
+            </button>
           </div>
         </Modal>
       )}

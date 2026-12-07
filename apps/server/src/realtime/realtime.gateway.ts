@@ -12,6 +12,7 @@ import { Server, Socket } from "socket.io";
 import { config } from "../config/config";
 import { EVT, eventBus, INTERNAL_EVENTS, publishEvent } from "../common/event-bus";
 import { verifySessionToken } from "../common/guards";
+import { guestIdOfHandshake } from "../common/guest-identity";
 import { buildEntryEffect } from "../common/level-store";
 import { getRoom } from "../common/room-store";
 import { getUserById } from "../common/user-store";
@@ -20,6 +21,7 @@ import {
   type JoinRoomPayload,
   type PrivateCallMessage,
   type RoomEntryMessage,
+  type RoomKickMessage,
 } from "@starlive/shared";
 
 function roomKey(roomId: string): string {
@@ -70,14 +72,23 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   onModuleInit(): void {
     // 订阅业务事件总线 → 广播到对应房间（事件名与 EVT 一致）
     for (const eventName of Object.values(EVT)) {
-      // PV_UPDATED 绝不走房间广播（见下方定向投递）；SYSTEM_RELOAD 是全站广播
-      if (eventName === EVT.SYSTEM_RELOAD || eventName === EVT.PV_UPDATED) continue;
+      // PV_UPDATED 绝不走房间广播（见下方定向投递）；SYSTEM_RELOAD 是全站广播；ROOM_KICK 另有处理
+      if (eventName === EVT.SYSTEM_RELOAD || eventName === EVT.PV_UPDATED || eventName === EVT.ROOM_KICK) {
+        continue;
+      }
       eventBus.on(eventName, (payload: { roomId?: string }) => {
         if (payload?.roomId) {
           this.emitToRoom(payload.roomId, eventName, payload);
         }
       });
     }
+    // 踢出 / 拉黑：先把事件告诉房间里的人（本人的客户端收到后自己退出），
+    // 再把这个人的连接从房间里摘掉——他不退的话，之后也就收不到这个房间的弹幕了
+    eventBus.on(EVT.ROOM_KICK, (payload: RoomKickMessage) => {
+      if (!payload?.roomId) return;
+      this.emitToRoom(payload.roomId, EVT.ROOM_KICK, payload);
+      if (payload.userId || payload.guestId) void this.removeUserFromRoom(payload.roomId, payload);
+    });
     // 1v1 私密通话事件：只投递给通话双方（发起者 + 房主）的 socket。
     // 载荷含 callId，而 callId 可直接拼出通话流地址（/hls/pv_<callId>/… 且流地址不鉴权）——
     // 广播给全房间等于把「私密」通话变成全房可见，违背功能的核心约定。
@@ -120,6 +131,29 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
+  /**
+   * 把某个人的连接从某个房间里摘掉（被踢出 / 拉黑后不再收到这个房间的任何事件）。
+   * 登录用户按账号认；游客按握手 Cookie 里服务端签发的游客身份认（进房时记在 client.data.guestId）。
+   */
+  private async removeUserFromRoom(
+    roomId: string,
+    target: { userId?: string; guestId?: string },
+  ): Promise<void> {
+    try {
+      const sockets = await this.server.to(roomKey(roomId)).fetchSockets();
+      for (const s of sockets) {
+        const d = s.data as { userId?: string; guestId?: string } | undefined;
+        // 登录用户按账号认；游客按游客身份认（已登录的连接即使带着同一个游客 Cookie 也不算）
+        const hit = target.userId
+          ? d?.userId === target.userId
+          : !!target.guestId && !d?.userId && d?.guestId === target.guestId;
+        if (hit) s.leave(roomKey(roomId));
+      }
+    } catch {
+      /* 取不到就算了：他的 HTTP 进房 / 心跳都会被拒，再进房时 join 还会再查一遍 */
+    }
+  }
+
   @SubscribeMessage(WS_EVENTS.JOIN_ROOM)
   async handleJoinRoom(
     @ConnectedSocket() client: Socket,
@@ -131,6 +165,17 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       return;
     }
     const userId = await resolveUserId(client);
+    // 游客按握手 Cookie 里服务端签发的身份认（清本地存储换不了）
+    const guestId = userId ? undefined : guestIdOfHandshake(client.handshake.headers.cookie);
+    // 被房主 / 房管踢出（时限内）、拉黑的人不能再加入这个房间
+    if (userId || guestId) {
+      const { roomEntryDenial } = await import("../common/room-authority");
+      const denied = await roomEntryDenial(payload.roomId, { userId, guestId }).catch(() => null);
+      if (denied) {
+        client.emit("join_denied", { roomId: payload.roomId, reason: denied });
+        return;
+      }
+    }
     // 维护门禁（H4）：维护开启时普通用户禁止进房，超管放行巡查
     const { assertNotMaintenanceForUser } = await import("../common/maintenance");
     try {
@@ -165,8 +210,10 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
     client.join(roomKey(payload.roomId));
     client.data.roomId = payload.roomId;
-    // 记录 socket 归属用户：私密通话等「仅当事人可见」的事件按此定向投递
+    // 记录 socket 归属用户：私密通话等「仅当事人可见」的事件按此定向投递；
+    // 游客身份记下来，是为了被踢出 / 拉黑时能把他的连接也从房间里摘掉
     client.data.userId = userId;
+    client.data.guestId = guestId;
 
     // 进场提示广播：登录用户携带等级/进场特效档位（admin 恒 VIP10 最高档）
     if (userId) {

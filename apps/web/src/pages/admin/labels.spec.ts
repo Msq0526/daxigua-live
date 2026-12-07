@@ -124,6 +124,13 @@ describe("permission-labels", () => {
     expect(permissionLabel("rooms.ban")).toBe("直播间管理");
     expect(permissionLabel("content.upload")).toBe("内容管理 › 上传视频 / 视频库");
     expect(permissionLabel("users.invite")).toBe("用户管理 › 邀请码（新建 / 改备注 / 停用）");
+    // 「禁言用户」从「封禁用户」里分出来了；「房管」是只在直播间里有效的权限点
+    expect(permissionLabel("users.ban")).toBe("用户管理 › 封禁用户（同时可以禁言）");
+    expect(permissionLabel("users.mute")).toBe("用户管理 › 全站禁言用户");
+    expect(permissionLabel("moderation.room")).toContain("房管");
+    expect(permissionLabel("moderation.room")).toContain("进不了管理后台");
+    expect(hasAdminPerm(["users.*"], "users.mute")).toBe(true);
+    expect(hasAdminPerm(["moderation.*"], "moderation.room")).toBe(true);
     expect(hasAdminPerm(["users.*"], "users.invite")).toBe(true);
     expect(hasAdminPerm(["content.*"], "content.upload")).toBe(true);
     expect(hasAdminPerm(["content.import"], "content.upload")).toBe(false);

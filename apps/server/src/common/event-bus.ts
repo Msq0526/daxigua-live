@@ -9,6 +9,8 @@ import type {
   RedpacketClaimedMessage,
   RedpacketMessage,
   RoomEntryMessage,
+  RoomKickMessage,
+  RoomMuteMessage,
   RoomStatusMessage,
 } from "@starlive/shared";
 import { WS_EVENTS } from "@starlive/shared";
@@ -25,6 +27,7 @@ export const EVT = {
   LOTTERY_JOINED: WS_EVENTS.LOTTERY_JOINED,
   LOTTERY_DRAWN: WS_EVENTS.LOTTERY_DRAWN,
   MUTE: WS_EVENTS.MUTE,
+  ROOM_KICK: WS_EVENTS.ROOM_KICK,
   MIC_UPDATED: WS_EVENTS.MIC_UPDATED,
   PV_UPDATED: WS_EVENTS.PV_UPDATED,
   PV_BUSY: WS_EVENTS.PV_BUSY,
@@ -42,7 +45,8 @@ export interface EventPayloads {
   [EVT.LOTTERY_STARTED]: LotteryMessage;
   [EVT.LOTTERY_JOINED]: LotteryMessage;
   [EVT.LOTTERY_DRAWN]: LotteryDrawnMessage;
-  [EVT.MUTE]: { roomId: string; userId?: string; guestId?: string; durationSec?: number };
+  [EVT.MUTE]: RoomMuteMessage;
+  [EVT.ROOM_KICK]: RoomKickMessage;
   [EVT.MIC_UPDATED]: MicSeatMessage;
   [EVT.PV_UPDATED]: import("@starlive/shared").PrivateCallMessage;
   [EVT.PV_BUSY]: import("@starlive/shared").PrivateCallBusyMessage;

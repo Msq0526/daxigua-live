@@ -101,9 +101,10 @@ export class RequireAdminGuard implements CanActivate {
     const payload = await verifySessionToken(token);
     if (!payload) throw new UnauthorizedException("invalid_token");
 
-    const { resolveAdmin } = await import("./admin");
+    // 只有「房管」权限的账号不算管理员：后台一律不开放（hasAdminAccess 里排除）
+    const { hasAdminAccess, resolveAdmin } = await import("./admin");
     const admin = await resolveAdmin(payload.sub);
-    if (!admin.isSuperAdmin && admin.permissions.length === 0) {
+    if (!hasAdminAccess(admin)) {
       throw new ForbiddenException("no_permission");
     }
     req.user = payload;
@@ -141,6 +142,14 @@ export const AdminPerm = (perm: string): MethodDecorator & ClassDecorator =>
   SetMetadata(ADMIN_PERM_KEY, perm);
 
 /**
+ * 标注「这几个权限键有任何一个就能调」。用于同一个接口按参数不同要不同权限的情况
+ * （比如 user-flag：禁言要 users.mute 或 users.ban，封禁要 users.ban）——
+ * 接口里还要按参数再用 adminHasAnyPerm 细分一次。
+ */
+export const AdminPermAny = (...perms: string[]): MethodDecorator & ClassDecorator =>
+  SetMetadata(ADMIN_PERM_KEY, perms);
+
+/**
  * 按权限键鉴权（实时解析，不信任 JWT 里的权限快照——角色变更后立即生效）。
  * 未标注权限键的管理接口默认只有超管能调（fail-closed：以后新增路由忘了标注也不会对受限管理员敞开）。
  */
@@ -153,14 +162,15 @@ export class AdminPermGuard implements CanActivate {
     const userId = req.user?.sub;
     if (!userId) throw new UnauthorizedException("not_authenticated");
 
-    const perm = this.reflector.getAllAndOverride<string | undefined>(ADMIN_PERM_KEY, [
+    const perm = this.reflector.getAllAndOverride<string | string[] | undefined>(ADMIN_PERM_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
     const { resolveAdmin } = await import("./admin");
     const admin = await resolveAdmin(userId);
     if (admin.isSuperAdmin) return true;
-    if (!perm || !matchPermission(perm, admin.permissions)) {
+    const required = perm ? (Array.isArray(perm) ? perm : [perm]) : [];
+    if (!required.some((p) => matchPermission(p, admin.permissions))) {
       throw new ForbiddenException("no_permission");
     }
     return true;

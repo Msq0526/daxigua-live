@@ -1,3 +1,4 @@
+import path from "node:path";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -8,6 +9,12 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    resolve: {
+      alias: {
+        // 共享包编译出来是 CommonJS（服务端用的），打包器读不了它的导出；网页这边用到它的函数时直接拿源码
+        "@starlive/shared": path.resolve(__dirname, "../../packages/shared/src/index.ts"),
+      },
+    },
     build: {
       rollupOptions: {
         output: {

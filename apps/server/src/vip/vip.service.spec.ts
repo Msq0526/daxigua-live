@@ -101,6 +101,11 @@ vi.mock("../common/room-store", () => roomStore);
 vi.mock("../common/admin", () => ({
   resolveAdmin: vi.fn(async () => ({ isSuperAdmin: false, permissions: [] })),
 }));
+/** 进房准入：默认没被踢出 / 拉黑 */
+const entry = vi.hoisted(() => ({
+  roomEntryDenial: vi.fn(async (): Promise<"kicked" | "blacklisted" | null> => null),
+}));
+vi.mock("../common/room-authority", () => ({ roomEntryDenial: entry.roomEntryDenial }));
 
 const system = vi.hoisted(() => ({
   getConfig: vi.fn(async () => ({
@@ -334,6 +339,37 @@ describe("VipService.heartbeat", () => {
       totalWithdrawn: 0,
       frozenCoins: 0,
     });
+  });
+
+  it("被踢出 / 拉黑的人：心跳 403、手里的凭据作废，不产生任何计费和试看累计", async () => {
+    entry.roomEntryDenial.mockResolvedValueOnce("kicked");
+    await expect(svc().heartbeat("room_1", "u_1", "sid_old")).rejects.toMatchObject({
+      code: ErrorCode.ROOM_KICKED,
+      message: "你已被踢出直播间",
+    });
+    expect(entry.roomEntryDenial).toHaveBeenCalledWith("room_1", { userId: "u_1" });
+    expect(play.revoke).toHaveBeenCalledWith("sid_old");
+    expect(db.tx).not.toHaveBeenCalled();
+    expect(play.issue).not.toHaveBeenCalled();
+
+    entry.roomEntryDenial.mockResolvedValueOnce("blacklisted");
+    await expect(svc().heartbeat("room_1", "u:u_1")).rejects.toMatchObject({ code: ErrorCode.ROOM_BLACKLISTED });
+
+    // 游客按游客身份查
+    entry.roomEntryDenial.mockResolvedValueOnce("blacklisted");
+    await expect(svc().heartbeat("room_1", "g:g_1", "sid_g")).rejects.toMatchObject({
+      code: ErrorCode.ROOM_BLACKLISTED,
+      message: "你已被房主拉黑，无法观看这个直播间",
+    });
+    expect(entry.roomEntryDenial).toHaveBeenLastCalledWith("room_1", { guestId: "g_1" });
+    expect(play.revoke).toHaveBeenCalledWith("sid_g");
+    expect(db.tx).not.toHaveBeenCalled();
+  });
+
+  it("进房准入检查出错时不影响正常观众（按没被拦处理）", async () => {
+    entry.roomEntryDenial.mockRejectedValueOnce(new Error("redis down"));
+    roomStore.getRoom.mockResolvedValueOnce({ id: "room_1", ownerId: "u_1", isPaid: false, pricePerMinCoins: 0 });
+    expect(await svc().heartbeat("room_1", "u_1")).toEqual(WITH_SID("owner"));
   });
 
   it("房主 → mode=owner，不产生任何计费", async () => {
@@ -618,6 +654,19 @@ describe("VipService.heartbeat", () => {
       db.trialRows.set(`${G}:room_1`, 180);
       play.issue.mockClear();
       expect(await s.guestEntry(G, "room_1")).toEqual({ reason: "trial_expired" });
+      expect(play.issue).not.toHaveBeenCalled();
+    });
+
+    it("被踢出 / 拉黑的游客拿不到播放凭据（绕开进房接口直接调也没用）", async () => {
+      const s = svc();
+      entry.roomEntryDenial.mockResolvedValueOnce("kicked");
+      await expect(s.guestEntry(G, "room_1")).rejects.toMatchObject({ code: ErrorCode.ROOM_KICKED });
+      entry.roomEntryDenial.mockResolvedValueOnce("blacklisted");
+      await expect(s.guestEntry(G, "room_1")).rejects.toMatchObject({
+        code: ErrorCode.ROOM_BLACKLISTED,
+        message: "你已被房主拉黑，无法观看这个直播间",
+      });
+      expect(entry.roomEntryDenial).toHaveBeenCalledWith("room_1", { guestId: "g_guest_1" });
       expect(play.issue).not.toHaveBeenCalled();
     });
 

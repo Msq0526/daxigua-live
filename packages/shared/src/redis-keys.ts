@@ -32,6 +32,16 @@ export const Keys = {
   roomViewersGuest: (roomId: string) => `room:${roomId}:viewers:g`,
   roomMuted: (roomId: string, userId: string) => `room:${roomId}:muted:${userId}`,
   roomModerationLog: (roomId: string) => `room:${roomId}:moderation:log`,
+  /** 被踢出本房间：一段时间内（键的有效期）不能进 */
+  roomKicked: (roomId: string, identity: string) => `room:${roomId}:kicked:${identity}`,
+  /** 本房间的黑名单（永久）：集合里是用户 ID / 游客 ID */
+  roomBlacklist: (roomId: string) => `room:${roomId}:blacklist`,
+  /** 弹幕刷屏计数：10 分钟条数 / 1 分钟条数 / 10 分钟命中违禁词次数 */
+  roomSpam10m: (roomId: string, identity: string) => `room:${roomId}:spam:10m:${identity}`,
+  roomSpam1m: (roomId: string, identity: string) => `room:${roomId}:spam:1m:${identity}`,
+  roomSpamHits: (roomId: string, identity: string) => `room:${roomId}:spam:hits:${identity}`,
+  /** 本房间里被自动禁言过几次（再犯时长翻倍） */
+  roomAutoMuteCount: (roomId: string, identity: string) => `room:${roomId}:spam:strikes:${identity}`,
 
   // 弹幕
   danmakuZset: (roomId: string) => `danmaku:z:${roomId}`,

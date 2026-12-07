@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { compileSensitiveWord, maskSensitive } from "@starlive/shared";
 import { get, post } from "../../lib/api";
 import { auditActionLabel, formatAuditDetail } from "./audit-labels";
 
@@ -68,10 +69,29 @@ export default function AdminAudit() {
   );
 }
 
+/** 「试一试」的默认例句：覆盖关键字、单字、正则三种写法 */
+const SAMPLE_DEFAULT = "加我微信 abc12345 一起玩，傻蛋";
+
+/** 正在输入的那条词条能不能用；能用的话（连同已有词条）一起参与预览 */
+function previewOf(sample: string, words: string[], pending: string) {
+  const trimmed = pending.trim();
+  const pendingCheck = trimmed ? compileSensitiveWord(trimmed) : null;
+  const all = pendingCheck?.ok ? [...words, pendingCheck.source] : words;
+  return {
+    error: pendingCheck && !pendingCheck.ok ? pendingCheck.error : "",
+    ...maskSensitive(sample.slice(0, 30), all),
+  };
+}
+
 export function AdminModeration() {
   const [words, setWords] = useState<string[]>([]);
   const [reports, setReports] = useState<Array<Record<string, string>>>([]);
   const [newWord, setNewWord] = useState("");
+  const [wordError, setWordError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [sample, setSample] = useState(SAMPLE_DEFAULT);
+  // 试跑只拿 30 个字（弹幕最长就 30 个字）：万一有人写了很慢的正则，也不会把这一页卡死
+  const preview = useMemo(() => previewOf(sample, words, newWord), [sample, words, newWord]);
 
   const load = () => {
     get<string[]>("/admin/sensitive-words").then(setWords).catch(() => undefined);
@@ -83,13 +103,23 @@ export function AdminModeration() {
   }, []);
 
   const addWord = async () => {
-    if (!newWord.trim()) return;
-    await post("/admin/sensitive-word-add", { word: newWord.trim() });
-    setNewWord("");
-    load();
+    if (!newWord.trim() || adding) return;
+    setAdding(true);
+    setWordError("");
+    try {
+      await post("/admin/sensitive-word-add", { word: newWord.trim() });
+      setNewWord("");
+      load();
+    } catch (e) {
+      // 服务端拒绝了（正则写法不对 / 会卡死服务器 / 已有条数到上限），把它给的原因显示出来
+      setWordError((e as Error).message || "添加失败");
+    } finally {
+      setAdding(false);
+    }
   };
 
   const removeWord = async (word: string) => {
+    if (!window.confirm(`删除敏感词「${word}」？`)) return;
     await post("/admin/sensitive-word-remove", { word });
     load();
   };
@@ -105,18 +135,75 @@ export function AdminModeration() {
       <div className="grid grid-2">
         <div className="card">
           <h3>敏感词</h3>
-          <div className="flex" style={{ marginBottom: 12 }}>
-            <input className="input" value={newWord} onChange={(e) => setNewWord(e.target.value)} placeholder="添加敏感词" />
-            <button className="btn btn-primary" onClick={addWord}>
-              添加
+          <p className="small muted" style={{ marginTop: 0 }}>
+            弹幕里命中的内容会替换成 ***，消息照常发出。两种写法：
+            <br />
+            <b>关键字</b>：不分大小写，包含就算命中，单个字也可以，例如「傻蛋」。
+            <br />
+            <b>正则</b>：两头加斜线，例如 <code>{"/微信\s*[0-9]{5,}/i"}</code>（标志支持 i / m / s / u）。
+          </p>
+          <div className="flex" style={{ marginBottom: 8 }}>
+            <input
+              className="input"
+              value={newWord}
+              maxLength={120}
+              onChange={(e) => {
+                setNewWord(e.target.value);
+                setWordError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void addWord();
+              }}
+              placeholder="关键字，或者 /正则/i"
+            />
+            <button className="btn btn-primary" disabled={adding} onClick={() => void addWord()}>
+              {adding ? "添加中…" : "添加"}
             </button>
           </div>
-          <div className="flex wrap">
-            {words.map((w) => (
-              <span className="badge" key={w} style={{ cursor: "pointer" }} onClick={() => removeWord(w)}>
-                {w} ✕
+          {(wordError || preview.error) && (
+            <div className="alert alert-error" style={{ marginBottom: 8 }}>
+              {wordError || preview.error}
+            </div>
+          )}
+          {words.length === 0 ? (
+            <p className="muted small" style={{ margin: 0 }}>还没有敏感词</p>
+          ) : (
+            <>
+              <div className="muted small" style={{ marginBottom: 6 }}>
+                共 {words.length} 条（点一下删除）：
+              </div>
+              <div className="flex wrap">
+                {words.map((w) => (
+                  <span
+                    className="badge"
+                    key={w}
+                    style={{ cursor: "pointer" }}
+                    title="点击删除"
+                    onClick={() => void removeWord(w)}
+                  >
+                    {w} ✕
+                  </span>
+                ))}
+              </div>
+            </>
+          )}
+          {/* 试一试：实时看替换效果（和发弹幕时用的是同一套规则） */}
+          <div className="small" style={{ marginTop: 14 }}>
+            试一试：
+            <input
+              className="input"
+              style={{ marginTop: 4 }}
+              value={sample}
+              maxLength={60}
+              onChange={(e) => setSample(e.target.value)}
+              placeholder="输入一句话，看命中后是什么样"
+            />
+            <div style={{ marginTop: 6 }}>
+              替换后：<b>{preview.text}</b>
+              <span className="muted" style={{ marginLeft: 8 }}>
+                {preview.hits > 0 ? `命中 ${preview.hits} 处` : "没有命中"}
               </span>
-            ))}
+            </div>
           </div>
         </div>
         <div className="card">
