@@ -294,7 +294,7 @@ export class WalletService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "提现金额需为整数");
     }
     if (!Number.isFinite(rate) || rate <= 0) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "充值比例配置异常，暂不能提现");
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "提现暂不可用，请稍后再试");
     }
     // 整数运算后向下取整：既不会因浮点误差多付，也保证「币 → 分」不出现半个分
     const amountFen = Math.floor((amount * 100) / rate);

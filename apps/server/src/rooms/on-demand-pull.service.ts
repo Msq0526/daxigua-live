@@ -177,7 +177,7 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (this.capReached()) {
-      throw new BizException(ErrorCode.RATE_LIMITED, "当前转推路数已满，请稍后再试", 429);
+      throw new BizException(ErrorCode.RATE_LIMITED, "当前观看人数较多，请稍后再试", 429);
     }
     await this.startPull(roomId, room.playbackUrl);
     return { playUrl, reused: false };

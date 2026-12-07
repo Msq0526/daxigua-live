@@ -126,7 +126,7 @@ export class AuthService {
     const expiresAt = Date.now() + config.emailVerifyExpireMinutes * 60_000;
     // 邮件服务不可用（未配置 SMTP 且未开开发旁路）时提前报错，不写验证行
     if (!mailerReady()) {
-      throw new BizException(ErrorCode.INTERNAL, "邮件服务未配置，请联系管理员配置 SMTP 后重试");
+      throw new BizException(ErrorCode.INTERNAL, "邮件服务暂不可用，请联系客服");
     }
     await exec(
       `INSERT INTO verify_codes (email, code_hash, expires_at, attempts, created_at)
@@ -407,7 +407,7 @@ export class AuthService {
     const { getOAuthConfig } = await import("../common/runtime-config");
     const oauth = await getOAuthConfig();
     if (!oauth.clientId || !oauth.authUrl) {
-      throw new BizException(ErrorCode.INTERNAL, "OAuth 未配置");
+      throw new BizException(ErrorCode.INTERNAL, "第三方登录暂不可用");
     }
     const params = new URLSearchParams({
       client_id: oauth.clientId,
@@ -521,7 +521,7 @@ export class AuthService {
     const { getOAuthConfig } = await import("../common/runtime-config");
     const oauth = await getOAuthConfig();
     if (!oauth.clientId || !oauth.authUrl) {
-      throw new BizException(ErrorCode.INTERNAL, "OAuth 未配置");
+      throw new BizException(ErrorCode.INTERNAL, "第三方登录暂不可用");
     }
     const nonce = randomUUID().replace(/-/g, "");
     await redis().set(Keys.oauthBindNonce(nonce), userId, "EX", 600);

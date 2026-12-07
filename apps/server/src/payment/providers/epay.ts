@@ -35,7 +35,7 @@ export class EpayProvider implements PaymentProvider {
       gateway: config.epayGateway,
     });
     if (!c.pid || !c.key || !c.gateway) {
-      throw new BizException(5000, "易支付未配置（后台系统设置或 EPAY_* 环境变量）");
+      throw new BizException(5000, "易支付暂未开通，请换一种支付方式");
     }
     return { pid: c.pid, key: c.key, gateway: c.gateway.replace(/\/+$/, "") };
   }

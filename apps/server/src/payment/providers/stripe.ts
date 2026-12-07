@@ -22,7 +22,7 @@ export class StripeProvider implements PaymentProvider {
       currency: config.stripeCurrency,
     });
     if (!c.secretKey) {
-      throw new BizException(5000, "Stripe 未配置（后台系统设置或 STRIPE_SECRET_KEY）");
+      throw new BizException(5000, "Stripe 支付暂未开通，请换一种支付方式");
     }
     return {
       secretKey: c.secretKey,

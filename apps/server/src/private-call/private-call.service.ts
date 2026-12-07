@@ -373,7 +373,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     }
 
     const pkg = cfg.packages[Math.max(0, packageIndex)] ?? cfg.packages[0];
-    if (!pkg) throw new BizException(ErrorCode.INTERNAL, "通话档位未配置");
+    if (!pkg) throw new BizException(ErrorCode.INTERNAL, "通话功能暂未开放");
 
     // 全程持有用户余额锁：查重（防并发双扣）+ 冻结 + 建单原子化
     const release = await acquireLock(`balance:${userId}`, 15000);

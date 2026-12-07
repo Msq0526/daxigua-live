@@ -38,7 +38,7 @@ export class PaymentService {
   get(name: string): PaymentProvider {
     // 未知网关必须报错，绝不能回退到 mock（否则伪造回调可免费入账）
     const provider = this.providers.get(name);
-    if (!provider) throw new BizException(5000, `未知支付网关：${name}`);
+    if (!provider) throw new BizException(5000, "该支付方式暂不可用，请换一种");
     return provider;
   }
 

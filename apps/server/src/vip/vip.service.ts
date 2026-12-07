@@ -163,7 +163,7 @@ export class VipService {
 
     // 档位选择（越界回退默认档）
     const pkg = s.packages[packageIndex] ?? s.packages[0];
-    if (!pkg) throw new BizException(ErrorCode.INTERNAL, "会员档位未配置");
+    if (!pkg) throw new BizException(ErrorCode.INTERNAL, "会员功能暂未开放");
 
     // 并发防护：双击/双端同时购买会双重扣费——全程持有用户余额锁，
     // 锁内重读余额与已有会员状态（永久守卫在并发下也可靠）。

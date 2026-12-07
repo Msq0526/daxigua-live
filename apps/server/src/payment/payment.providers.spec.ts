@@ -590,8 +590,8 @@ describe("未知/伪造 provider", () => {
     cfg.epayGateway = EPAY.gateway;
     const svc = new PaymentService();
     // 未注册的名字（mock 未开启、stripe 未配置但已注册——用完全虚构的名字）
-    expect(() => svc.get("attacker")).toThrow(/未知支付网关/);
-    expect(() => svc.get("../epay")).toThrow(/未知支付网关/);
+    expect(() => svc.get("attacker")).toThrow(/暂不可用/);
+    expect(() => svc.get("../epay")).toThrow(/暂不可用/);
     // manual verifyCallback 必须拒绝（没有回调渠道）
     await expect(svc.verifyCallback("manual", { body: {} })).rejects.toThrow();
   });

@@ -26,7 +26,7 @@ export class WechatProvider implements PaymentProvider {
       privateKey: config.wechatPrivateKey,
     });
     if (!c.appId || !c.mchId || !c.apiV3Key || !c.serialNo || !c.privateKey) {
-      throw new BizException(5000, "微信支付未配置（后台系统设置或 WECHAT_* 环境变量）");
+      throw new BizException(5000, "微信支付暂未开通，请换一种支付方式");
     }
     return c as {
       appId: string;

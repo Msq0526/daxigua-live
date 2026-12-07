@@ -62,7 +62,7 @@ export class AlipayProvider implements PaymentProvider {
       gateway: config.alipayGateway,
     });
     if (!c.appId || !c.privateKey || !c.alipayPublicKey) {
-      throw new BizException(5000, "支付宝未配置（后台系统设置或 ALIPAY_* 环境变量）");
+      throw new BizException(5000, "支付宝支付暂未开通，请换一种支付方式");
     }
     return {
       appId: c.appId,
