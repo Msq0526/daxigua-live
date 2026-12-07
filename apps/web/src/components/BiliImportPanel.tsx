@@ -175,10 +175,9 @@ export default function BiliImportPanel({
         )}
         {stats && (
           <div className="small" style={{ color: "var(--text-2)" }}>
-            当前已接入：<b>{stats.total}</b> 个直播间（推流中 <b>{stats.pulling}</b> / 离线 <b>
-              {stats.error}
-            </b>
-            ）。离线直播间会在源恢复后自动重拉。
+            已接入（这几个平台合计）：<b>{stats.total}</b> 个直播间（转推中 <b>{stats.pulling}</b> / 离线{" "}
+            <b>{Math.max(stats.total - stats.pulling, 0)}</b>
+            ）。离线的会在源恢复后自动重新拉起。
           </div>
         )}
       </div>

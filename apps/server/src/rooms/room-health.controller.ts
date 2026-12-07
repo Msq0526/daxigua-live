@@ -1,11 +1,12 @@
 import { Controller, Get, Post, Req, UseGuards } from "@nestjs/common";
 import { RequireAdminGuard, type AuthedRequest, AdminPerm, AdminPermGuard } from "../common/guards";
+import { config } from "../config/config";
 import { RoomHealthService } from "./room-health.service";
 
 /**
- * redirect 房死链健康检查（admin）：
- * GET  /room-health/stats   最近一轮探测统计（首轮启动探测完成后有值）
- * POST /room-health/run     立即触发一轮全量探测（上一轮未结束时返回跳过）
+ * 导入频道健康检查（admin）：
+ * GET  /room-health/stats   最近一次看流的结果（在播 / 下架 / 等出画面各多少）
+ * POST /room-health/run     立即检查：马上看一轮服务器自己的流，下架的频道也全部马上探一遍
  */
 @Controller("room-health")
 export class RoomHealthController {
@@ -16,7 +17,7 @@ export class RoomHealthController {
   @UseGuards(RequireAdminGuard, AdminPermGuard)
   stats() {
     return {
-      enabled: true,
+      enabled: config.roomHealthEnabled,
       last: this.health.lastStats,
     };
   }

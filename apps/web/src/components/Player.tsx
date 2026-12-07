@@ -105,13 +105,29 @@ export default function Player({
   const [transport, setTransport] = useState<"webrtc" | "hls" | "">("");
 
   // —— 拉流（hls.js 优先）+ 自动重连 ——
-  // —— WebRTC(WHEP) 低延迟拉流：失败自动回落 HLS ——
-  const startWhep = useCallback(async (sid: number) => {
+  // —— WebRTC(WHEP) 低延迟拉流：失败 / 中途断开自动回落 HLS ——
+  // onDead：连接断了（建连失败，或者看的过程中连接失败 / 关闭 / 断开 3 秒没恢复）
+  const startWhep = useCallback(async (sid: number, onDead: () => void) => {
     const video = videoRef.current;
     if (!video || !whepUrl) throw new Error("no whep url");
 
     const pc = new RTCPeerConnection({ iceServers: [] });
     pcRef.current = pc;
+    let deadTimer: ReturnType<typeof setTimeout> | undefined;
+    // 看的过程中连接断了要有人管：之前只管「建连失败」，连上以后再断就是一直黑屏
+    pc.onconnectionstatechange = () => {
+      if (sessionRef.current !== sid) return;
+      const st = pc.connectionState;
+      if (st === "connected") {
+        if (deadTimer) clearTimeout(deadTimer);
+        deadTimer = undefined;
+      } else if (st === "failed" || st === "closed") {
+        onDead();
+      } else if (st === "disconnected" && !deadTimer) {
+        // disconnected 多数是网络抖动，几秒内会自己恢复；恢复不了再回落
+        deadTimer = setTimeout(onDead, 3000);
+      }
+    };
     pc.addTransceiver("video", { direction: "recvonly" });
     pc.addTransceiver("audio", { direction: "recvonly" });
     pc.ontrack = (ev) => {
@@ -170,110 +186,122 @@ export default function Player({
       retryRef.current = setTimeout(start, RETRY_MS);
     };
 
-    // HTTP-FLV 直播流：mpegts.js 播放（hls.js 解析不了 flv 容器；flv 源无 WHEP）
-    if (isFlvSrc(src)) {
-      void loadMpegts()
-        .then((Mts) => {
-          if (sessionRef.current !== sid) return;
-          const player = Mts.createPlayer(
-            { type: "flv", isLive: true, url: src },
-            // 直播追帧 + 关闭 stash 缓冲降低延迟（聚合站 flv 流延迟大，缓冲会越积越多）
-            { enableStashBuffer: false, liveBufferLatencyChasing: true },
-          );
-          player.on("error", () => {
+    const useHls = () => {
+      // HTTP-FLV 直播流：mpegts.js 播放（hls.js 解析不了 flv 容器；flv 源无 WHEP）
+      if (isFlvSrc(src)) {
+        void loadMpegts()
+          .then((Mts) => {
             if (sessionRef.current !== sid) return;
-            destroyMpegts();
-            scheduleRetry();
+            const player = Mts.createPlayer(
+              { type: "flv", isLive: true, url: src },
+              // 直播追帧 + 关闭 stash 缓冲降低延迟（聚合站 flv 流延迟大，缓冲会越积越多）
+              { enableStashBuffer: false, liveBufferLatencyChasing: true },
+            );
+            player.on("error", () => {
+              if (sessionRef.current !== sid) return;
+              destroyMpegts();
+              scheduleRetry();
+            });
+            player.attachMediaElement(video);
+            player.load();
+            void video.play().catch(() => undefined);
+            mpegtsRef.current = player;
+          })
+          .catch(() => scheduleRetry());
+        return;
+      }
+
+      // chunk 加载失败（如弱网）时同样进入自动重试，而非停在 connecting
+      const startWithHls = loadHls().then(({ default: HlsCls }) => {
+        if (sessionRef.current !== sid) return;
+
+        if (HlsCls.isSupported()) {
+          const hls = new HlsCls({
+            lowLatencyMode: true,
+            liveDurationInfinity: true,
+            // 直播贴边起播：3 个分片目标延迟（LL-HLS part 模式下约 2-3s 出画），比默认 6+ 快一倍
+            liveSyncDurationCount: 3,
+            manifestLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 3,
+            // 卡顿后自动追上直播进度：落后越多播放得越快（最多 1.5 倍），不会越看越滞后
+            maxLiveSyncPlaybackRate: 1.5,
+            // 缓冲别攒太多：直播流用不上长缓冲，攒多了占内存也更容易卡
+            maxBufferLength: 20,
+            backBufferLength: 30,
           });
-          player.attachMediaElement(video);
-          player.load();
-          void video.play().catch(() => undefined);
-          mpegtsRef.current = player;
-        })
-        .catch(() => scheduleRetry());
-      return;
-    }
+          hls.loadSource(src);
+          hls.attachMedia(video);
+          hls.on(HlsCls.Events.MANIFEST_PARSED, () => {
+            if (sessionRef.current !== sid) return;
+            // 高→低排列的清晰度菜单
+            const ls = hls.levels
+              .map((l, i) => ({ index: i, label: l.height ? `${l.height}P` : `${Math.round(l.bitrate / 1000)}kbps` }))
+              .sort((a, b) => (hls.levels[b.index].height ?? 0) - (hls.levels[a.index].height ?? 0));
+            setLevels(ls);
+          });
+          hls.on(HlsCls.Events.LEVEL_SWITCHED, (_e, data) => {
+            if (sessionRef.current !== sid) return;
+            const h = hls.levels[data.level]?.height;
+            setAutoLevelNow(h ? `${h}P` : "");
+          });
+          hls.on(HlsCls.Events.ERROR, (_e, data) => {
+            if (!data.fatal || sessionRef.current !== sid) return;
+            if (data.type === HlsCls.ErrorTypes.MEDIA_ERROR) {
+              hls.recoverMediaError();
+            } else {
+              // 网络类致命错误：主播未推流（412）或流中断，稍后自动重试
+              hls.destroy();
+              if (hlsRef.current === hls) hlsRef.current = null;
+              scheduleRetry();
+            }
+          });
+          hlsRef.current = hls;
+          video.play().catch(() => undefined);
+          return;
+        }
 
-    // chunk 加载失败（如弱网）时同样进入自动重试，而非停在 connecting
-    const startWithHls = loadHls().then(({ default: HlsCls }) => {
-      if (sessionRef.current !== sid) return;
-
-      if (HlsCls.isSupported()) {
-        const hls = new HlsCls({
-          lowLatencyMode: true,
-          liveDurationInfinity: true,
-          // 直播贴边起播：3 个分片目标延迟（LL-HLS part 模式下约 2-3s 出画），比默认 6+ 快一倍
-          liveSyncDurationCount: 3,
-          manifestLoadingMaxRetry: 2,
-          fragLoadingMaxRetry: 3,
-        });
-        hls.loadSource(src);
-        hls.attachMedia(video);
-        hls.on(HlsCls.Events.MANIFEST_PARSED, () => {
-          if (sessionRef.current !== sid) return;
-          // 高→低排列的清晰度菜单
-          const ls = hls.levels
-            .map((l, i) => ({ index: i, label: l.height ? `${l.height}P` : `${Math.round(l.bitrate / 1000)}kbps` }))
-            .sort((a, b) => (hls.levels[b.index].height ?? 0) - (hls.levels[a.index].height ?? 0));
-          setLevels(ls);
-        });
-        hls.on(HlsCls.Events.LEVEL_SWITCHED, (_e, data) => {
-          if (sessionRef.current !== sid) return;
-          const h = hls.levels[data.level]?.height;
-          setAutoLevelNow(h ? `${h}P` : "");
-        });
-        hls.on(HlsCls.Events.ERROR, (_e, data) => {
-          if (!data.fatal || sessionRef.current !== sid) return;
-          if (data.type === HlsCls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else {
-            // 网络类致命错误：主播未推流（412）或流中断，稍后自动重试
-            hls.destroy();
-            if (hlsRef.current === hls) hlsRef.current = null;
+        // 兜底：真正的原生 HLS（iOS Safari）
+        if (video.canPlayType("application/vnd.apple.mpegurl")) {
+          const onErr = () => {
+            video.removeEventListener("error", onErr);
             scheduleRetry();
-          }
-        });
-        hlsRef.current = hls;
-        video.play().catch(() => undefined);
-        return;
-      }
+          };
+          video.addEventListener("error", onErr);
+          video.src = src;
+          video.play().catch(() => undefined);
+          return;
+        }
 
-      // 兜底：真正的原生 HLS（iOS Safari）
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        const onErr = () => {
-          video.removeEventListener("error", onErr);
-          scheduleRetry();
-        };
-        video.addEventListener("error", onErr);
-        video.src = src;
-        video.play().catch(() => undefined);
-        return;
-      }
+        scheduleRetry();
+      });
+      void startWithHls.catch(() => scheduleRetry());
+    };
 
-      scheduleRetry();
-    });
-    const useHls = () => void startWithHls.catch(() => scheduleRetry());
-
-    // 优先 WebRTC（低延迟），失败/不支持立即回落 HLS
+    // 优先 WebRTC（低延迟），失败 / 中途断开立即回落 HLS（只回落一次，不来回切）
+    let fellBack = false;
+    const fallBackToHls = () => {
+      if (sessionRef.current !== sid || fellBack) return;
+      fellBack = true;
+      pcRef.current?.close();
+      pcRef.current = null;
+      video.srcObject = null;
+      setTransport("hls");
+      setStatus("connecting"); // 切换期间先转圈，HLS 出画面后 playing 事件会改回来
+      useHls();
+    };
     if (whepUrl && typeof RTCPeerConnection !== "undefined") {
-      startWhep(sid)
+      startWhep(sid, fallBackToHls)
         .then(() => {
           if (sessionRef.current === sid) {
             setStatus("playing");
             setTransport("webrtc");
           }
         })
-        .catch(() => {
-          if (sessionRef.current !== sid) return;
-          pcRef.current?.close();
-          pcRef.current = null;
-          setTransport("hls");
-          useHls();
-        });
+        .catch(fallBackToHls);
     } else {
       useHls();
     }
-  }, [src, whepUrl, blocked]);
+  }, [startWhep, src, whepUrl, blocked]);
 
   useEffect(() => {
     return () => {
@@ -315,6 +343,43 @@ export default function Player({
       setLevel(AUTO_LEVEL);
     };
   }, [start]);
+
+  // —— 卡住自愈：画面 8 秒不往前走（不是用户暂停、也不是被拦停）就重新拉流 ——
+  // 源流「看几秒卡住」时 hls.js 往往只是报个非致命错误然后停在那，不触发上面的重连，这里兜住。
+  const STALL_MS = 8000;
+  const startRef = useRef(start);
+  startRef.current = start;
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
+  useEffect(() => {
+    let lastSession = -1;
+    let lastTime = 0;
+    let lastMoveAt = Date.now();
+    const timer = setInterval(() => {
+      const video = videoRef.current;
+      // 重新拉过流（换了会话）：重新开始观察
+      if (sessionRef.current !== lastSession) {
+        lastSession = sessionRef.current;
+        lastTime = video?.currentTime ?? 0;
+        lastMoveAt = Date.now();
+        return;
+      }
+      if (!video || blockedRef.current || video.paused || video.seeking) {
+        lastMoveAt = Date.now();
+        return;
+      }
+      if (video.currentTime > lastTime + 0.2) {
+        lastTime = video.currentTime;
+        lastMoveAt = Date.now();
+        return;
+      }
+      if (Date.now() - lastMoveAt >= STALL_MS) {
+        lastMoveAt = Date.now();
+        startRef.current();
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, []);
 
   // —— 控制条自动隐藏 ——
   const poke = useCallback(() => {

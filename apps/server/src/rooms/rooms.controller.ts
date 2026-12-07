@@ -44,33 +44,42 @@ export class RoomsController {
   }
 
   /**
-   * 按需转推：观众打开直链频道房（TVBox/聚合站导入的 flv/m3u8 直链）时触发——
-   * 服务端即时起 ffmpeg 把源流转进 MediaMTX，返回平台自己的 HLS 播放地址
-   * （App 端播放器只支持 HLS；直链透传存在签名时效/跨域问题）。
-   * 已在转推的房间直接复用（返回同一地址）。
+   * 按需转推（旧版客户端还在调）：观众打开导入频道时触发——服务端确保 ffmpeg 转推在跑，
+   * 返回平台自己的 HLS 播放地址。已在转推的房间直接复用（返回同一地址）。
+   * 新版客户端不用调：/room/get 已经直接给服务器转推出来的地址，并顺手把转推拉起来。
+   * 游客也能调，但只能看已经确认在播的频道。
    */
   @Post("play-redirect")
-  @UseGuards(AuthGuard)
+  @UseGuards(OptionalAuthGuard)
   async playRedirect(@Req() req: AuthedRequest, @Body() body: { roomId: string }) {
     if (!body?.roomId) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 roomId");
-    return this.onDemand.ensurePull(String(body.roomId));
+    return this.onDemand.ensurePull(String(body.roomId), { guest: !req.user?.sub });
   }
 
-  /** 自建房间直播封面（ffmpeg 截帧），失败/未开播返回 404，前端回退占位图 */
+  /**
+   * 直播封面：一场直播截好的那张（读文件，不起 ffmpeg）；还没截好就现截一张，
+   * 现截不出来回 404（前端显示占位图，下一次轮询再拿）。
+   */
   @Get("thumbnail")
   async thumbnail(@Req() req: AuthedRequest, @Query("roomId") roomId: string, @Res() res: Response) {
-    // 审计 M3 修复：按来源 IP 限流（60 次/分）——每次缓存未命中都会 spawn ffmpeg 抓帧进程，
-    // 不限流可被循环换 roomId 打成 CPU DoS
-    const ip = req.socket?.remoteAddress ?? "unknown";
-    const { assertRateLimit } = await import("../common/rate-limit");
     try {
-      await assertRateLimit(`thumb:${ip}`, 60, 60, "封面请求过于频繁，请稍后再试");
-      const buf = await this.thumbs.capture(roomId);
+      let file = await this.thumbs.resolve(roomId);
+      if (!file) {
+        // 现截要起 ffmpeg：按来源 IP 限流（30 次/分），防止循环换 roomId 打成 CPU DoS。
+        // 已经截好的封面走不到这里，不受这个限制。
+        const ip = req.socket?.remoteAddress ?? "unknown";
+        const { assertRateLimit } = await import("../common/rate-limit");
+        await assertRateLimit(`thumb:${ip}`, 30, 60, "封面请求过于频繁，请稍后再试");
+        file = await this.thumbs.resolve(roomId, 4000);
+      }
+      if (!file) return res.status(404).end();
       res.setHeader("Content-Type", "image/jpeg");
-      res.setHeader("Cache-Control", "public, max-age=10");
-      res.send(buf);
+      await new Promise<void>((resolve, reject) => {
+        // 浏览器缓存 30 秒（带 ETag，过期后重新验证是 304）：广场每 20 秒轮询一轮，不用每张都重新下载
+        res.sendFile(file, { maxAge: 30_000 }, (err) => (err ? reject(err) : resolve()));
+      });
     } catch {
-      res.status(404).end();
+      if (!res.headersSent) res.status(404).end();
     }
   }
 
@@ -111,7 +120,15 @@ export class RoomsController {
     const guestId = req.user?.sub
       ? undefined
       : await ensureGuestId(req, res).catch(() => undefined);
-    return this.rooms.get(roomId, { userId: req.user?.sub, guestId }, password);
+    const room = await this.rooms.get(roomId, { userId: req.user?.sub, guestId }, password);
+    // 导入频道：观众看服务器转推出来的流。转推是常驻的，这里只是兜底确保它在跑
+    // （没起来就拉起来；拉不起来也不影响进房，播放器会自己等到有画面）。
+    if (room.restream) {
+      void this.onDemand
+        .ensurePull(roomId, { guest: !req.user?.sub })
+        .catch(() => undefined);
+    }
+    return room;
   }
 
   @Get("list")

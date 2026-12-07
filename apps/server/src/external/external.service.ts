@@ -9,6 +9,7 @@ import {
   deleteRoom,
   deleteRoomsBatch,
   getRoom,
+  listRooms,
   setRoomField,
   setRoomStatus,
 } from "../common/room-store";
@@ -547,12 +548,18 @@ export class ExternalService implements OnModuleInit {
     }
   }
 
-  /** 已接入外部源统计：总数/推流中/异常（供前端恢复展示「当前共有多少直播间」） */
+  /**
+   * 已接入外部源统计：总数 / 转推中 / 异常（供前端恢复展示「当前共有多少直播间」）。
+   * 转推中按房间当前的状态算（在播 = 服务器正在转推）；源表上的 pulling 只是一开始拉起时写的，之后不跟着变
+   */
   async getBiliImportStats(): Promise<{ total: number; pulling: number; error: number }> {
     const rows = await listAllExternalSources();
+    const ids = rows.map((r) => r.roomId).filter(Boolean);
+    const live = ids.length > 0 ? await listRooms({ status: "active", ids, limit: 500 }) : [];
+    const liveIds = new Set(live.map((r) => r.id));
     return {
       total: rows.length,
-      pulling: rows.filter((r) => r.status === "pulling").length,
+      pulling: rows.filter((r) => liveIds.has(r.roomId)).length,
       error: rows.filter((r) => r.status === "error").length,
     };
   }

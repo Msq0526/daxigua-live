@@ -238,25 +238,8 @@ export default function Room() {
     setMessages(messagesRef.current);
   }, []);
 
-  // ── 按需转推（redirect 房 flv 直链）：App 播放器只支持 HLS、签名时效——
-  // 观众打开 flv 频道时调 play-redirect 触发服务端 ffmpeg 转推，改播平台 HLS 输出。
-  // 转推失败（路数满等）→ 回落原直链由 mpegts 直拉。
-  const [odUrl, setOdUrl] = useState<string | null>(null);
-  const isFlvRoom = /\.flv(\?|$)/i.test(room?.playbackUrl ?? "");
-  useEffect(() => {
-    if (!room || room.roomType !== "redirect" || !isFlvRoom) return;
-    let cancelled = false;
-    post<{ playUrl: string }>("/room/play-redirect", { roomId })
-      .then((r) => {
-        if (!cancelled) setOdUrl(r.playUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setOdUrl(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [room?.id, room?.roomType, isFlvRoom, roomId]);
+  // 导入频道：服务端在 /room/get 里就把转推拉起来、直接给服务器自己的播放地址，
+  // 前端不用再调 play-redirect（那个接口只留给旧版客户端）。
 
   const loadRoom = useCallback(
     async (pwd?: string) => {
@@ -1326,14 +1309,13 @@ export default function Room() {
           )}
           {room.playbackUrl ? (
             <Player
-              // flv 频道：转推就绪后播平台 HLS（odUrl）；转推失败回落原直链（mpegts 直拉）
               // 平台自己的流地址带播放凭据（流地址本身不鉴权，凭据才是钥匙），并按当前页面的同源路径请求
-              // （服务端按后台「站点地址」拼出的主机名未必是用户实际访问用的那个）；
-              // 推拉流导入房的原直链可能是第三方的：不带凭据、不改写。按需转推的输出（odUrl）一定是平台的。
+              // （服务端按后台「站点地址」拼出的主机名未必是用户实际访问用的那个）。
+              // 导入频道的 playbackUrl 是服务器转推出来的地址（源站地址不再下发），语义上确定是平台的。
               src={
-                room.roomType === "redirect" && !(isFlvRoom && odUrl)
-                  ? withPlayToken(room.playbackUrl, playSid) ?? room.playbackUrl
-                  : platformStreamUrl(isFlvRoom && odUrl ? odUrl : room.playbackUrl, playSid) ?? room.playbackUrl
+                room.roomType === "redirect"
+                  ? platformStreamUrl(room.playbackUrl, playSid) ?? room.playbackUrl
+                  : withPlayToken(room.playbackUrl, playSid) ?? room.playbackUrl
               }
               whepUrl={whepUrlFor(room.whepUrl, playSid)}
               // 被拦停（试看到期 / 余额不足）：播放器主动断流，而不是只盖一层付费墙

@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ErrorCode } from "@starlive/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * 导入频道转推的生命周期（2026-11-25 起默认常驻）：
@@ -18,7 +19,14 @@ vi.mock("../common/mysql", () => ({
 }));
 vi.mock("../common/room-store", () => ({ getRoom: vi.fn() }));
 vi.mock("../config/config", () => ({
-  config: { ffmpegPath: "ffmpeg", appBaseUrl: "http://127.0.0.1:3000", mediamtxApi: "", maxTotalPulls: 8 },
+  config: {
+    ffmpegPath: "ffmpeg",
+    appBaseUrl: "http://127.0.0.1:3000",
+    mediamtxApi: "",
+    maxTotalPulls: 8,
+    /** 巡检开关（ensurePull 据此决定「在播」只认巡检的结论）；各用例按需改 */
+    roomHealthEnabled: false,
+  },
 }));
 
 /** 假 ffmpeg：只实现服务用到的事件与 kill */
@@ -44,7 +52,14 @@ vi.mock("child_process", () => ({
 
 import { q } from "../common/mysql";
 import { getRoom } from "../common/room-store";
-import { OnDemandPullService, isDirectSourceUrl, retryDelayMs } from "./on-demand-pull.service";
+import { config } from "../config/config";
+import {
+  OnDemandPullService,
+  isDirectSourceUrl,
+  isRestreamRoom,
+  restreamPath,
+  retryDelayMs,
+} from "./on-demand-pull.service";
 
 describe("retryDelayMs：失败退避", () => {
   it("3s 起、翻倍、最长 60s", () => {
@@ -55,6 +70,21 @@ describe("retryDelayMs：失败退避", () => {
     expect(retryDelayMs(4)).toBe(48000);
     expect(retryDelayMs(5)).toBe(60000);
     expect(retryDelayMs(99)).toBe(60000);
+  });
+});
+
+describe("isRestreamRoom / restreamPath：观众看服务器转推出来的流", () => {
+  it("导入频道（redirect 房 + 第三方直链源）才是；主播自己的房间、后台「外部直播源」的房间不是", () => {
+    expect(isRestreamRoom({ roomType: "redirect", playbackUrl: "http://src/a.flv" })).toBe(true);
+    expect(isRestreamRoom({ roomType: "redirect", playbackUrl: "https://src/a.m3u8?sign=1" })).toBe(true);
+    expect(isRestreamRoom({ roomType: "normal", playbackUrl: "http://src/a.flv" })).toBe(false);
+    expect(isRestreamRoom({ roomType: "redirect", playbackUrl: "/hls/ext_src_1/index.m3u8" })).toBe(false);
+    expect(isRestreamRoom({ roomType: "redirect", playbackUrl: null })).toBe(false);
+    expect(isRestreamRoom(null)).toBe(false);
+  });
+
+  it("播放地址是流服务器上 od_<房间 id> 那一路的 HLS", () => {
+    expect(restreamPath("room_1")).toBe("/hls/od_room_1/index.m3u8");
   });
 });
 
@@ -303,6 +333,139 @@ describe("常驻转推：只要房间在播就一直推", () => {
     const svc = new OnDemandPullService();
     await expect(svc.ensurePull("r_ext")).rejects.toMatchObject({ code: 404 });
     expect(spawned.length).toBe(0);
+    svc.onModuleDestroy();
+  });
+});
+
+function roomRow(id: string, playbackUrl: string, status: "idle" | "active") {
+  return { id, roomType: "redirect", playbackUrl, status, banned: false } as never;
+}
+
+describe("观众打开频道（ensurePull）与巡检的配合", () => {
+  beforeEach(() => {
+    spawned.length = 0;
+    rows.length = 0;
+    vi.clearAllMocks();
+    vi.mocked(getRoom).mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    config.roomHealthEnabled = false;
+  });
+
+  it("常驻 + 巡检开着：没被巡检确认在播的频道不拉——登录观众和游客都一样（等巡检探到源恢复后自动上架）", async () => {
+    config.roomHealthEnabled = true;
+    vi.mocked(getRoom).mockResolvedValue(roomRow("r1", "http://src/a.flv", "idle"));
+    const svc = new OnDemandPullService();
+    await expect(svc.ensurePull("r1")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+      message: "频道暂时无法播放，请稍后再试",
+    });
+    await expect(svc.ensurePull("r1", { guest: true })).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    expect(spawned.length).toBe(0);
+    expect(svc.pullStartedAt("r1")).toBeUndefined();
+
+    // 巡检确认在播的：照常拉起，给的是服务器转推出来的地址（不是源站地址）
+    vi.mocked(getRoom).mockResolvedValue(roomRow("r1", "http://src/a.flv", "active"));
+    await expect(svc.ensurePull("r1")).resolves.toEqual({ playUrl: "/hls/od_r1/index.m3u8", reused: false });
+    expect(svc.pullStartedAt("r1")).toEqual(expect.any(Number));
+    expect(spawned.length).toBe(1);
+    // 再打开：已经在推，复用
+    await expect(svc.ensurePull("r1")).resolves.toEqual({ playUrl: "/hls/od_r1/index.m3u8", reused: true });
+    expect(spawned.length).toBe(1);
+    svc.onModuleDestroy();
+  });
+
+  it("游客只能看确认在播的频道（巡检关着也一样）：不让未登录的人把闲置频道的转推都点起来", async () => {
+    config.roomHealthEnabled = false;
+    vi.mocked(getRoom).mockResolvedValue(roomRow("r1", "http://src/a.flv", "idle"));
+    const svc = new OnDemandPullService();
+    await expect(svc.ensurePull("r1", { guest: true })).rejects.toMatchObject({ code: ErrorCode.NOT_FOUND });
+    expect(spawned.length).toBe(0);
+    // 登录观众可以：巡检关着时没有谁去把频道置为在播，只能让观众自己触发
+    await expect(svc.ensurePull("r1")).resolves.toMatchObject({ reused: false });
+    expect(spawned.length).toBe(1);
+    svc.onModuleDestroy();
+  });
+
+  it("按需模式（OD_ALWAYS_ON=0）：观众打开就拉，和巡检无关；路数有上限", async () => {
+    vi.stubEnv("OD_ALWAYS_ON", "0");
+    config.roomHealthEnabled = true;
+    const svc = new OnDemandPullService();
+    expect(svc.alwaysOnMode).toBe(false);
+    vi.mocked(getRoom).mockResolvedValue(roomRow("r1", "http://src/a.flv", "idle"));
+    await expect(svc.ensurePull("r1")).resolves.toMatchObject({ reused: false });
+    expect(spawned.length).toBe(1);
+    svc.onModuleDestroy();
+  });
+
+  it("默认是常驻模式", () => {
+    expect(new OnDemandPullService().alwaysOnMode).toBe(true);
+  });
+});
+
+describe("restartPull：巡检探到源恢复后重新拉起转推", () => {
+  beforeEach(() => {
+    spawned.length = 0;
+    rows.length = 0;
+    vi.clearAllMocks();
+    vi.mocked(getRoom).mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("不管房间现在是什么状态都立刻起一路；已经在推的先停掉再用新地址起", async () => {
+    rows.push({ id: "r1", playback_url: "http://src/old.flv?sign=1", status: "active", banned: 0 });
+    const svc = new OnDemandPullService();
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+    expect(spawned.length).toBe(1);
+
+    // 巡检判它断了（房间被置 idle、转推被停），之后探到源换了新签名
+    rows[0].status = "idle";
+    rows[0].playback_url = "http://src/new.flv?sign=2";
+    svc.stopPull("r1");
+    expect(svc.pullStartedAt("r1")).toBeUndefined();
+
+    await expect(svc.restartPull("r1", "http://src/new.flv?sign=2")).resolves.toBe(true);
+    expect(spawned.length).toBe(2);
+    expect(svc["procs"].get("r1")?.src).toBe("http://src/new.flv?sign=2");
+    expect(svc.pullStartedAt("r1")).toEqual(expect.any(Number));
+
+    // 紧跟着的对账：房间还是 idle，转推刚起 → 宽限期内不掐（等巡检看到服务器自己的流出画面）
+    await (svc as unknown as { sweep: () => Promise<void> }).sweep();
+    expect(svc["procs"].has("r1")).toBe(true);
+    expect(spawned[1].killed).toBe(false);
+    svc.onModuleDestroy();
+  });
+
+  it("地址不是第三方直链 → 不拉（返回 false）", async () => {
+    const svc = new OnDemandPullService();
+    await expect(svc.restartPull("r1", "/hls/ext_src_1/index.m3u8")).resolves.toBe(false);
+    expect(spawned.length).toBe(0);
+    svc.onModuleDestroy();
+  });
+
+  it("转推路数满了 → 返回 false（巡检据此按间隔再探）", async () => {
+    vi.stubEnv("OD_ALWAYS_ON", "0"); // 按需模式才有路数上限（这里是 8）
+    const svc = new OnDemandPullService();
+    for (let i = 1; i <= 8; i++) await expect(svc.restartPull(`r${i}`, `http://src/${i}.flv`)).resolves.toBe(true);
+    await expect(svc.restartPull("r9", "http://src/9.flv")).resolves.toBe(false);
+    expect(spawned.length).toBe(8);
+    svc.onModuleDestroy();
+  });
+
+  it("pullStartedAt：在推时是转推是什么时候起的；停了变回 undefined（巡检据此认出「转推重启了」）", async () => {
+    const svc = new OnDemandPullService();
+    expect(svc.pullStartedAt("r1")).toBeUndefined();
+    await svc.restartPull("r1", "http://src/a.flv");
+    const started = svc.pullStartedAt("r1");
+    expect(started).toEqual(expect.any(Number));
+    svc.stopPull("r1");
+    expect(svc.pullStartedAt("r1")).toBeUndefined();
+    // 重新拉起：时间变了
+    await svc.restartPull("r1", "http://src/a.flv");
+    expect(svc.pullStartedAt("r1")).toBeGreaterThanOrEqual(started as number);
     svc.onModuleDestroy();
   });
 });

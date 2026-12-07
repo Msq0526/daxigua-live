@@ -36,6 +36,7 @@ import {
 import { config } from "../config/config";
 import { MixService } from "../mix/mix.service";
 import { mixPlaybackUrl, mixStreamKey } from "../mix/mix.service";
+import { isRestreamRoom, restreamPath } from "./on-demand-pull.service";
 import { StreamService } from "../stream/stream.service";
 import { VipService } from "../vip/vip.service";
 
@@ -237,6 +238,12 @@ export class RoomsService {
         ? {}
         : { whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey) }),
     };
+    // 导入频道（源是第三方直链）：观众看服务器转推出来的流（restream = true 让控制器顺手确保转推在跑），
+    // 源站地址不再下发给观众
+    if (isRestreamRoom(room)) {
+      result.playbackUrl = restreamPath(roomId);
+      result.restream = true;
+    }
     // 活跃混流：观众播放地址无缝切到 mix_<roomId>（MicTile 仍用原始 per-seat 流不受影响）
     if (status === "active" && this.mix.hasActiveMix(roomId)) {
       result.playbackUrl = mixPlaybackUrl(roomId);
@@ -351,8 +358,9 @@ export class RoomsService {
         category: rest.category,
         status: rest.status,
         announcement: rest.announcement,
-        playbackUrl: rest.playbackUrl,
-        banned: rest.banned,
+        // 导入频道给服务器转推出来的播放地址，不暴露源站地址
+        playbackUrl: isRestreamRoom(rest) ? restreamPath(_roomId) : rest.playbackUrl,
+        // banned / checkFailed 不下发：到这一步的被封房、死链房都已经过滤掉了，这两个字段恒为否
         roomType: rest.roomType,
         createdAt: rest.createdAt,
         isPaid: rest.isPaid,

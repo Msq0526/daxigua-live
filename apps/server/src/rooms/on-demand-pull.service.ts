@@ -10,10 +10,11 @@
  * 生命周期（2026-11-25 起默认「常驻」）：
  * - 房间在播（status=active）就一直推，跟有没有观众无关：服务启动时自动拉起全部在播频道，
  *   之后每 20 秒对账一次——在播缺进程就补、进程挂了就按退避重试、房间下播/被封才停。
- * - 「下播」的唯一判据是房间状态：巡检（RoomHealthService）探测源不可达会把房间置 idle，
- *   管理员停用/删除房间、主播下播同理；这时才 kill 转推。
- * - 宽限期：刚导入的频道要等巡检确认才是 active，这会儿观众打开由 ensurePull 立即拉起；
- *   转推起不满 idleGraceMs（90 秒）时，对账不会因为房间不在播就掐它（给巡检留出确认源的时间），
+ * - 「在播 / 下播」由巡检（RoomHealthService）看服务器自己转推出来的流有没有新画面来决定：
+ *   流断了房间置 idle，这里就停推；源恢复后巡检调 restartPull 重新拉起，等流出了画面才把房间置回在播。
+ *   观众看到的播放地址恒为 restreamPath(roomId)（/hls/od_<roomId>/index.m3u8），源站地址不下发。
+ * - 宽限期：转推起不满 idleGraceMs（90 秒）时，对账不会因为房间不在播就掐它
+ *   （巡检重新拉起后要等流出了画面才会把房间置回在播，这期间房间还是 idle），
  *   超过宽限期仍不在播才停。被封 / 被删 / 播放源换了不受宽限期保护，照旧立即停。
  * - 源地址被同步机器人刷新（新签名）时，对账检测到 URL 变了会自动用新地址重启。
  * - `OD_ALWAYS_ON=0` 可退回旧的「按需」模式：观众打开房间才拉，无观众 OD_IDLE_KILL_MINUTES
@@ -63,6 +64,22 @@ export function isDirectSourceUrl(url: string | null | undefined): url is string
   return /^https?:\/\//i.test(url ?? "");
 }
 
+/**
+ * 是不是「服务器替它转推」的导入频道：redirect 房 + 源是第三方直链。
+ * 这类频道的观众一律看服务器自己转推出来的流，不看源站地址（源地址也不再下发给观众）。
+ */
+export function isRestreamRoom(room: {
+  roomType?: string;
+  playbackUrl?: string | null;
+} | null | undefined): boolean {
+  return !!room && room.roomType === "redirect" && isDirectSourceUrl(room.playbackUrl);
+}
+
+/** 服务器转推出来的播放地址（观众看到的地址；拉取时由 /hls 反代校验播放凭据） */
+export function restreamPath(roomId: string): string {
+  return `/hls/od_${roomId}/index.m3u8`;
+}
+
 @Injectable()
 export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OnDemandPullService.name);
@@ -75,14 +92,23 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
   /** 运行超过这个时长视为「跑稳了」，失败计数清零 */
   private readonly stableMs = 60_000;
   /**
-   * 刚拉起的转推至少观察这么久：巡检 45 秒一轮，给观众刚打开、巡检还没确认源的频道留出被确认的时间。
-   * 对账补拉的转推在宽限期内被巡检改判 idle 也同样先留着——只是最多晚停 90 秒，极少发生。
+   * 刚拉起的转推至少观察这么久：巡检探到源恢复后重新拉起的转推，要等服务器自己的流出了画面
+   * 房间才会被置回在播——这段时间对账不能因为房间还是 idle 就掐它。只是最多晚停 90 秒，极少发生。
    */
   private readonly idleGraceMs = 90_000;
   private sweepTimer: NodeJS.Timeout | null = null;
   private bootTimer: NodeJS.Timeout | null = null;
   /** 常驻模式：房间在播就一直推（默认开）；设 OD_ALWAYS_ON=0 退回按需 */
   private readonly alwaysOn = (process.env.OD_ALWAYS_ON ?? "1") !== "0";
+
+  get alwaysOnMode(): boolean {
+    return this.alwaysOn;
+  }
+
+  /** 这间房的转推是什么时候起的；没有在推返回 undefined（巡检据此认出「转推重启了」） */
+  pullStartedAt(roomId: string): number | undefined {
+    return this.procs.get(roomId)?.startedAt;
+  }
   /**
    * 并发上限：常驻模式默认不设上限（要求是「在播就必须推」）；
    * 机器带宽/内存吃紧时用 OD_MAX_PULLS 显式限制（超出的频道会排队，等有槽位再拉）。
@@ -116,15 +142,29 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
     this.lastActive.clear();
   }
 
-  /** 观众打开直链频道房：确保转推在跑，返回平台 HLS 播放地址 */
-  async ensurePull(roomId: string): Promise<{ playUrl: string; reused: boolean }> {
+  /**
+   * 观众打开直链频道房：确保转推在跑，返回平台 HLS 播放地址。
+   * 游客也能调（只带 guest 时）：游客只能看已经确认在播的频道——没确认的频道由巡检去探，
+   * 不让未登录的人随便把几百个 idle 频道的转推都点起来。
+   */
+  async ensurePull(
+    roomId: string,
+    opts: { guest?: boolean } = {},
+  ): Promise<{ playUrl: string; reused: boolean }> {
     const room = await getRoom(roomId);
     if (!room || room.roomType !== "redirect" || !isDirectSourceUrl(room.playbackUrl)) {
       throw new BizException(ErrorCode.NOT_FOUND, "频道不存在或无可用播放源", 404);
     }
+    // 常驻模式 + 巡检开着：「在播」只认巡检的结论（服务器自己的流出画面才算）。巡检判过线的频道
+    // 拉起来也会在宽限期后被对账掐掉，所以干脆不拉，等巡检确认源恢复后自动上架。
+    // 巡检关着时没有谁去把频道置为在播，只能照旧让观众自己触发。
+    const mustBeLive = (this.alwaysOn && config.roomHealthEnabled) || opts.guest;
+    if (mustBeLive && room.status !== "active") {
+      throw new BizException(ErrorCode.NOT_FOUND, "频道暂时无法播放，请稍后再试", 404);
+    }
     this.lastActive.set(roomId, Date.now());
 
-    const playUrl = `/hls/od_${roomId}/index.m3u8`;
+    const playUrl = restreamPath(roomId);
     const running = this.procs.get(roomId);
     if (running) {
       // 常驻模式下源地址可能已被同步机器人刷新：观众触发时顺便校正
@@ -141,6 +181,20 @@ export class OnDemandPullService implements OnModuleInit, OnModuleDestroy {
     }
     await this.startPull(roomId, room.playbackUrl);
     return { playUrl, reused: false };
+  }
+
+  /**
+   * 巡检探到源恢复后调用：不管房间现在是什么状态，立刻起一路转推。
+   * 要不要上架由巡检看着服务器自己的流出没出画面来决定（出了画面才把房间置为在播）。
+   * 起不了（路数满了 / 地址不是直链）返回 false。
+   */
+  async restartPull(roomId: string, src: string): Promise<boolean> {
+    if (!isDirectSourceUrl(src)) return false;
+    this.stopPull(roomId);
+    this.pendingRetry.delete(roomId);
+    if (this.capReached()) return false;
+    await this.startPull(roomId, src);
+    return true;
   }
 
   /** 手动停止某个房间的转推（管理员停用 / 删除房间时调用） */

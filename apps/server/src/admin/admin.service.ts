@@ -46,7 +46,7 @@ export class AdminService {
     const now = Date.now();
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
-    const [userRow, roomRow, publicRow, pendingWithdrawals, revRows, liveRow, vipRow, paidRow, srcRows, todayUserRow, todayRevRow, vodRow] =
+    const [userRow, roomRow, publicRow, pendingWithdrawals, revRows, liveRow, vipRow, paidRow, srcRows, todayUserRow, todayRevRow, vodRow, restreamRow] =
       await Promise.all([
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM users"),
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms"),
@@ -75,14 +75,21 @@ export class AdminService {
           [todayStart.getTime()],
         ),
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM vod_sources"),
+        // 导入频道里服务器正在转推的（在播、没被判死链）：概览卡片「导入频道（转推中）」
+        q1<{ n: string | number }>(
+          `SELECT COUNT(*) AS n FROM rooms
+            WHERE room_type = 'redirect' AND banned = 0 AND status = 'active'
+              AND (last_check_failed = 0 OR last_check_failed IS NULL)`,
+        ),
       ]);
     const rev = new Map(revRows.map((r) => [r.type, Number(r.s ?? 0)]));
     const src = new Map(srcRows.map((r) => [r.status, Number(r.n ?? 0)]));
 
     // 录播状态：全局功能开关 + 每个在播房间的录播存量（无每房开关，存量即事实开/关）
+    // 导入的频道房不录播，不列进来（几十路「未产生录播」只会把主播的房间挤下去）
     const features = await this.system.getFeatures();
     const activeRooms = await q<{ id: string; title: string; record_enabled: number }>(
-      "SELECT id, title, record_enabled FROM rooms WHERE status = 'active' LIMIT 500",
+      "SELECT id, title, record_enabled FROM rooms WHERE status = 'active' AND COALESCE(room_type, 'normal') <> 'redirect' LIMIT 500",
     );
     const zcards =
       activeRooms.length > 0
@@ -124,6 +131,8 @@ export class AdminService {
         total: srcRows.reduce((s, r) => s + Number(r.n ?? 0), 0),
         pulling: src.get("pulling") ?? 0,
         error: src.get("error") ?? 0,
+        /** 导入频道里服务器正在转推的路数 */
+        restreaming: Number(restreamRow?.n ?? 0),
       },
       todayNewUsers: Number(todayUserRow?.n ?? 0),
       todayRevenue: Number(todayRevRow?.s ?? 0),

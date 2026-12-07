@@ -15,6 +15,8 @@ interface ExternalSources {
   total: number;
   pulling: number;
   error: number;
+  /** 导入频道里服务器正在转推的路数（老版本服务端没有这个字段） */
+  restreaming?: number;
 }
 
 interface RecordingRoomStatus {
@@ -101,9 +103,9 @@ const SMALL_CARDS: { label: string; icon: string; value: (s: Stats) => string }[
   { label: "活跃会员", icon: "👑", value: (s) => String(s.vipCount ?? 0) },
   { label: "付费房", icon: "🎫", value: (s) => String(s.paidRooms ?? 0) },
   {
-    label: "免费直播源（拉流中）",
+    label: "导入频道（转推中）",
     icon: "📡",
-    value: (s) => `${s.externalSources?.pulling ?? 0}`,
+    value: (s) => String(s.externalSources?.restreaming ?? 0),
   },
   { label: "今日新增用户", icon: "🆕", value: (s) => String(s.todayNewUsers ?? 0) },
   {

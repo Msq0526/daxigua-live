@@ -1,25 +1,462 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
-import {
-  getRoom,
-  getRoomCheckFailed,
-  listRedirectRoomUrls,
-  setRoomCheckFailed,
-  setRoomStatus,
-} from "../common/room-store";
 import { writeAdminAuditLog } from "../common/audit";
+import { q } from "../common/mysql";
+import { setRoomCheckFailed, setRoomStatus } from "../common/room-store";
 import { config } from "../config/config";
+import { isDirectSourceUrl, OnDemandPullService } from "./on-demand-pull.service";
+import { PlazaPoolService } from "./plaza-pool.service";
+import { ThumbnailService } from "./thumbnail.service";
 
 /** 浏览器 UA：部分源站对无 UA/脚本 UA 直接断连，探测必须伪装真实浏览器 */
 export const PROBE_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-export interface HealthRoundStats {
+/** 服务刚启动时给所有在播频道的额外宽限：几百路转推同时起，慢的机器要等一会才出画面 */
+const BOOT_GRACE_MS = 60_000;
+/** 还没看到过它出画面的在播频道（刚被后台置回在播、转推还在对账里排队）：最多等这么久 */
+const FIRST_FRAME_MS = 40_000;
+/** 拉起转推后最多等这么久看服务器自己的流出不出画面 */
+const WARM_MS = 45_000;
+/** 重新拉起后这么久进程就已经没了（源连不上）：不用等满，直接算这次没成 */
+const WARM_FAST_FAIL_MS = 15_000;
+/** 房间名单（数据库）多久重新读一次 */
+const REGISTRY_TTL_MS = 15_000;
+
+export interface HealthStats {
+  /** 归这里管的导入频道数（没被封、源是第三方直链） */
   total: number;
-  probed: number;
-  alive: number;
-  dead: number;
-  markedDead: number;
-  recovered: number;
+  /** 在播：服务器自己转推出来的流有新画面 */
+  live: number;
+  /** 下架：源断了 */
+  offline: number;
+  /** 已经重新拉起来、在等出画面的 */
+  warming: number;
+  /** 多久没新画面算断流（毫秒） */
+  stallMs: number;
+  /** 最近一次看流服务器的时间 */
+  watchedAt: number;
+}
+
+/**
+ * 连续探不到第 failedProbes 次之后，隔多久再探一次（毫秒）：刚下线的查得勤，长期死的查得稀。
+ * 第 1 次失败 → 10 秒，之后 20、40、80 秒、2、4、8 分钟，第 8 次起固定 10 分钟一次。
+ */
+export function nextProbeDelayMs(failedProbes: number): number {
+  const steps = [10, 20, 40, 80, 120, 240, 480, 600];
+  return steps[Math.min(Math.max(failedProbes, 1), steps.length) - 1] * 1000;
+}
+
+/** 归这里管的导入频道（数据库里的那一行） */
+interface SrcRoom {
+  id: string;
+  url: string;
+  status: string;
+}
+
+interface OfflineRec {
+  since: number;
+  nextProbeAt: number;
+  /** 连续探不到（或探到了但服务器自己的流没出画面）的次数：决定下次隔多久再探 */
+  failed: number;
+  probing: boolean;
+}
+
+interface MtxPath {
+  ready: boolean;
+  bytesReceived?: number;
+}
+
+/**
+ * 导入频道的健康检查：看「服务器自己转推出来的流」，不去探源站。
+ *
+ * 在播的频道转推是常驻的（OnDemandPullService），所以判断它能不能看，只要看流服务器上
+ * 这一路流有没有新数据进来：每 5 秒看一次，超过 20 秒没有新画面就下架（广场立刻摘掉，
+ * 别的频道补上来），并把那路没有产出的转推停掉。
+ *
+ * 下架的频道按「刚下线的查得勤、长期死的查得稀」的节奏去探源（10 秒、20 秒、40 秒、80 秒、
+ * 2 分钟、4 分钟、8 分钟，之后 10 分钟一次）。探到源能播就重新拉起转推，但要等服务器自己的流
+ * 真的出了画面才把房间置回在播、回到广场——所以广场上的频道都是确认能正常播放的。
+ *
+ * 对源站的请求量比以前（每轮全量探一遍）少一个数量级：在播的频道一次都不用探。
+ *
+ * 流服务器控制接口不可达时这一轮不看，不动任何频道（宁可多留一会，也不误杀）。
+ */
+@Injectable()
+export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(RoomHealthService.name);
+  /** 频道名单：roomId → 数据库里的那一行 */
+  private readonly known = new Map<string, SrcRoom>();
+  private loadedAt = 0;
+  /** roomId → 上一次看到转推进程是什么时候起的；变了 = 转推重启过，字节数从头累计 */
+  private readonly procStart = new Map<string, number>();
+  /** roomId → 上一次看到的已收字节数（判断有没有新数据进来的基线） */
+  private readonly bytes = new Map<string, number>();
+  /** roomId → 最近一次看到服务器自己的流有新画面的时间（在播的频道用） */
+  private readonly advanceAt = new Map<string, number>();
+  /** 在播、但这次还没看到过它出画面的频道（等对账把转推拉起来） */
+  private readonly waiting = new Set<string>();
+  /** 下架的频道 */
+  private readonly offline = new Map<string, OfflineRec>();
+  /** 重新拉起来了、在等出画面的频道：roomId → 拉起的时间 */
+  private readonly warming = new Map<string, number>();
+
+  private watchTimer: NodeJS.Timeout | null = null;
+  private probeTimer: NodeJS.Timeout | null = null;
+  private watching = false;
+  private probing = false;
+  private readonly bootAt = Date.now();
+  private warnedNoBytes = false;
+  lastStats: HealthStats | null = null;
+
+  constructor(
+    private readonly od: OnDemandPullService,
+    private readonly thumbs: ThumbnailService,
+    private readonly plaza?: PlazaPoolService,
+  ) {}
+
+  async onModuleInit(): Promise<void> {
+    if (!config.roomHealthEnabled) {
+      this.logger.log("导入频道健康检查已禁用（ROOM_HEALTH_ENABLED=false）");
+      return;
+    }
+    // 等转推先起来（它启动 5 秒后开始拉），再开始看
+    const first = setTimeout(() => void this.watchTick(), 8_000);
+    first.unref?.();
+    this.watchTimer = setInterval(
+      () => void this.watchTick().catch((e: unknown) => {
+        this.logger.error(`看流失败: ${e instanceof Error ? e.message : String(e)}`);
+      }),
+      Math.max(1000, config.roomHealthWatchMs),
+    );
+    this.watchTimer.unref?.();
+    this.probeTimer = setInterval(
+      () =>
+        void this.probeTick().catch((e: unknown) => {
+          this.logger.error(`探源失败: ${e instanceof Error ? e.message : String(e)}`);
+        }),
+      5_000,
+    );
+    this.probeTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    if (this.probeTimer) clearInterval(this.probeTimer);
+    this.watchTimer = null;
+    this.probeTimer = null;
+  }
+
+  /** 后台「立即检查」：马上看一轮服务器自己的流，下架的频道也全部马上探一遍 */
+  async triggerNow(): Promise<HealthStats> {
+    if (!config.roomHealthEnabled) {
+      return { total: 0, live: 0, offline: 0, warming: 0, stallMs: config.roomHealthStallMs, watchedAt: 0 };
+    }
+    this.loadedAt = 0; // 名单强制重读
+    await this.watchTick();
+    await this.probeTick(true);
+    const empty: HealthStats = {
+      total: this.known.size,
+      live: 0,
+      offline: this.offline.size,
+      warming: this.warming.size,
+      stallMs: config.roomHealthStallMs,
+      watchedAt: this.lastStats?.watchedAt ?? 0,
+    };
+    const stats = this.lastStats ?? empty;
+    await writeAdminAuditLog("room_health_round", "system", {
+      trigger: "manual",
+      ...stats,
+    }).catch(() => undefined);
+    return stats;
+  }
+
+  /** 流服务器上的全部路径：name → { ready, bytesReceived }；控制接口不可达返回 null */
+  private async listPaths(): Promise<Map<string, MtxPath> | null> {
+    try {
+      const res = await fetch(`${config.mediamtxApi}/v3/paths/list`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as {
+        items?: Array<{ name?: string; ready?: boolean; bytesReceived?: number }>;
+      };
+      const map = new Map<string, MtxPath>();
+      for (const it of body.items ?? []) {
+        if (it.name) map.set(it.name, { ready: it.ready === true, bytesReceived: it.bytesReceived });
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 重新读频道名单，认出新导入的、被删的、被别处改过状态的 */
+  private async reloadRegistry(): Promise<void> {
+    const now = Date.now();
+    if (now - this.loadedAt < REGISTRY_TTL_MS) return;
+    const rows = await q<{ id: string; playback_url: string | null; status: string; banned: number }>(
+      `SELECT id, playback_url, status, banned FROM rooms
+        WHERE room_type = 'redirect' AND playback_url IS NOT NULL AND playback_url <> ''`,
+    );
+      const seen = new Set<string>();
+      for (const r of rows) {
+        // 被封的、播放地址不是第三方直链的（后台「外部直播源」的房间由那边自己管）不归这里
+        if (r.banned || !isDirectSourceUrl(r.playback_url)) continue;
+        const id = r.id;
+        seen.add(id);
+        const next: SrcRoom = { id, url: r.playback_url, status: r.status };
+        const prev = this.known.get(id);
+        if (prev && prev.status === next.status && prev.url === next.url) continue;
+        if (!prev || prev.url !== next.url) {
+          // 第一次认出 / 源地址被刷新了（新签名，转推会被对账重启）：基线作废重新取
+          this.bytes.delete(id);
+          this.procStart.delete(id);
+        }
+        if (!prev) {
+          if (next.status === "active") {
+            // 服务启动时就已经在播的：等它出画面
+            this.waiting.add(id);
+            this.advanceAt.set(id, now);
+          } else {
+            // 刚导入的 / 上次就是下架的：马上探一次
+            this.offline.set(id, { since: now, nextProbeAt: now, failed: 0, probing: false });
+          }
+        } else if (prev.status !== next.status) {
+          if (next.status === "active") {
+            // 被别处置回了在播（后台批量刷新）：按在播处理，但一样要等服务器自己的流出画面
+            this.offline.delete(id);
+            this.warming.delete(id);
+            this.waiting.add(id);
+            this.advanceAt.set(id, now);
+          } else {
+            // 被别处置为不在播（后台强推下播）：记为下架，交给探源
+            this.warming.delete(id);
+            this.waiting.delete(id);
+            this.advanceAt.delete(id);
+            this.offline.set(id, { since: now, nextProbeAt: now, failed: 0, probing: false });
+          }
+        }
+        this.known.set(id, next);
+      }
+      for (const id of [...this.known.keys()]) {
+        if (seen.has(id)) continue;
+        this.known.delete(id);
+        this.procStart.delete(id);
+        this.bytes.delete(id);
+        this.advanceAt.delete(id);
+        this.waiting.delete(id);
+        this.offline.delete(id);
+        this.warming.delete(id);
+      }
+      this.loadedAt = now;
+    }
+
+  /** 看一轮服务器自己的流：有新画面的算在播，太久没动的下架，等出画面的确认上架 */
+  private async watchTick(): Promise<HealthStats | null> {
+    if (this.watching) return null;
+    this.watching = true;
+    try {
+      await this.reloadRegistry();
+      const paths = await this.listPaths();
+      if (!paths) {
+        this.logger.warn("流服务器控制接口不可达，这一轮不看（不动任何频道的上下架）");
+        return null;
+      }
+      const now = Date.now();
+      let live = 0;
+      let warming = 0;
+      let idleNoPull = 0;
+      for (const room of this.known.values()) {
+        const warmSince = this.warming.get(room.id);
+        if (this.offline.has(room.id) && warmSince === undefined) continue; // 下架的交给探源
+        const startedAt = this.od.pullStartedAt(room.id);
+        if (startedAt === undefined && warmSince === undefined && !this.od.alwaysOnMode) {
+          idleNoPull += 1; // 按需模式：没人在看的频道没有转推，既不算在播也不算下架
+          continue;
+        }
+
+        // 转推重启过（进程换了一个，字节数从头累计）→ 基线作废，重新取
+        const knownStart = this.procStart.get(room.id);
+        if (startedAt !== knownStart) {
+          if (knownStart !== undefined && startedAt !== undefined) this.bytes.delete(room.id);
+          if (startedAt === undefined) this.procStart.delete(room.id);
+          else this.procStart.set(room.id, startedAt);
+        }
+
+        const p = paths.get(`od_${room.id}`);
+        let advanced = false;
+        if (p?.ready) {
+          if (typeof p.bytesReceived !== "number") {
+            // 这版流服务器的接口没有字节数：只能按「路径就绪」算，看不出「连着但不出画面」
+            if (!this.warnedNoBytes) {
+              this.warnedNoBytes = true;
+              this.logger.warn("流服务器接口没有返回字节数，健康检查退化为只看路径是否就绪");
+            }
+            advanced = true;
+          } else {
+            const prev = this.bytes.get(room.id);
+            if (prev === undefined) {
+              this.bytes.set(room.id, p.bytesReceived); // 第一次只记基线
+            } else if (p.bytesReceived > prev) {
+              this.bytes.set(room.id, p.bytesReceived);
+              advanced = true;
+            } else if (p.bytesReceived > 0 && p.bytesReceived < prev) {
+              // 字节数变小 = 流服务器自己重启过、计数从头来（有新数据进来才会有计数）：基线作废重新取
+              this.bytes.set(room.id, p.bytesReceived);
+              advanced = true;
+            }
+          }
+        }
+
+        if (advanced) {
+          this.advanceAt.set(room.id, now);
+          this.waiting.delete(room.id);
+          if (warmSince !== undefined) await this.markOnline(room, now);
+          live += 1;
+          continue;
+        }
+
+        // 重新拉起后这么久进程就已经没了（源连不上）：不用等满，直接算这次没成
+        if (warmSince !== undefined && startedAt === undefined && now - warmSince > WARM_FAST_FAIL_MS) {
+          await this.markOffline(room, now, true);
+          continue;
+        }
+
+        const since = warmSince ?? this.advanceAt.get(room.id) ?? now;
+        // 等出画面的最多等 WARM_MS；在播的严格按 stallMs 算断流。
+        // 两种情况多给一点时间：服务刚启动（几百路转推同时起），以及还没看到过它出画面、转推在对账里排队的
+        const limit =
+          warmSince !== undefined
+            ? WARM_MS
+            : Math.max(
+                config.roomHealthStallMs,
+                this.bootAt + BOOT_GRACE_MS - since,
+                this.waiting.has(room.id) ? FIRST_FRAME_MS : 0,
+              );
+        if (now - since <= limit) {
+          if (warmSince !== undefined) warming += 1;
+          else live += 1;
+          continue;
+        }
+        await this.markOffline(room, now, warmSince !== undefined);
+      }
+
+      const stats: HealthStats = {
+        total: this.known.size,
+        live,
+        offline: this.known.size - live - warming - idleNoPull,
+        warming,
+        stallMs: config.roomHealthStallMs,
+        watchedAt: now,
+      };
+      this.lastStats = stats;
+      return stats;
+    } finally {
+      this.watching = false;
+    }
+  }
+
+  /** 到点该探的下架频道探一遍（并发受限；失败得越多的越往后排） */
+  private async probeTick(force = false): Promise<void> {
+    if (this.probing) return;
+    this.probing = true;
+    try {
+      await this.reloadRegistry();
+      const now = Date.now();
+      const due: Array<{ room: SrcRoom; rec: OfflineRec }> = [];
+      for (const [id, rec] of this.offline) {
+        const room = this.known.get(id);
+        if (!room || rec.probing || this.warming.has(id)) continue;
+        if (force || rec.nextProbeAt <= now) due.push({ room, rec });
+      }
+      due.sort((a, b) => a.rec.failed - b.rec.failed);
+      let next = 0;
+      const worker = async () => {
+        while (next < due.length) {
+          const { room, rec } = due[next++];
+          await this.probeOne(room, rec).catch((e: unknown) => {
+            this.logger.warn(`[${room.id}] 探源异常: ${e instanceof Error ? e.message : String(e)}`);
+          });
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(Math.max(1, config.roomHealthConcurrency), due.length) }, worker),
+      );
+    } finally {
+      this.probing = false;
+    }
+  }
+
+  /** 探一个下架的频道：源能播就重新拉起转推、等它出画面；探不到就按间隔排下一次 */
+  private async probeOne(room: SrcRoom, rec: OfflineRec): Promise<void> {
+    rec.probing = true;
+    try {
+      const timeout = config.roomHealthTimeoutMs;
+      const ok = (await probeUrlOnce(room.url, timeout))
+        ? await probePlayable(room.url, timeout)
+        : false;
+      if (this.offline.get(room.id) !== rec) return; // 探的过程中状态已经变了（被删 / 被置回在播）
+      if (ok && (await this.od.restartPull(room.id, room.url))) {
+        this.bytes.delete(room.id);
+        this.procStart.delete(room.id);
+        this.warming.set(room.id, Date.now());
+        this.logger.log(`[${room.id}] 源恢复了，重新拉起转推，等服务器自己的流出画面`);
+        return;
+      }
+      rec.failed += 1;
+      rec.nextProbeAt = Date.now() + nextProbeDelayMs(rec.failed);
+    } finally {
+      rec.probing = false;
+    }
+  }
+
+  /** 服务器自己的流出画面了：置回在播、回到广场，让封面服务截这一场的封面 */
+  private async markOnline(room: SrcRoom, now: number): Promise<void> {
+    this.warming.delete(room.id);
+    this.offline.delete(room.id);
+    this.advanceAt.set(room.id, now);
+    room.status = "active";
+    await setRoomCheckFailed(room.id, false).catch(() => undefined);
+    await setRoomStatus(room.id, "active").catch(() => undefined);
+    this.thumbs.onLive(room.id, now);
+    // 广场马上重算：这个频道立刻回到广场上
+    void this.plaza?.refresh().catch(() => undefined);
+  }
+
+  /**
+   * 下架：房间置为不在播 + 标记检查失败（广场 / 列表都不再返回），停掉那路没有产出的转推，
+   * 排进探源队列。fromWarming = 这次是「探到源了、重新拉起来了，但没出画面」：
+   * 这种源（索引还在、流已经不动）要按间隔越探越稀，不能一直重试。
+   */
+  private async markOffline(room: SrcRoom, now: number, fromWarming: boolean): Promise<void> {
+    const prev = this.offline.get(room.id);
+    const failed = fromWarming && prev ? prev.failed + 1 : 0;
+    const wasActive = room.status === "active";
+    this.warming.delete(room.id);
+    this.waiting.delete(room.id);
+    this.advanceAt.delete(room.id);
+    this.bytes.delete(room.id);
+    this.od.stopPull(room.id);
+    this.offline.set(room.id, {
+      since: prev?.since ?? now,
+      failed,
+      nextProbeAt: fromWarming ? now + nextProbeDelayMs(failed) : now,
+      probing: false,
+    });
+    this.thumbs.onOffline(room.id);
+    room.status = "idle";
+    if (wasActive) {
+      this.logger.warn(
+        `[${room.id}] 服务器上的流超过 ${Math.round(config.roomHealthStallMs / 1000)} 秒没有新画面，下架`,
+      );
+    }
+    await setRoomCheckFailed(room.id, true).catch(() => undefined);
+    if (wasActive) {
+      await setRoomStatus(room.id, "idle").catch(() => undefined);
+      // 广场马上重算：这个频道立刻从广场上摘掉，由别的补上
+      void this.plaza?.refresh().catch(() => undefined);
+    }
+  }
 }
 
 /**
@@ -68,165 +505,6 @@ export async function probeUrlOnce(url: string, timeoutMs: number): Promise<bool
     }
   }
   return false;
-}
-
-/**
- * 死链健康检查服务：定时批量探测 redirect 房 playback_url（Interval 默认 3 分钟，可配置）。
- * 连续 2 次不可达 → rooms.last_check_failed=1（/room/list 对该类房不返回，不能看的不展示）；
- * 连续失败后任一轮恢复可达 → 清标记。即 3 分钟/轮 × 2 轮 ≈ **6 分钟内下线**（用户拍板提速）。
- *
- * 「连续 2 次」的表达：DB 单列 last_check_failed + 进程内挂起表 pendingFail——
- * 未标记房第一次失败 → 挂起（pendingFail+1）；挂起房再失败 → 落标记；
- * 标记房成功 → 清标记。挂起表是进程态，重启后从 0 重新累计（无害：只延迟一轮落标记）。
- */
-@Injectable()
-export class RoomHealthService implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(RoomHealthService.name);
-  private timer: NodeJS.Timeout | null = null;
-  private running = false;
-  /** 进程内挂起表：roomId → 已连续失败次数 */
-  private readonly pendingFail = new Map<string, number>();
-  /** 最近一轮统计（启动首轮完成后有值） */
-  lastStats: (HealthRoundStats & { trigger: string; finishedAt: number; durationMs: number }) | null =
-    null;
-
-  async onModuleInit(): Promise<void> {
-    if (!config.roomHealthEnabled) {
-      this.logger.log("room-health 已禁用（ROOM_HEALTH_ENABLED=false）");
-      return;
-    }
-    // 首轮全量探测立即后台执行（redirect 房多时并发 10 需几分钟，不阻塞启动）
-    void this.runRound("startup").catch((e: unknown) => {
-      this.logger.error(`首轮探测失败: ${e instanceof Error ? e.message : String(e)}`);
-    });
-    this.timer = setInterval(() => void this.runRound("interval"), config.roomHealthIntervalMs);
-    // 不持有事件循环：进程可正常退出
-    this.timer.unref?.();
-  }
-
-  onModuleDestroy(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-  }
-
-  async runRound(
-    trigger: "startup" | "interval" | "manual" = "manual",
-  ): Promise<HealthRoundStats> {
-    if (this.running) {
-      // 上一轮未结束（首轮 501 房要几分钟）则跳过本轮，避免叠加探测
-      this.logger.warn("上一轮探测未结束，跳过本轮");
-      return { total: 0, probed: 0, alive: 0, dead: 0, markedDead: 0, recovered: 0 };
-    }
-    this.running = true;
-    const startedAt = Date.now();
-    try {
-      const rooms = await listRedirectRoomUrls();
-      const stats: HealthRoundStats = {
-        total: rooms.length,
-        probed: 0,
-        alive: 0,
-        dead: 0,
-        markedDead: 0,
-        recovered: 0,
-      };
-
-      const processRoom = async (roomId: string, url: string | null): Promise<void> => {
-        const wasMarked = await getRoomCheckFailed(roomId);
-        let ok: boolean;
-        if (url) {
-          stats.probed += 1;
-          // external 源房存的是相对播放地址（/hls/ext_x/index.m3u8）：fetch 不接受相对 URL，必须补全。
-          // /hls/ 开头的直接探 MediaMTX 本机（流服务器的鉴权对本机来源放行）——
-          // 不能再走 appBaseUrl 的 /hls 反代：反代现在要求带播放凭据，服务端自己的探活会被 403，
-          // 结果就是所有 external 源房被判死、3 分钟内全部下线。
-          // 其它相对路径仍按 appBaseUrl 补全（否则健康房恒判死）。
-          const absolute = /^https?:\/\//i.test(url)
-            ? url
-            : url.startsWith("/hls/")
-              ? `${config.hlsProxyTarget.replace(/\/+$/, "")}${url.slice(4)}`
-              : `${(config.appBaseUrl ?? "").replace(/\/+$/, "")}${url.startsWith("/") ? "" : "/"}${url}`;
-          // 深探测：轻探测(HTTP 200)过不掉「索引 cached 200 但流已断」的僵死房——
-          // 那类房状态 active 却拉不到分片，观众点开永久转圈。probePlayable 取最新分片验证
-          // （>10KB 视为真有流），对自托管 MediaMTX 路径开销可控（本机回环 + 20s 缓存不了也才一帧）。
-          const light = await probeUrlOnce(absolute, config.roomHealthTimeoutMs);
-          ok = light ? await probePlayable(absolute, config.roomHealthTimeoutMs) : false;
-        } else {
-          // 无播放地址：直接视为不可达，不消耗网络探测
-          ok = false;
-        }
-        if (ok) {
-          stats.alive += 1;
-          this.pendingFail.delete(roomId);
-          if (wasMarked) {
-            stats.recovered += 1;
-            await setRoomCheckFailed(roomId, false);
-          }
-          // 双向对账：探测通过 = MediaMTX 上有真实分片（ffmpeg 在推流），但房间可能仍是
-          // idle——如启动竞态（startPull 置 active 后、流 ready 前被 RoomReconciler 打回 idle）。
-          // 流活着就把房间拉回 active，广场/列表恢复展示；只对 redirect 房生效（探测范围即 redirect）。
-          const room = await getRoom(roomId).catch(() => null);
-          if (room && room.status !== "active") {
-            await setRoomStatus(roomId, "active").catch(() => undefined);
-          }
-          return;
-        }
-        stats.dead += 1;
-        if (wasMarked) {
-          // 持续失败：保持标记不重写；并确保房间下线（僵死 ffmpeg 不退出时状态滞留 active → 广场挂着无流房）
-          const room = await getRoom(roomId).catch(() => null);
-          if (room?.status === "active") await setRoomStatus(roomId, "idle").catch(() => undefined);
-          return;
-        }
-        const prev = this.pendingFail.get(roomId) ?? 0;
-        if (prev + 1 >= 2) {
-          stats.markedDead += 1;
-          await setRoomCheckFailed(roomId, true);
-          // 同步置 idle：广场/列表立刻摘除（不能看的不展示）
-          await setRoomStatus(roomId, "idle").catch(() => undefined);
-          this.pendingFail.delete(roomId);
-        } else {
-          this.pendingFail.set(roomId, prev + 1);
-        }
-      };
-
-      // 并发窗口（默认 10）
-      const concurrency = Math.max(1, config.roomHealthConcurrency);
-      for (let i = 0; i < rooms.length; i += concurrency) {
-        const batch = rooms.slice(i, i + concurrency);
-        await Promise.all(
-          batch.map((r) =>
-            processRoom(r.id, r.playbackUrl).catch((e: unknown) => {
-              this.logger.warn(
-                `[${r.id}] 探测异常: ${e instanceof Error ? e.message : String(e)}`,
-              );
-            }),
-          ),
-        );
-      }
-
-      const durationMs = Date.now() - startedAt;
-      this.lastStats = { ...stats, trigger, finishedAt: Date.now(), durationMs };
-      this.logger.log(
-        `探测完成(${trigger}) 总=${stats.total} 探测=${stats.probed} 活=${stats.alive} ` +
-          `死=${stats.dead} 新标记=${stats.markedDead} 恢复=${stats.recovered} ` +
-          `挂起=${this.pendingFail.size} 耗时=${(durationMs / 1000).toFixed(1)}s`,
-      );
-      // 探测结果写审计（system 触发），后台审计日志可见每轮健康状态
-      await writeAdminAuditLog("room_health_round", "system", {
-        trigger,
-        ...stats,
-        durationMs,
-      }).catch(() => undefined);
-      return stats;
-    } finally {
-      this.running = false;
-    }
-  }
-
-  /** admin 手动立即触发一轮 */
-  async triggerNow(): Promise<HealthRoundStats> {
-    return this.runRound("manual");
-  }
 }
 
 /**

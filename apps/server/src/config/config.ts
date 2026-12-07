@@ -110,17 +110,22 @@ export const config = {
   // ffprobe（检测上传视频的编码 / 时长）：留空 = 与 ffmpeg 同目录下的 ffprobe（没有就只按原样保留，不做转换）
   ffprobePath: env("FFPROBE_PATH", ""),
   recordingDir: env("RECORDING_DIR", "./recordings"),
+  // 直播封面（一场一张，截好存成图片文件）：默认放在录像目录下的 thumbnails/，跟录像数据卷走
+  thumbnailDir: env("THUMBNAIL_DIR", ""),
+
   // 后台上传的视频：分片临时文件、原片、成品、封面都放在这个目录（Docker 部署挂在数据卷 videos 上）
   vodDir: env("VOD_DIR", "./videos"),
 
-  // ── redirect 房死链健康检查（room-health）──────────────
-  // 定时探测 redirect 房 playback_url；连续 2 次不可达标记 last_check_failed=1（广场不返回）
+  // ── 导入频道健康检查（room-health）─────────────────────
+  // 「在播」的判据是服务器自己转推出来的流有没有新画面；源断了房间下架，源恢复后自动重新上架
   roomHealthEnabled: env("ROOM_HEALTH_ENABLED", "true") === "true",
-  // 探测轮询间隔（毫秒），默认 45s（连续 2 次不可达 ≈ 90s 内下线；僵死/等待信号房快速摘除出广场）
-  roomHealthIntervalMs: envInt("ROOM_HEALTH_INTERVAL_MS", 45_000),
-  // 单条探测超时（毫秒）
+  // 多久看一次服务器自己的流（毫秒），默认 5s
+  roomHealthWatchMs: envInt("ROOM_HEALTH_WATCH_MS", 5000),
+  // 服务器上的流超过这么久没有新画面就下架（毫秒），默认 20s
+  roomHealthStallMs: envInt("ROOM_HEALTH_STALL_MS", 20_000),
+  // 下架的频道去探源时的单次超时（毫秒）
   roomHealthTimeoutMs: envInt("ROOM_HEALTH_TIMEOUT_MS", 5000),
-  // 首轮/每轮并发数
+  // 同时探源的并发数
   roomHealthConcurrency: envInt("ROOM_HEALTH_CONCURRENCY", 10),
 
   // ── 源目录自动同步 ────────────────────────────────────

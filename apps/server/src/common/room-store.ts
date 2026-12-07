@@ -166,14 +166,21 @@ export async function setRoomField(
 }
 
 export async function setRoomStatus(roomId: string, status: RoomStatus): Promise<void> {
-  await exec("UPDATE rooms SET status = ?, updated_at = ? WHERE id = ?", [
-    status,
-    Date.now(),
-    roomId,
-  ]);
+  const now = Date.now();
+  if (status === "active") {
+    // 变成在播的同时记下时间：广场按它给「刚开播 / 刚恢复」的房间排前面
+    await exec("UPDATE rooms SET status = ?, last_ok_at = ?, updated_at = ? WHERE id = ?", [
+      status,
+      now,
+      now,
+      roomId,
+    ]);
+  } else {
+    await exec("UPDATE rooms SET status = ?, updated_at = ? WHERE id = ?", [status, now, roomId]);
+  }
   // 开播/下播立即反映到列表（绕过列表 3s 缓存）
   invalidateCache("rooms:list:");
-  publishEvent(EVT.ROOM_STATUS, { roomId, status, ts: Date.now() });
+  publishEvent(EVT.ROOM_STATUS, { roomId, status, ts: now });
 }
 
 /** 重置推流：一次更新流相关字段 */
@@ -407,28 +414,16 @@ export async function deleteRoomsBatch(roomIds: string[]): Promise<void> {
 
 /* ---------------- redirect 房死链健康检查（room-health） ---------------- */
 
-/** 全量 redirect 房（id + playback_url）：定时探测死链用 */
-export async function listRedirectRoomUrls(): Promise<
-  Array<{ id: string; playbackUrl: string | null }>
-> {
-  const rows = await q<{ id: string; playback_url: string | null }>(
-    `SELECT id, playback_url FROM rooms WHERE room_type = 'redirect' AND banned = 0`,
-  );
-  return rows.map((r) => ({ id: r.id, playbackUrl: r.playback_url ?? null }));
-}
-
-/** 单个 redirect 房的探测可达状态（0/1），无记录视为未标记 */
-export async function getRoomCheckFailed(roomId: string): Promise<boolean> {
-  const row = await q1<{ last_check_failed: number }>(
-    `SELECT last_check_failed FROM rooms WHERE id = ? LIMIT 1`,
-    [roomId],
-  );
-  return Number(row?.last_check_failed ?? 0) === 1;
-}
-
-/** 写死链标记：failed=true 连续2次不可达；false=恢复可达清标记 */
+/** 写死链标记：failed=true 源断了（广场 / 列表不返回）；false=恢复，清标记并记下这一场开始的时间 */
 export async function setRoomCheckFailed(roomId: string, failed: boolean): Promise<void> {
-  await exec(`UPDATE rooms SET last_check_failed = ? WHERE id = ?`, [failed ? 1 : 0, roomId]);
+  if (failed) {
+    await exec(`UPDATE rooms SET last_check_failed = 1 WHERE id = ?`, [roomId]);
+    return;
+  }
+  await exec(`UPDATE rooms SET last_check_failed = 0, last_ok_at = ? WHERE id = ?`, [
+    Date.now(),
+    roomId,
+  ]);
 }
 
 /** 绑定推流 key：房间已存在则更新 stream_key */
