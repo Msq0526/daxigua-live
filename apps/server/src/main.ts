@@ -263,6 +263,11 @@ async function bootstrap(): Promise<void> {
   fs.mkdirSync(qrDir, { recursive: true });
   app.useStaticAssets(qrDir, { prefix: "/uploads-qr" });
 
+  // 付款截图目录：用户提交收款码订单时上传的转账凭证。
+  // 不公开静态托管（截图里有转账信息），后台通过 /api/admin/claim-shot/<文件名> 鉴权读取
+  const claimShotDir = path.resolve(process.cwd(), "apps/server/uploads/claims");
+  fs.mkdirSync(claimShotDir, { recursive: true });
+
   // 单端口一体化：托管前端构建产物 + SPA 回退（目录与「最新安装包」接口共用同一个常量）
   const webDist = WEB_DIST_DIR;
   const hasWeb = fs.existsSync(path.join(webDist, "index.html"));

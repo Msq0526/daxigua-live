@@ -1,5 +1,8 @@
 import { Injectable } from "@nestjs/common";
 import * as bcrypt from "bcryptjs";
+import fs from "node:fs";
+import path from "node:path";
+import type { Response } from "express";
 import { ErrorCode, Keys } from "@starlive/shared";
 import { invalidateAdminContext, resolveAdmin } from "../common/admin";
 import { genId, writeAdminAuditLog } from "../common/audit";
@@ -22,16 +25,23 @@ import { getPaymentOrder, getWithdrawal } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
-import { getUserById, setUserField } from "../common/user-store";
+import { getUserById, getUsersByIds, setUserField } from "../common/user-store";
 import { getUserAdminPerms, setUserAdminPerms, clearUserAdminPerms } from "../common/user-admin-perms";
 import { recordingWorkerAlive } from "../common/recording-config";
 import { ModerationService } from "../moderation/moderation.service";
 import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
-import { WalletService } from "../wallet/wallet.service";
+import { CLAIM_SHOT_DIR, WalletService } from "../wallet/wallet.service";
 
 /** 敏感词条数上限：每条弹幕都要过一遍全部词条，太多了会拖慢发言 */
 const MAX_SENSITIVE_WORDS = 2000;
+
+/** 订单号里用的申请日期（本地时区）：YYYYMMDD */
+function ymdOf(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+}
 
 @Injectable()
 export class AdminService {
@@ -853,22 +863,42 @@ export class AdminService {
   /** 订单列表（收款码渠道默认看"待核对"，也可按状态 / 通道过滤） */
   async listOrders(status?: string, provider?: string) {
     const rows = await this.wallet.adminListOrders(status as never, 200, provider);
-    return rows.map((o) => ({
-      id: o.orderId,
-      userId: o.userId,
-      amount: o.amount,
-      coins: o.coins,
-      provider: o.provider,
-      status: o.status,
-      remarkCode: o.remarkCode,
-      payerNote: o.payerNote,
-      screenshotUrl: o.screenshotUrl,
-      reviewedBy: o.reviewedBy,
-      reviewedAt: o.reviewedAt,
-      tradeNo: o.tradeNo,
-      paidAt: o.paidAt,
-      createdAt: o.createdAt,
-    }));
+    // 充值申请人：带上用户名 / 昵称；只显示 u_xxx 后台看不出是谁
+    const ids = [...new Set(rows.map((o) => o.userId))];
+    const users = await getUsersByIds(ids);
+    return rows.map((o) => {
+      const u = users.get(o.userId);
+      return {
+        id: o.orderId,
+        // 后台看的可读订单号：申请时间戳_申请日期_订单ID。内部 ID 不动——网关的 out_trade_no 有长度限制
+        displayNo: `${o.createdAt}_${ymdOf(o.createdAt)}_${o.orderId}`,
+        userId: o.userId,
+        userName: u?.name ?? "",
+        username: u?.username ?? "",
+        amount: o.amount,
+        coins: o.coins,
+        provider: o.provider,
+        status: o.status,
+        remarkCode: o.remarkCode,
+        payerNote: o.payerNote,
+        screenshotUrl: o.screenshotUrl,
+        reviewedBy: o.reviewedBy,
+        reviewedAt: o.reviewedAt,
+        tradeNo: o.tradeNo,
+        paidAt: o.paidAt,
+        createdAt: o.createdAt,
+      };
+    });
+  }
+
+  /** 付款截图（用户上传的转账凭证）：只给有订单查看权限的管理员看，不公开静态托管 */
+  sendClaimShot(file: string, res: Response) {
+    if (!/^clm_[a-z0-9]+_[a-f0-9]{8}\.(png|jpe?g|webp)$/i.test(file)) {
+      throw new BizException(ErrorCode.NOT_FOUND, "截图不存在", 404);
+    }
+    const p = path.join(CLAIM_SHOT_DIR, file);
+    if (!fs.existsSync(p)) throw new BizException(ErrorCode.NOT_FOUND, "截图不存在", 404);
+    res.sendFile(p);
   }
 
   /** 收款码核账：驳回（未收到款/信息不符） */

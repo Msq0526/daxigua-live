@@ -8,9 +8,12 @@ import {
   Query,
   Req,
   Res,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
   type RawBodyRequest,
 } from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { AuthGuard, type AuthedRequest } from "../common/guards";
 import { assertRateLimit } from "../common/rate-limit";
@@ -84,6 +87,18 @@ export class WalletController {
       payerNote: body.payerNote,
       screenshotUrl: body.screenshotUrl,
     });
+  }
+
+  /** 用户上传付款截图（收款码订单）：multipart field=file → { url }，提交核对时随 screenshotUrl 带上 */
+  @Post("payment/claim-shot")
+  @UseGuards(AuthGuard)
+  @UseInterceptors(FileInterceptor("file", { limits: { fileSize: 5 * 1024 * 1024 } }))
+  async claimShot(
+    @Req() req: AuthedRequest,
+    @UploadedFile() file: { mimetype?: string; size?: number; buffer?: Buffer } | undefined,
+  ) {
+    await assertRateLimit(`claim-shot:${req.user!.sub}`, 20, 60, "上传太频繁，请稍后再试");
+    return this.wallet.saveClaimScreenshot(file);
   }
 
   @Post("payment/order-sync")

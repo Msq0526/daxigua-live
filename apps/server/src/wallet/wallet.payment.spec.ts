@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { ErrorCode } from "@starlive/shared";
 
 /**
@@ -165,8 +167,7 @@ vi.mock("../common/level-store", () => ({
   onRecharge: vi.fn(async () => null),
 }));
 
-import { WalletService, MAX_ORDER_COINS, validScreenshotUrl } from "./wallet.service";
-import { PaymentService } from "../payment/payment.service";
+import { WalletService, MAX_ORDER_COINS, CLAIM_SHOT_DIR, validScreenshotUrl } from "./wallet.service";import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
 import { createPaymentOrder, listPaymentOrders, markPaymentOrderPaid } from "../common/payment-store";
 
@@ -466,6 +467,35 @@ describe("claimOrder：用户提交「我已转账」", () => {
     expect(validScreenshotUrl("")).toBeUndefined();
     expect(validScreenshotUrl("   ")).toBeUndefined();
     expect(validScreenshotUrl(" /uploads-a/2026/12/x.webp ")).toBe("/uploads-a/2026/12/x.webp");
+  });
+});
+
+describe("saveClaimScreenshot：用户上传付款截图", () => {
+  const png = () =>
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("test")]);
+
+  it("非图片 / 伪装扩展名 / 超过 5MB 都拒绝", () => {
+    const svc = newService();
+    expect(() => svc.saveClaimScreenshot(undefined)).toThrow("仅支持 png/jpeg/webp 图片");
+    expect(() => svc.saveClaimScreenshot({ mimetype: "text/plain", size: 10, buffer: Buffer.from("hi") })).toThrow(
+      "仅支持",
+    );
+    expect(() => svc.saveClaimScreenshot({ mimetype: "image/png", size: 10, buffer: Buffer.from("notpng") })).toThrow(
+      "图片内容与类型不符",
+    );
+    expect(() =>
+      svc.saveClaimScreenshot({ mimetype: "image/png", size: 6 * 1024 * 1024, buffer: png() }),
+    ).toThrow("不能超过 5MB");
+  });
+
+  it("png 存到 uploads/claims，返回 /uploads-shot 地址（claim 的截图白名单认这个路径）", () => {
+    const svc = newService();
+    const buf = png();
+    const r = svc.saveClaimScreenshot({ mimetype: "image/png", size: buf.length, buffer: buf });
+    expect(r.url).toMatch(/^\/uploads-shot\/clm_[a-z0-9]+_[a-f0-9]{8}\.png$/);
+    expect(validScreenshotUrl(r.url)).toBe(r.url);
+    expect(fs.existsSync(path.join(CLAIM_SHOT_DIR, path.basename(r.url)))).toBe(true);
+    fs.rmSync(path.join(CLAIM_SHOT_DIR, path.basename(r.url)), { force: true });
   });
 });
 

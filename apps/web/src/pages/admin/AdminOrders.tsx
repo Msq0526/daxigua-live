@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
 import Pagination, { pageCountOf, paginate } from "../../components/Pagination";
-import { get, post } from "../../lib/api";
+import { API_BASE, get, post } from "../../lib/api";
 import { downloadCsv } from "../../lib/csv";
 
 interface Order {
   id: string;
+  /** 后台展示用的可读订单号：申请时间戳_申请日期_订单ID */
+  displayNo?: string;
   userId: string;
+  userName?: string;
+  username?: string;
   amount: number;
   coins: number;
   provider: string;
@@ -59,6 +63,14 @@ function safeScreenshotUrl(raw?: string): string | null {
   return null;
 }
 
+/** 本站上传的付款截图不公开托管：换成带管理员权限校验的读取地址（同源自动带登录 Cookie） */
+function shotSrc(url: string): string {
+  if (url.startsWith("/uploads-shot/")) {
+    return `${API_BASE}/api/admin/claim-shot/${encodeURIComponent(url.slice("/uploads-shot/".length))}`;
+  }
+  return url;
+}
+
 const PAGE_SIZE = 20;
 const fmtTime = (ts?: number) =>
   ts ? new Date(ts).toLocaleString("zh-CN", { hour12: false }) : "";
@@ -68,6 +80,12 @@ const fmtShort = (ts?: number) => {
   if (!ts) return "";
   const d = new Date(ts);
   return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+/** 后台展示的订单号（老接口没下发 displayNo 时按同样规则补一个） */
+const fmtOrderNo = (o: Order) => o.displayNo ?? `${o.createdAt}_${fmtYmd(o.createdAt)}_${o.id}`;
+const fmtYmd = (ts: number) => {
+  const d = new Date(ts);
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
 };
 
 export default function AdminOrders() {
@@ -87,8 +105,8 @@ export default function AdminOrders() {
     void load();
   }, []);
 
-  const complete = async (orderId: string) => {
-    if (!confirm(`确认该笔订单已到账并入账？订单 ${orderId}`)) return;
+  const complete = async (orderId: string, orderNo: string) => {
+    if (!confirm(`确认该笔订单已到账并入账？订单 ${orderNo}`)) return;
     setError("");
     try {
       await post("/admin/order-complete", { orderId });
@@ -98,8 +116,8 @@ export default function AdminOrders() {
     }
   };
 
-  const reject = async (orderId: string) => {
-    if (!confirm(`驳回订单 ${orderId}？用户需要重新下单。`)) return;
+  const reject = async (orderId: string, orderNo: string) => {
+    if (!confirm(`驳回订单 ${orderNo}？用户需要重新下单。`)) return;
     setError("");
     try {
       await post("/admin/order-reject", { orderId });
@@ -117,7 +135,10 @@ export default function AdminOrders() {
       (o) =>
         !kw ||
         o.id.toLowerCase().includes(kw) ||
+        fmtOrderNo(o).toLowerCase().includes(kw) ||
         o.userId.toLowerCase().includes(kw) ||
+        (o.userName ?? "").toLowerCase().includes(kw) ||
+        (o.username ?? "").toLowerCase().includes(kw) ||
         (o.remarkCode ?? "").toLowerCase().includes(kw) ||
         (o.tradeNo ?? "").toLowerCase().includes(kw) ||
         (o.payerNote ?? "").toLowerCase().includes(kw),
@@ -200,6 +221,8 @@ export default function AdminOrders() {
                 `orders_${new Date().toISOString().slice(0, 10)}.csv`,
                 [
                   "订单号",
+                  "用户",
+                  "用户名",
                   "用户ID",
                   "金额(元)",
                   "币数",
@@ -213,7 +236,9 @@ export default function AdminOrders() {
                   "付款截图",
                 ],
                 shown.map((o) => [
-                  o.id,
+                  fmtOrderNo(o),
+                  o.userName ?? "",
+                  o.username ?? "",
                   o.userId,
                   o.amount,
                   o.coins,
@@ -263,11 +288,15 @@ export default function AdminOrders() {
               const shot = safeScreenshotUrl(o.screenshotUrl);
               return (
                 <tr key={o.id} style={{ whiteSpace: "nowrap" }}>
-                  <td className="muted small" style={{ maxWidth: 150, whiteSpace: "normal", overflowWrap: "anywhere" }}>
-                    {o.id}
+                  <td className="muted small" style={{ maxWidth: 220, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    {fmtOrderNo(o)}
                   </td>
-                  <td className="muted small" style={{ maxWidth: 130, whiteSpace: "normal", overflowWrap: "anywhere" }}>
-                    {o.userId}
+                  <td style={{ maxWidth: 160, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    <div>{o.userName || o.username || "-"}</div>
+                    {o.username && o.username !== o.userName && <div className="muted small">@{o.username}</div>}
+                    <div className="muted small" style={{ fontSize: 11 }}>
+                      {o.userId}
+                    </div>
                   </td>
                   <td>¥{o.amount}</td>
                   <td>⭐ {o.coins}</td>
@@ -281,9 +310,9 @@ export default function AdminOrders() {
                       {o.payerNote ?? "-"}
                     </div>
                     {shot && (
-                      <a href={shot} target="_blank" rel="noopener noreferrer" className="small" style={{ display: "inline-block", marginTop: 4 }}>
+                      <a href={shotSrc(shot)} target="_blank" rel="noopener noreferrer" className="small" style={{ display: "inline-block", marginTop: 4 }}>
                         <img
-                          src={shot}
+                          src={shotSrc(shot)}
                           alt="付款截图"
                           style={{ display: "block", maxHeight: 72, maxWidth: 160, borderRadius: 6, border: "1px solid rgba(var(--fg-rgb), .15)" }}
                         />
@@ -303,10 +332,10 @@ export default function AdminOrders() {
                   <td>
                     {(o.status === "pending" || o.status === "pending_review") && (
                       <div className="flex">
-                        <button className="btn btn-sm btn-primary" onClick={() => complete(o.id)}>
+                        <button className="btn btn-sm btn-primary" onClick={() => complete(o.id, fmtOrderNo(o))}>
                           确认入账
                         </button>
-                        <button className="btn btn-sm" onClick={() => reject(o.id)}>
+                        <button className="btn btn-sm" onClick={() => reject(o.id, fmtOrderNo(o))}>
                           驳回
                         </button>
                       </div>

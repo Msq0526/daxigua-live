@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import { encode as qrEncode } from "uqr";
+import * as ImagePicker from "expo-image-picker";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   serverNow,
@@ -316,6 +317,10 @@ export default function MeScreen() {
    */
   const [manualOrder, setManualOrder] = useState<ManualOrder | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
+  /** 收款码订单的付款说明 / 付款截图（截图选中后本地预览，提交核对时先上传再带地址） */
+  const [payerNote, setPayerNote] = useState("");
+  const [shotFile, setShotFile] = useState<{ uri: string; name: string; type: string } | null>(null);
+  const [shotUrl, setShotUrl] = useState("");
   /** 收款码图片的宽高比（地址 → 宽 / 高）：图片加载完记下，面板和放大层共用 */
   const [qrSizes, setQrSizes] = useState<Record<string, number>>({});
   /** 正在放大看的收款码；zoomVisible 单独管弹层开合，关的时候图片留在原处淡出 */
@@ -496,6 +501,9 @@ export default function MeScreen() {
         setGatewayOrder(null);
         setManualOrder({ ...parseManualInfo(r), createdAt: serverNow() });
         setManualOpen(true);
+        setPayerNote("");
+        setShotFile(null);
+        setShotUrl("");
       } else if (!r.payResult) {
         setMsg("下单成功：¥" + r.amount.toFixed(2) + " = " + r.coins + " 币，备注码 " + r.remarkCode);
       } else {
@@ -579,14 +587,44 @@ export default function MeScreen() {
     return syncOrderInternal(orderId, o?.coins ?? 0);
   };
 
+  /** 选付款截图：只选图，提交核对时再上传（≤5MB，服务端校验格式） */
+  const pickShot = async () => {
+    const res = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsMultipleSelection: false,
+      quality: 0.7,
+    });
+    if (res.canceled || !res.assets?.[0]) return;
+    const a = res.assets[0];
+    const type = a.mimeType ?? (a.fileName?.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg");
+    setShotFile({
+      uri: a.uri,
+      name: a.fileName ?? `shot-${Date.now()}.${type === "image/png" ? "png" : "jpg"}`,
+      type,
+    });
+    setShotUrl(""); // 换了图，之前上传过的地址作废
+  };
+
   /** 收款码订单「我已转账」：订单进入待核对，等管理员确认入账（面板里和「待转账订单」列表里都能点） */
   const claim = async (orderId: string) => {
     setBusy(true);
     try {
-      const r = await paymentApi.claim(orderId);
+      // 付款说明 / 截图只属于面板里那张单：列表里点别的单不带
+      const mine = manualOrder?.orderId === orderId;
+      let screenshotUrl = "";
+      if (mine && shotFile) {
+        screenshotUrl = shotUrl || (await paymentApi.uploadClaimShot(shotFile.uri, shotFile.name, shotFile.type)).url;
+        setShotUrl(screenshotUrl);
+      }
+      const r = await paymentApi.claim(orderId, mine ? payerNote.trim() || undefined : undefined, screenshotUrl || undefined);
       setMsgWarn(false);
       // 已经入账的单再点「我已转账」：服务端原样返回已支付，照实说，别让人以为还在等核对
       setMsg(r?.status === "paid" ? "这个订单已经到账了" : "已提交，等管理员核对到账");
+      if (mine) {
+        setPayerNote("");
+        setShotFile(null);
+        setShotUrl("");
+      }
       // 在面板里提交的：这张单已经不是「待转账」了，面板收起
       setManualOrder((prev) => (prev?.orderId === orderId ? null : prev));
       await load();
@@ -1065,6 +1103,33 @@ export default function MeScreen() {
             <Text style={styles.msgWarn}>没有获取到收款码，请换一种支付方式</Text>
           )}
           {manualOrder.tip ? <Text style={styles.qrTip}>{manualOrder.tip}</Text> : null}
+          <TextInput
+            style={styles.payNoteInput}
+            placeholder="付款说明 / 交易号（可选）"
+            placeholderTextColor="#6b7280"
+            value={payerNote}
+            onChangeText={setPayerNote}
+            maxLength={100}
+          />
+          <View style={styles.shotRow}>
+            <Pressable style={styles.btnSmall} onPress={() => void pickShot()}>
+              <Text style={styles.btnSmallText}>{shotFile ? "重新选择付款截图" : "选择付款截图（可选）"}</Text>
+            </Pressable>
+            {shotFile ? (
+              <Pressable
+                style={styles.btnSmall}
+                onPress={() => {
+                  setShotFile(null);
+                  setShotUrl("");
+                }}
+              >
+                <Text style={styles.btnSmallText}>移除</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {shotFile ? (
+            <Image source={{ uri: shotFile.uri }} style={styles.shotPreview} resizeMode="contain" />
+          ) : null}
           <Pressable
             style={[styles.btn, styles.paySyncBtn, busy && { opacity: 0.6 }]}
             disabled={busy}
@@ -1341,6 +1406,26 @@ const styles = StyleSheet.create({
   payTitle: { color: "#e2e8f0", fontSize: 13, fontWeight: "700" },
   payOrderId: { color: "#64748b", fontSize: 11, marginTop: 8 },
   paySyncBtn: { marginTop: 12 },
+  /* 付款说明输入框 / 截图：和收款码面板同一张卡里的附属内容 */
+  payNoteInput: {
+    backgroundColor: "#0f1520",
+    borderWidth: 1,
+    borderColor: "#253044",
+    borderRadius: 8,
+    color: "#e2e8f0",
+    fontSize: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 12,
+  },
+  shotRow: { flexDirection: "row", gap: 8, marginTop: 8 },
+  shotPreview: {
+    width: "100%",
+    height: 140,
+    marginTop: 8,
+    borderRadius: 8,
+    backgroundColor: "#0f1520",
+  },
   payCancel: { alignItems: "center", paddingVertical: 8, marginTop: 2 },
   payCancelText: { color: "#64748b", fontSize: 11 },
   msg: { color: "#34d399", fontSize: 12, marginBottom: 10 },

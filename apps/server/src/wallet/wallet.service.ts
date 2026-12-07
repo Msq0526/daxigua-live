@@ -1,4 +1,7 @@
 import { Injectable } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { ErrorCode, Keys } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { acquireLock } from "../common/lock";
@@ -22,12 +25,15 @@ import {
 import { addTransaction, applyBalanceDelta, getBalance } from "../common/wallet-store";
 import { PaymentService } from "../payment/payment.service";
 import { SystemService } from "../system/system.service";
+import { validateBuffer } from "../upload/qr.service";
 
 /** 单笔充值币数上限（按 1 元 = 100 币算是一万元） */
 export const MAX_ORDER_COINS = 1_000_000;
 /** 用户提交的付款说明 / 截图地址长度上限（列宽 255 / 512） */
 const PAYER_NOTE_MAX = 100;
 const SCREENSHOT_URL_MAX = 500;
+/** 用户上传的付款截图存放目录（/uploads-shot 静态托管，和收款码分开） */
+export const CLAIM_SHOT_DIR = path.resolve(process.cwd(), "apps/server/uploads/claims");
 
 /**
  * 付款截图地址只认两种：本站上传目录下的相对路径，或完整的 http(s) 地址。
@@ -162,6 +168,15 @@ export class WalletService {
     }
     await claimPaymentOrder(orderId, { payerNote: payerNote || undefined, screenshotUrl: validScreenshotUrl(input.screenshotUrl) });
     return { status: "pending_review" as const };
+  }
+
+  /** 用户上传付款截图（收款码订单）：MIME + 魔数校验后存到 uploads/claims，返回后台展示用的地址 */
+  saveClaimScreenshot(file: { mimetype?: string; size?: number; buffer?: Buffer } | undefined) {
+    const ext = validateBuffer(file, 5 * 1024 * 1024); // 类型不对 / 魔数不符 / 超过 5MB 都会在这里抛 400
+    fs.mkdirSync(CLAIM_SHOT_DIR, { recursive: true });
+    const name = `clm_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}.${ext}`;
+    fs.writeFileSync(path.join(CLAIM_SHOT_DIR, name), file!.buffer!);
+    return { url: `/uploads-shot/${name}` };
   }
 
   /** 管理员：按状态 / 通道查订单（收款码核账、对网关流水用） */

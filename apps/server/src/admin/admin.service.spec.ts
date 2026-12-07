@@ -589,6 +589,35 @@ describe("AdminService 支付通道设置", () => {
     await svc.listOrders();
     expect(wallet.adminListOrders).toHaveBeenLastCalledWith(undefined, 200, undefined);
   });
+
+  it("订单列表：带充值申请人的用户名 / 昵称，订单号是可读的时间戳_日期_ID", async () => {
+    db.q.mockImplementationOnce(async () => [
+      { id: "u9", username: "alice", name: "爱丽丝" },
+    ]);
+    const wallet = {
+      adminListOrders: vi.fn(async () => [
+        {
+          orderId: "ord_x",
+          userId: "u9",
+          amount: 5,
+          coins: 500,
+          provider: "manual",
+          status: "pending_review",
+          createdAt: 1796643460958,
+        },
+      ]),
+    };
+    const svc = new AdminService(wallet as never, null as never, {} as never, null as never);
+    const rows = await svc.listOrders();
+    expect(rows[0]).toMatchObject({
+      id: "ord_x",
+      userId: "u9",
+      userName: "爱丽丝",
+      username: "alice",
+    });
+    // 时间戳_申请日期_订单ID：日期部分按本地时区取 YYYYMMDD
+    expect(rows[0]!.displayNo).toMatch(/^1796643460958_\d{8}_ord_x$/);
+  });
 });
 
 describe("AdminService.addSensitiveWord：先校验再保存", () => {

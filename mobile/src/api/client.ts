@@ -183,7 +183,9 @@ async function request<T>(
     Accept: "application/json",
     ...(rest.headers as Record<string, string> | undefined),
   };
-  if (rest.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  if (rest.body && !(rest.body instanceof FormData) && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
 
   if (auth) {
     const token = await loadToken();
@@ -250,6 +252,9 @@ export const api = {
       auth,
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
+  /** multipart 上传（付款截图等）：Content-Type 由 RN 自动带 boundary */
+  postForm: <T>(path: string, form: FormData, auth = true) =>
+    request<T>(path, { method: "POST", auth, body: form }),
 };
 
 /* ---------------- 开播权限（对齐 Web：BroadcastPermCard + hasUserPerm("broadcast")） ---------------- */

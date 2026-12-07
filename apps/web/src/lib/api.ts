@@ -36,10 +36,12 @@ export async function api<T = unknown>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
+  // FormData 不能手动设 Content-Type：浏览器要自己带 multipart 的 boundary
+  const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
   const res = await fetch(`${API_BASE}/api${path}`, {
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
+      ...(isForm ? {} : { "Content-Type": "application/json" }),
       ...(options.headers ?? {}),
     },
     ...options,
@@ -67,6 +69,11 @@ export function post<T = unknown>(path: string, data?: unknown): Promise<T> {
     method: "POST",
     body: JSON.stringify(data ?? {}),
   });
+}
+
+/** multipart 上传（文件表单）。字段名和值由调用方拼好 */
+export function postForm<T = unknown>(path: string, form: FormData): Promise<T> {
+  return api<T>(path, { method: "POST", body: form });
 }
 
 export function del<T = unknown>(path: string, data?: unknown): Promise<T> {

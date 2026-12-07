@@ -6,8 +6,10 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from "@nestjs/common";
+import type { Response } from "express";
 import {
   AdminPerm,
   AdminPermAny,
@@ -313,6 +315,13 @@ export class AdminController {
   @AdminPerm("orders.read")
   orders(@Query("status") status?: string, @Query("provider") provider?: string) {
     return this.admin.listOrders(status, provider);
+  }
+
+  /** 付款截图（用户上传的转账凭证）：带订单查看权限才给看 */
+  @Get("claim-shot/:file")
+  @AdminPerm("orders.read")
+  claimShot(@Param("file") file: string, @Res() res: Response) {
+    return this.admin.sendClaimShot(file, res);
   }
 
   @Post("order-complete")

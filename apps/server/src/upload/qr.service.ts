@@ -42,14 +42,19 @@ export interface QrImageRow {
   created_at: string | number;
 }
 
-/** 校验 multer 内存缓冲：MIME 白名单 + 大小 + PNG/JPEG/WebP 魔数 */
-export function validateBuffer(file: { mimetype?: string; size?: number; buffer?: Buffer }): string {
+/** 校验 multer 内存缓冲：MIME 白名单 + 大小 + PNG/JPEG/WebP 魔数；maxSize 默认收款码用的 2MB */
+export function validateBuffer(
+  file: { mimetype?: string; size?: number; buffer?: Buffer } | undefined,
+  maxSize = MAX_SIZE,
+): string {
   const mimetype = file?.mimetype ?? "";
   const ext = ALLOWED[mimetype];
   if (!ext) throw new BadRequestException("仅支持 png/jpeg/webp 图片");
   const buffer = file?.buffer;
   if (!buffer || buffer.length === 0) throw new BadRequestException("文件内容为空");
-  if ((file?.size ?? 0) > MAX_SIZE) throw new BadRequestException("图片不能超过 2MB");
+  if ((file?.size ?? 0) > maxSize) {
+    throw new BadRequestException(`图片不能超过 ${Math.max(1, Math.round(maxSize / 1024 / 1024))}MB`);
+  }
   // 魔数校验：防止改扩展名伪装（png 89504e47 / jpeg ffd8ff / webp RIFF....WEBP）
   const b = buffer;
   const isPng = b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;

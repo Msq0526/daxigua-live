@@ -134,8 +134,16 @@ export const paymentApi = {
     api.post<CreateOrderResult>("/payment/create-order", { coins, provider }),
   /** 我的充值订单（按下单时间倒序，服务端默认给最近 20 条） */
   orders: () => api.get<PaymentOrder[]>("/payment/orders"),
-  /** 收款码渠道「我已转账」：订单进入待核对，等管理员确认入账 */
-  claim: (orderId: string) => api.post<{ status: string }>("/payment/claim", { orderId }),
+  /** 收款码渠道「我已转账」：可带付款说明和截图地址，订单进入待核对，等管理员确认入账 */
+  claim: (orderId: string, payerNote?: string, screenshotUrl?: string) =>
+    api.post<{ status: string }>("/payment/claim", { orderId, payerNote, screenshotUrl }),
+  /** 上传付款截图（收款码订单）：返回 { url }，提交核对时作为 screenshotUrl 带上 */
+  uploadClaimShot: (uri: string, name: string, type: string) => {
+    const form = new FormData();
+    // RN 的 FormData 文件字段：{ uri, name, type }（TS 的 lib 类型没有 file 对象，按 any 传）
+    form.append("file", { uri, name, type } as unknown as Blob);
+    return api.postForm<{ url: string }>("/payment/claim-shot", form);
+  },
   /** 网关渠道「我已支付」：向渠道查单，已支付则入账 */
   syncOrder: (orderId: string) => api.post<{ status: string; coins?: number }>("/payment/order-sync", { orderId }),
 };

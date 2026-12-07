@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { get, post } from "../lib/api";
+import { get, post, postForm } from "../lib/api";
 import Modal from "../components/Modal";
 
 const PACKAGES = [100, 500, 1000, 5000, 10000];
@@ -93,6 +93,12 @@ export default function Recharge() {
   const [manual, setManual] = useState<ManualInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [payerNote, setPayerNote] = useState("");
+  /** 用户选的付款截图：选中后在提交核对时先上传，再把地址一起提交 */
+  /** 用户选的付款截图：选中后在提交核对时先上传，再把地址一起提交 */
+  const [shotFile, setShotFile] = useState<File | null>(null);
+  const [shotPreview, setShotPreview] = useState("");
+  /** 从订单列表里补交转账信息（页面刷新后也能提交备注 / 截图） */
+  const [claimTarget, setClaimTarget] = useState<MyOrder | null>(null);
   const [orders, setOrders] = useState<MyOrder[]>([]);
   const [onlyPending, setOnlyPending] = useState(false);
   /** 正在放大看的收款码 */
@@ -230,6 +236,8 @@ export default function Recharge() {
     setPayResult(null);
     setGatewayOrder(null);
     setManual(null);
+    setPayerNote("");
+    clearShot();
     try {
       const r = await post<{
         orderId: string;
@@ -269,10 +277,61 @@ export default function Recharge() {
     if (!manual) return;
     setError("");
     try {
-      await post("/payment/claim", { orderId: manual.orderId, payerNote });
+      // 选了截图就先上传（≤5MB，png/jpeg/webp），拿到地址再随核对一起提交
+      let screenshotUrl: string | undefined;
+      if (shotFile) {
+        const form = new FormData();
+        form.append("file", shotFile);
+        const up = await postForm<{ url: string }>("/payment/claim-shot", form);
+        screenshotUrl = up.url;
+      }
+      await post("/payment/claim", { orderId: manual.orderId, payerNote, screenshotUrl });
       setMsg({ kind: "success", text: "✅ 已提交，等待管理员核对到账（通常几分钟内）" });
       setManual(null);
       setPayerNote("");
+      clearShot();
+      loadOrders();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  /** 选付款截图：本地预览，提交时再上传 */
+  const onPickShot = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    if (shotPreview) URL.revokeObjectURL(shotPreview);
+    setShotFile(file);
+    setShotPreview(file ? URL.createObjectURL(file) : "");
+    e.target.value = "";
+  };
+  const clearShot = () => {
+    if (shotPreview) URL.revokeObjectURL(shotPreview);
+    setShotFile(null);
+    setShotPreview("");
+  };
+
+  /** 订单列表里补交转账信息：打开弹窗前清掉上一次的备注 / 截图 */
+  const openClaim = (o: MyOrder) => {
+    setPayerNote("");
+    clearShot();
+    setClaimTarget(o);
+  };
+  const submitClaim = async () => {
+    if (!claimTarget) return;
+    setError("");
+    try {
+      let screenshotUrl: string | undefined;
+      if (shotFile) {
+        const form = new FormData();
+        form.append("file", shotFile);
+        const up = await postForm<{ url: string }>("/payment/claim-shot", form);
+        screenshotUrl = up.url;
+      }
+      await post("/payment/claim", { orderId: claimTarget.orderId, payerNote, screenshotUrl });
+      setMsg({ kind: "success", text: "✅ 已提交，等待管理员核对到账（通常几分钟内）" });
+      setClaimTarget(null);
+      setPayerNote("");
+      clearShot();
       loadOrders();
     } catch (e) {
       setError((e as Error).message);
@@ -452,10 +511,31 @@ export default function Recharge() {
                 <input
                   className="input"
                   style={{ marginTop: 12 }}
-                  placeholder="转账备注 / 交易号（可选，便于核对）"
+                  placeholder="付款说明 / 交易号（可选，便于核对）"
                   value={payerNote}
                   onChange={(e) => setPayerNote(e.target.value)}
                 />
+                <div className="field" style={{ marginTop: 10 }}>
+                  <label>付款截图（可选，png/jpg/webp，最大 5MB）</label>
+                  <input
+                    className="input"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={onPickShot}
+                  />
+                </div>
+                {shotPreview && (
+                  <div style={{ marginTop: 8 }}>
+                    <img
+                      src={shotPreview}
+                      alt="付款截图预览"
+                      style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 6 }}
+                    />
+                    <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={clearShot}>
+                      移除截图
+                    </button>
+                  </div>
+                )}
                 <button
                   className="btn btn-primary"
                   style={{ width: "100%", marginTop: 10 }}
@@ -586,6 +666,7 @@ export default function Recharge() {
                     <th>通道</th>
                     <th>备注码</th>
                     <th>状态</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -609,6 +690,13 @@ export default function Recharge() {
                           {STATUS_TEXT[o.status] ?? o.status}
                         </span>
                       </td>
+                      <td>
+                        {o.status === "pending" && o.provider === "manual" ? (
+                          <button className="btn btn-sm" onClick={() => openClaim(o)}>
+                            我已转账
+                          </button>
+                        ) : null}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -621,6 +709,47 @@ export default function Recharge() {
       {zoomQr && (
         <Modal title={zoomQr.label} onClose={() => setZoomQr(null)} width={420}>
           <img src={zoomQr.url} alt={zoomQr.label} style={{ display: "block", width: "100%", height: "auto" }} />
+        </Modal>
+      )}
+
+      {claimTarget && (
+        <Modal title="提交转账信息" onClose={() => setClaimTarget(null)} width={460}>
+          <p className="small muted" style={{ marginTop: 0 }}>
+            备注码 <b>{claimTarget.remarkCode}</b> · ¥{claimTarget.amount} → {claimTarget.coins} 币
+          </p>
+          <div className="field">
+            <label>付款说明 / 交易号（可选）</label>
+            <input
+              className="input"
+              placeholder="例如：尾号 1234 转账 5 元"
+              value={payerNote}
+              onChange={(e) => setPayerNote(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label>付款截图（可选，png/jpg/webp，最大 5MB）</label>
+            <input
+              className="input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={onPickShot}
+            />
+          </div>
+          {shotPreview && (
+            <div style={{ marginTop: 8 }}>
+              <img
+                src={shotPreview}
+                alt="付款截图预览"
+                style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 6 }}
+              />
+              <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={clearShot}>
+                移除截图
+              </button>
+            </div>
+          )}
+          <button className="btn btn-primary" style={{ width: "100%", marginTop: 12 }} onClick={submitClaim}>
+            提交核对
+          </button>
         </Modal>
       )}
     </div>
