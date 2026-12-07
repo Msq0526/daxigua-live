@@ -6,6 +6,7 @@ import {
   Linking,
   Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -17,12 +18,14 @@ import { encode as qrEncode } from "uqr";
 import * as ImagePicker from "expo-image-picker";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
+  earningsApi,
+  hasUserPerm,
   serverNow,
-  sessionApi,
   systemApi,
   vipApi,
   walletApi,
-  type LiveSessionItem,
+  type EarningsRangeKind,
+  type EarningsSummary,
   type VipStatus,
 } from "../api/client";
 import {
@@ -79,23 +82,30 @@ const STATUS_TEXT: Record<string, string> = {
 /** 快捷金额（元） */
 const QUICK_AMOUNTS = [1, 5, 10, 50, 100];
 
-/** 场次列表每页条数（my-sessions 服务端上限 100） */
-const SESSION_PAGE_SIZE = 20;
+/** 收益筛选 chips */
+const EARN_FILTERS: { key: EarningsRangeKind; label: string }[] = [
+  { key: "today", label: "今天" },
+  { key: "yesterday", label: "昨天" },
+  { key: "month", label: "本月" },
+  { key: "lastMonth", label: "上月" },
+  { key: "custom", label: "自定义" },
+];
 
-/** 开播时间戳 → 「YYYY-MM-DD HH:mm」（my-sessions started_at 为毫秒） */
+/** 两位数补零 */
+const p2 = (x: number) => String(x).padStart(2, "0");
+
+/** 开播时间戳 → 「YYYY-MM-DD HH:mm」（场次 started_at 为毫秒） */
 function fmtSessionTime(ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return "--";
-  const p = (x: number) => String(x).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
 
-/** 场次时长文案：ended_at 缺失（仍在播）按当前时间计 */
-function fmtSessionDuration(startedAt: number, endedAt: number | null): string {
-  const end = endedAt && endedAt > 0 ? endedAt : Date.now();
-  const sec = Math.max(0, Math.floor((end - startedAt) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
+/** 时长秒数 → 「X小时Y分 / Y分钟」 */
+function fmtDurationSeconds(sec: number): string {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   if (h > 0) return `${h}小时${m}分`;
   return `${m}分钟`;
 }
@@ -351,14 +361,24 @@ export default function MeScreen() {
     paidRoomEnabled?: boolean;
     registrationEnabled?: boolean;
   } | null>(null);
-  /** 直播收益：入口切换 + 场次分页列表（my-sessions，snake_case 字段原样使用） */
+  /** 直播收益复盘：入口切换 + 时间范围筛选 + 汇总 / 场次明细 */
   const [showSessions, setShowSessions] = useState(false);
-  const [sessions, setSessions] = useState<LiveSessionItem[]>([]);
-  const [sessionTotal, setSessionTotal] = useState(0);
-  const [sessionPage, setSessionPage] = useState(1);
-  const [sessionLoading, setSessionLoading] = useState(false);
-  const [sessionLoadingMore, setSessionLoadingMore] = useState(false);
-  const [sessionError, setSessionError] = useState("");
+  const [earnRange, setEarnRange] = useState<EarningsRangeKind>("today");
+  /** 自定义范围：date 与 month 二选一（YYYY-MM-DD / YYYY-MM） */
+  const [earnCustomDate, setEarnCustomDate] = useState<string | undefined>(undefined);
+  const [earnCustomMonth, setEarnCustomMonth] = useState<string | undefined>(undefined);
+  const [earnings, setEarnings] = useState<EarningsSummary | null>(null);
+  const [earnLoading, setEarnLoading] = useState(false);
+  const [earnRefreshing, setEarnRefreshing] = useState(false);
+  const [earnError, setEarnError] = useState("");
+  /** 自定义时间弹层：按月 / 按日 */
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customMode, setCustomMode] = useState<"month" | "day">("month");
+  const [customYear, setCustomYear] = useState(() => new Date().getFullYear());
+  const [customMonth, setCustomMonth] = useState(() => new Date().getMonth()); // 0-11
+  const [customDay, setCustomDay] = useState(() => new Date().getDate());
+  /** 收益请求序号：快速切筛选时只认最后一次结果，避免旧请求后回来盖掉新范围 */
+  const earnReqRef = useRef(0);
   const syncingRef = useRef(false);
   /** 检查更新：进行中时行内转圈，且不响应重复点击 */
   const update = useAppUpdate();
@@ -368,42 +388,113 @@ export default function MeScreen() {
   const { width: winW, height: winH } = useWindowDimensions();
   const insets = useSafeAreaInsets();
 
-  /** 场次列表首页（进收益页时拉取） */
-  const loadSessions = useCallback(async () => {
-    setSessionLoading(true);
-    setSessionError("");
-    try {
-      const r = await sessionApi.list(1, SESSION_PAGE_SIZE);
-      setSessions(r.items ?? []);
-      setSessionTotal(r.total ?? 0);
-      setSessionPage(1);
-    } catch (e) {
-      setSessionError((e as Error).message);
-    } finally {
-      setSessionLoading(false);
-    }
-  }, []);
+  /** 拉取收益汇总；refresh=true 走下拉刷新（不盖整页 loading） */
+  const loadEarnings = useCallback(
+    async (range: EarningsRangeKind, date?: string, month?: string, refresh = false) => {
+      const seq = ++earnReqRef.current;
+      if (refresh) setEarnRefreshing(true);
+      else setEarnLoading(true);
+      setEarnError("");
+      try {
+        const r = await earningsApi.summary({ range, date, month });
+        if (seq !== earnReqRef.current) return;
+        setEarnings(r);
+      } catch (e) {
+        if (seq !== earnReqRef.current) return;
+        setEarnError((e as Error).message);
+        // 切范围失败：清掉旧范围的数据，避免把上一个范围的总数当成当前范围展示；
+        // 下拉刷新失败则保留旧数据，只提示错误。
+        if (!refresh) setEarnings(null);
+      } finally {
+        if (seq === earnReqRef.current) {
+          setEarnLoading(false);
+          setEarnRefreshing(false);
+        }
+      }
+    },
+    [],
+  );
 
-  /** 加载更多（追加到列表，按 total 判断是否还有下一页） */
-  const loadMoreSessions = useCallback(async () => {
-    if (sessionLoadingMore || sessionLoading) return;
-    if (sessions.length >= sessionTotal) return;
-    setSessionLoadingMore(true);
-    try {
-      const next = sessionPage + 1;
-      const r = await sessionApi.list(next, SESSION_PAGE_SIZE);
-      setSessions((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...(r.items ?? []).filter((x) => !seen.has(x.id))];
-      });
-      setSessionPage(next);
-      setSessionTotal(r.total ?? 0);
-    } catch (e) {
-      setSessionError((e as Error).message);
-    } finally {
-      setSessionLoadingMore(false);
+  /** 切筛选：先更新选中的 chip，再拉对应范围 */
+  const applyEarnFilter = useCallback(
+    (range: EarningsRangeKind, date?: string, month?: string) => {
+      setEarnRange(range);
+      setEarnCustomDate(date);
+      setEarnCustomMonth(month);
+      void loadEarnings(range, date, month);
+    },
+    [loadEarnings],
+  );
+
+  /** 下拉 / 点「刷新」：重新拉当前筛选范围 */
+  const refreshEarnings = useCallback(() => {
+    void loadEarnings(earnRange, earnCustomDate, earnCustomMonth, true);
+  }, [loadEarnings, earnRange, earnCustomDate, earnCustomMonth]);
+
+  /** 只有主播（有开播权限）才预取；admin 只读也能看 */
+  const canEarn = hasUserPerm(user, "broadcast") || isAdmin;
+
+  /**
+   * 回到「我的」时（本组件按 tab 切换会重新挂载）自动刷新一次今天的收益：
+   * 主播刚下播回到这里，不用手动点刷新就能看到最新场次。
+   */
+  useEffect(() => {
+    if (!canEarn) return;
+    void loadEarnings("today");
+  }, [canEarn, loadEarnings]);
+
+  /** 进收益页：按当前筛选重新拉一次，保证数据是最新的 */
+  const openEarnings = () => {
+    setShowSessions(true);
+    void loadEarnings(earnRange, earnCustomDate, earnCustomMonth);
+  };
+
+  /** 打开自定义弹层：有历史选择就回填，没有就用今天 */
+  const openCustomRange = () => {
+    if (earnCustomDate) {
+      const [y, m, d] = earnCustomDate.split("-").map(Number);
+      setCustomMode("day");
+      if (y && m && d) {
+        setCustomYear(y);
+        setCustomMonth(m - 1);
+        setCustomDay(d);
+      }
+    } else if (earnCustomMonth) {
+      const [y, m] = earnCustomMonth.split("-").map(Number);
+      setCustomMode("month");
+      if (y && m) {
+        setCustomYear(y);
+        setCustomMonth(m - 1);
+      }
+    } else {
+      const d = new Date();
+      setCustomYear(d.getFullYear());
+      setCustomMonth(d.getMonth());
+      setCustomDay(d.getDate());
     }
-  }, [sessionLoadingMore, sessionLoading, sessions.length, sessionTotal, sessionPage]);
+    setCustomOpen(true);
+  };
+
+  /** 自定义月份的天数（随年 / 月变化） */
+  const customDays = useMemo(
+    () => new Date(customYear, customMonth + 1, 0).getDate(),
+    [customYear, customMonth],
+  );
+  const pickedCustomDay = Math.min(customDay, customDays);
+
+  /** 确认自定义范围：按月 → YYYY-MM；按日 → YYYY-MM-DD */
+  const submitCustomRange = () => {
+    setCustomOpen(false);
+    if (customMode === "month") {
+      applyEarnFilter("custom", undefined, `${customYear}-${p2(customMonth + 1)}`);
+    } else {
+      applyEarnFilter(
+        "custom",
+        `${customYear}-${p2(customMonth + 1)}-${p2(pickedCustomDay)}`,
+        undefined,
+      );
+    }
+  };
 
   const load = useCallback(async () => {
     const [w, o, s, v, pkgs] = await Promise.all([
@@ -747,81 +838,223 @@ export default function MeScreen() {
     );
   }
 
-  // 直播收益：场次列表（my-sessions，分页）
+  // 直播收益复盘：时间筛选 + 汇总卡 + 场次明细
   if (showSessions) {
-    const hasMore = sessions.length < sessionTotal;
+    const data = earnings;
     return (
-      <ScrollView style={styles.wrap} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
-        <View style={styles.sessHead}>
-          <Pressable hitSlop={10} onPress={() => setShowSessions(false)}>
-            <Text style={styles.sessBack}>‹ 返回</Text>
-          </Pressable>
-          <Text style={styles.sessTitle}>📊 直播收益</Text>
-          <View style={{ width: 52 }} />
-        </View>
-        <Text style={styles.sessSub}>
-          共 {sessionTotal} 场直播 · 每场礼物总收入 / 礼物笔数（按开始时间排序）
-        </Text>
-
-        {sessionLoading ? (
-          <View style={styles.sessCenter}>
-            <ActivityIndicator color="#60a5fa" />
-          </View>
-        ) : sessionError && sessions.length === 0 ? (
-          <>
-            <Text style={styles.error}>{sessionError}</Text>
-            <Pressable style={styles.btn} onPress={() => void loadSessions()}>
-              <Text style={styles.btnText}>重试</Text>
+      <View style={styles.wrap}>
+        <ScrollView
+          contentContainerStyle={{ padding: 16, paddingBottom: 40 }}
+          refreshControl={
+            <RefreshControl
+              refreshing={earnRefreshing}
+              onRefresh={refreshEarnings}
+              tintColor="#60a5fa"
+              colors={["#60a5fa"]}
+            />
+          }
+        >
+          <View style={styles.sessHead}>
+            <Pressable hitSlop={10} onPress={() => setShowSessions(false)}>
+              <Text style={styles.sessBack}>‹ 返回</Text>
             </Pressable>
-          </>
-        ) : sessions.length === 0 ? (
-          <Text style={styles.sessEmpty}>
-            {sessionError ? sessionError : "还没有直播场次，开播后收益会记录在这里"}
-          </Text>
-        ) : (
-          sessions.map((s) => (
-            <View key={s.id} style={styles.sessCard}>
-              <View style={styles.sessCardHead}>
-                <Text style={styles.sessCardTitle} numberOfLines={1}>
-                  {s.title || "未命名直播"}
-                </Text>
-                <Text style={[styles.sessStatus, s.status === "live" && styles.sessStatusLive]}>
-                  {s.status === "live" ? "直播中" : "已结束"}
-                </Text>
-              </View>
-              <Text style={styles.sessMeta}>
-                🕐 {fmtSessionTime(s.started_at)} · 时长 {fmtSessionDuration(s.started_at, s.ended_at)}
-              </Text>
-              <View style={styles.sessStats}>
-                <View style={styles.sessStat}>
-                  <Text style={styles.sessStatVal}>{s.gift_total}</Text>
-                  <Text style={styles.sessStatLabel}>礼物总收入（币）</Text>
-                </View>
-                <View style={styles.sessStat}>
-                  <Text style={styles.sessStatVal}>{s.gift_count}</Text>
-                  <Text style={styles.sessStatLabel}>礼物笔数</Text>
-                </View>
-              </View>
-            </View>
-          ))
-        )}
+            <Text style={styles.sessTitle}>📊 直播收益</Text>
+            <Pressable hitSlop={10} onPress={refreshEarnings} disabled={earnLoading || earnRefreshing}>
+              <Text style={styles.link}>刷新</Text>
+            </Pressable>
+          </View>
 
-        {hasMore ? (
-          <Pressable
-            style={[styles.btn, styles.sessMoreBtn, sessionLoadingMore && { opacity: 0.6 }]}
-            disabled={sessionLoadingMore}
-            onPress={() => void loadMoreSessions()}
-          >
-            {sessionLoadingMore ? (
-              <ActivityIndicator color="#fff" />
-            ) : (
-              <Text style={styles.btnText}>加载更多（{sessions.length}/{sessionTotal}）</Text>
-            )}
+          {/* 时间筛选：今天 / 昨天 / 本月 / 上月 / 自定义 */}
+          <View style={styles.earnChips}>
+            {EARN_FILTERS.map((f) => {
+              const active = earnRange === f.key;
+              return (
+                <Pressable
+                  key={f.key}
+                  style={[styles.earnChip, active && styles.earnChipActive]}
+                  onPress={() => {
+                    if (f.key === "custom") openCustomRange();
+                    else applyEarnFilter(f.key);
+                  }}
+                >
+                  <Text style={[styles.earnChipText, active && styles.earnChipTextActive]}>
+                    {f.key === "custom" && earnRange === "custom"
+                      ? `自定义 ${earnCustomDate ?? earnCustomMonth ?? ""}`.trim()
+                      : f.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {earnLoading && data ? <Text style={styles.earnUpdating}>更新中…</Text> : null}
+
+          {earnLoading && !data ? (
+            <View style={styles.sessCenter}>
+              <ActivityIndicator color="#60a5fa" />
+            </View>
+          ) : earnError && !data ? (
+            <>
+              <Text style={styles.error}>{earnError}</Text>
+              <Pressable style={styles.btn} onPress={refreshEarnings}>
+                <Text style={styles.btnText}>重试</Text>
+              </Pressable>
+            </>
+          ) : (
+            <>
+              {/* 汇总卡：总收益突出，场次 / 笔数 / 平均每场并排 */}
+              <View style={styles.earnSummary}>
+                <Text style={styles.earnSummaryLabel}>总收益（币）</Text>
+                <Text style={styles.earnTotal}>{(data?.totalCoins ?? 0).toLocaleString()}</Text>
+                <Text style={styles.earnRange}>统计范围 {data?.label ?? "--"}</Text>
+                <View style={styles.earnStatRow}>
+                  <View style={styles.earnStat}>
+                    <Text style={styles.earnStatVal}>{data?.sessionCount ?? 0}</Text>
+                    <Text style={styles.earnStatLabel}>场次</Text>
+                  </View>
+                  <View style={styles.earnDivider} />
+                  <View style={styles.earnStat}>
+                    <Text style={styles.earnStatVal}>{data?.giftCount ?? 0}</Text>
+                    <Text style={styles.earnStatLabel}>礼物笔数</Text>
+                  </View>
+                  <View style={styles.earnDivider} />
+                  <View style={styles.earnStat}>
+                    <Text style={styles.earnStatVal}>{(data?.avgCoins ?? 0).toLocaleString()}</Text>
+                    <Text style={styles.earnStatLabel}>平均每场</Text>
+                  </View>
+                </View>
+              </View>
+
+              {earnError ? <Text style={styles.error}>{earnError}</Text> : null}
+
+              <Text style={styles.section}>场次明细</Text>
+              {!data || data.sessions.length === 0 ? (
+                <View style={styles.earnEmpty}>
+                  <Text style={styles.earnEmptyTitle}>这段时间还没有收益记录</Text>
+                  <Text style={styles.earnEmptySub}>
+                    {earnRange === "today"
+                      ? "开播收到礼物后会显示在这里"
+                      : "换个时间范围看看，或开播后再来复盘"}
+                  </Text>
+                </View>
+              ) : (
+                data.sessions.map((s) => (
+                  <View key={s.id} style={styles.sessCard}>
+                    <View style={styles.sessCardHead}>
+                      <Text style={styles.sessCardTitle} numberOfLines={1}>
+                        {s.title || "未命名直播"}
+                      </Text>
+                      <Text style={[styles.sessStatus, s.status === "live" && styles.sessStatusLive]}>
+                        {s.status === "live" ? "直播中" : "已结束"}
+                      </Text>
+                    </View>
+                    <Text style={styles.sessMeta}>
+                      🕐 {fmtSessionTime(s.startedAt)} · 时长 {fmtDurationSeconds(s.durationSeconds)}
+                    </Text>
+                    <View style={styles.sessStats}>
+                      <View style={styles.sessStat}>
+                        <Text style={styles.sessStatVal}>{s.coins.toLocaleString()}</Text>
+                        <Text style={styles.sessStatLabel}>礼物收入（币）</Text>
+                      </View>
+                      <View style={styles.sessStat}>
+                        <Text style={styles.sessStatVal}>{s.giftCount}</Text>
+                        <Text style={styles.sessStatLabel}>礼物笔数</Text>
+                      </View>
+                    </View>
+                  </View>
+                ))
+              )}
+            </>
+          )}
+        </ScrollView>
+
+        {/* 自定义时间弹层：按年 / 月翻，按月的整月统计或按日的单天统计 */}
+        <Modal
+          visible={customOpen}
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => setCustomOpen(false)}
+        >
+          <Pressable style={styles.customMask} onPress={() => setCustomOpen(false)}>
+            <Pressable style={styles.customCard} onPress={() => undefined}>
+              <ScrollView showsVerticalScrollIndicator={false}>
+              <Text style={styles.customTitle}>自定义时间范围</Text>
+
+              <View style={styles.customModeRow}>
+                {(["month", "day"] as const).map((m) => (
+                  <Pressable
+                    key={m}
+                    style={[styles.customMode, customMode === m && styles.customModeActive]}
+                    onPress={() => setCustomMode(m)}
+                  >
+                    <Text
+                      style={[styles.customModeText, customMode === m && styles.customModeTextActive]}
+                    >
+                      {m === "month" ? "按月" : "按日"}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <View style={styles.customYearRow}>
+                <Pressable hitSlop={8} onPress={() => setCustomYear((y) => Math.max(2000, y - 1))}>
+                  <Text style={styles.customYearBtn}>‹</Text>
+                </Pressable>
+                <Text style={styles.customYearText}>{customYear} 年</Text>
+                <Pressable hitSlop={8} onPress={() => setCustomYear((y) => Math.min(2100, y + 1))}>
+                  <Text style={styles.customYearBtn}>›</Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.customGrid}>
+                {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => {
+                  const sel = customMonth === m - 1;
+                  return (
+                    <Pressable
+                      key={m}
+                      style={[styles.customChip, sel && styles.customChipActive]}
+                      onPress={() => setCustomMonth(m - 1)}
+                    >
+                      <Text style={[styles.customChipText, sel && styles.customChipTextActive]}>
+                        {m} 月
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {customMode === "day" ? (
+                <View style={styles.customGrid}>
+                  {Array.from({ length: customDays }, (_, i) => i + 1).map((d) => {
+                    const sel = pickedCustomDay === d;
+                    return (
+                      <Pressable
+                        key={d}
+                        style={[styles.customDayChip, sel && styles.customChipActive]}
+                        onPress={() => setCustomDay(d)}
+                      >
+                        <Text style={[styles.customChipText, sel && styles.customChipTextActive]}>
+                          {d}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              <View style={styles.customBtnRow}>
+                <Pressable style={styles.customCancel} onPress={() => setCustomOpen(false)}>
+                  <Text style={styles.customCancelText}>取消</Text>
+                </Pressable>
+                <Pressable style={styles.customOk} onPress={submitCustomRange}>
+                  <Text style={styles.customOkText}>查看</Text>
+                </Pressable>
+              </View>
+              </ScrollView>
+            </Pressable>
           </Pressable>
-        ) : sessions.length > 0 ? (
-          <Text style={styles.sessEnd}>— 已加载全部 {sessionTotal} 场 —</Text>
-        ) : null}
-      </ScrollView>
+        </Modal>
+      </View>
     );
   }
 
@@ -881,11 +1114,15 @@ export default function MeScreen() {
         </Text>
       </View>
 
-      {/* 直播收益入口：主播场次列表（观众无场次显示空态；admin 只读可看） */}
-      <Pressable style={styles.sessEntry} onPress={() => void loadSessions().then(() => setShowSessions(true))}>
+      {/* 直播收益入口：主播场次复盘（观众无场次显示空态；admin 只读可看） */}
+      <Pressable style={styles.sessEntry} onPress={openEarnings}>
         <View style={{ flex: 1 }}>
           <Text style={styles.sessEntryTitle}>📊 直播收益</Text>
-          <Text style={styles.sessEntrySub}>我的直播场次 · 每场礼物收入 / 笔数</Text>
+          <Text style={styles.sessEntrySub}>
+            {earnRange === "today" && earnings
+              ? `今日 ${earnings.totalCoins.toLocaleString()} 币 · ${earnings.sessionCount} 场`
+              : "我的直播场次 · 按天 / 月复盘收益"}
+          </Text>
         </View>
         <Text style={styles.sessEntryChevron}>›</Text>
       </Pressable>
@@ -1537,6 +1774,128 @@ const styles = StyleSheet.create({
   sessEntryTitle: { color: "#e2e8f0", fontSize: 14, fontWeight: "700" },
   sessEntrySub: { color: "#8b97a8", fontSize: 11, marginTop: 3 },
   sessEntryChevron: { color: "#475569", fontSize: 22 },
+  /* 直播收益复盘：筛选 chips / 汇总卡 / 空态 */
+  earnChips: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 12 },
+  earnChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: "#141a24",
+    borderWidth: 1,
+    borderColor: "#26314a",
+  },
+  earnChipActive: { backgroundColor: "#2563eb", borderColor: "#2563eb" },
+  earnChipText: { color: "#94a3b8", fontSize: 12, fontWeight: "600" },
+  earnChipTextActive: { color: "#fff" },
+  earnUpdating: { color: "#64748b", fontSize: 11, marginBottom: 8 },
+  earnSummary: {
+    backgroundColor: "#141a24",
+    borderRadius: 16,
+    padding: 16,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: "#1e293b",
+  },
+  earnSummaryLabel: { color: "#8b97a8", fontSize: 12 },
+  earnTotal: { color: "#fbbf24", fontSize: 38, fontWeight: "800", marginTop: 4 },
+  earnRange: { color: "#64748b", fontSize: 11, marginTop: 2, marginBottom: 14 },
+  earnStatRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(148,163,184,.08)",
+    borderRadius: 12,
+    paddingVertical: 10,
+  },
+  earnStat: { flex: 1, alignItems: "center" },
+  earnStatVal: { color: "#e2e8f0", fontSize: 17, fontWeight: "700" },
+  earnStatLabel: { color: "#8b97a8", fontSize: 10, marginTop: 2 },
+  earnDivider: { width: 1, height: 26, backgroundColor: "rgba(148,163,184,.18)" },
+  earnEmpty: {
+    backgroundColor: "#141a24",
+    borderRadius: 12,
+    paddingVertical: 34,
+    paddingHorizontal: 16,
+    alignItems: "center",
+  },
+  earnEmptyTitle: { color: "#cbd5e1", fontSize: 14, fontWeight: "600" },
+  earnEmptySub: { color: "#64748b", fontSize: 12, marginTop: 6, textAlign: "center" },
+  /* 自定义时间弹层 */
+  customMask: {
+    flex: 1,
+    backgroundColor: "rgba(2,6,17,.8)",
+    justifyContent: "center",
+    paddingHorizontal: 20,
+  },
+  customCard: {
+    maxHeight: "82%",
+    backgroundColor: "#141a24",
+    borderRadius: 16,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: "#31405c",
+  },
+  customTitle: { color: "#f1f5f9", fontSize: 16, fontWeight: "700", textAlign: "center" },
+  customModeRow: { flexDirection: "row", justifyContent: "center", gap: 10, marginTop: 14 },
+  customMode: {
+    paddingHorizontal: 18,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: "rgba(148,163,184,.1)",
+  },
+  customModeActive: { backgroundColor: "#2563eb" },
+  customModeText: { color: "#94a3b8", fontSize: 12, fontWeight: "600" },
+  customModeTextActive: { color: "#fff" },
+  customYearRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 20,
+    marginTop: 16,
+  },
+  customYearBtn: { color: "#60a5fa", fontSize: 24, fontWeight: "700", paddingHorizontal: 10 },
+  customYearText: {
+    color: "#f1f5f9",
+    fontSize: 15,
+    fontWeight: "700",
+    minWidth: 82,
+    textAlign: "center",
+  },
+  customGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 14,
+    justifyContent: "center",
+  },
+  customChip: {
+    width: 54,
+    paddingVertical: 8,
+    borderRadius: 9,
+    backgroundColor: "rgba(148,163,184,.1)",
+    alignItems: "center",
+  },
+  customDayChip: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "rgba(148,163,184,.1)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  customChipActive: { backgroundColor: "#2563eb" },
+  customChipText: { color: "#cbd5e1", fontSize: 12 },
+  customChipTextActive: { color: "#fff", fontWeight: "700" },
+  customBtnRow: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 18 },
+  customCancel: {
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#475569",
+  },
+  customCancelText: { color: "#cbd5e1", fontSize: 13 },
+  customOk: { backgroundColor: "#2563eb", paddingHorizontal: 20, paddingVertical: 9, borderRadius: 9 },
+  customOkText: { color: "#fff", fontSize: 13, fontWeight: "700" },
   /* 检查更新入口（紧挨着下面的退出登录按钮） */
   updateEntry: { marginBottom: 0 },
   /* 直播收益列表页 */

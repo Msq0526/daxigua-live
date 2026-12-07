@@ -59,6 +59,23 @@ export class RoomReconciler implements OnModuleInit {
   async reconcile(): Promise<void> {
     const now = Date.now();
 
+    // 0) 僵尸 live 场次对账：server 崩溃时 start 写了、end 丢失，场次永久 live 持续虚增收益统计。
+    //    房间已不在播、且场次不是刚开的（避开开播瞬间状态尚未稳定的窗口）→ 一律封盘。
+    //    放在取媒体服务器快照之前：这一步只依赖 DB，MediaMTX 不可达时也要照常封盘
+    //    （主动下播 / 巡检把房间置 idle 后的场次不能一直挂着）。
+    try {
+      await q(
+        `UPDATE live_sessions ls
+           LEFT JOIN rooms r ON r.id = ls.room_id
+            SET ls.status = 'ended', ls.ended_at = ?, ls.updated_at = ?
+          WHERE ls.status = 'live' AND ls.started_at < ?
+            AND (r.id IS NULL OR r.status <> 'active')`,
+        [now, now, now - this.graceMs],
+      );
+    } catch (e) {
+      this.logger.warn(`僵尸场次对账失败: ${e instanceof Error ? e.message : String(e)}`);
+    }
+
     // 1) 先读 DB 里「在播」的主播房，再取媒体服务器快照（顺序反过来会放大开播瞬间的竞态）
     const activeRows = (
       await q(
@@ -94,21 +111,6 @@ export class RoomReconciler implements OnModuleInit {
       await setRoomStatus(r.id, "active");
       await startLiveSession(r.id, r.owner_id, r.title ?? undefined).catch(() => undefined);
       this.logger.log(`房间 ${r.id} 推流路径 ${r.stream_key} 在播但状态为 idle，已自愈为 active`);
-    }
-
-    // 3) 僵尸 live 场次对账：server 崩溃时 start 写了、end 丢失，场次永久 live 持续虚增收益统计。
-    //    房间已不在播、且场次不是刚开的（避开开播瞬间状态尚未稳定的窗口）→ 一律封盘。
-    try {
-      await q(
-        `UPDATE live_sessions ls
-           LEFT JOIN rooms r ON r.id = ls.room_id
-            SET ls.status = 'ended', ls.ended_at = ?, ls.updated_at = ?
-          WHERE ls.status = 'live' AND ls.started_at < ?
-            AND (r.id IS NULL OR r.status <> 'active')`,
-        [now, now, now - this.graceMs],
-      );
-    } catch (e) {
-      this.logger.warn(`僵尸场次对账失败: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 }

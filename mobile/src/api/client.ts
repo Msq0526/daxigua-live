@@ -666,6 +666,70 @@ export const sessionApi = {
     ),
 };
 
+/* ---------------- 直播收益复盘（/room/my-earnings） ---------------- */
+
+/** 收益筛选：今天 / 昨天 / 本月 / 上月 / 自定义（某天或某月） */
+export type EarningsRangeKind = "today" | "yesterday" | "month" | "lastMonth" | "custom";
+
+/** 场次明细（服务端已算好时长；仍在播的 endedAt 为 null，时长按当前时间） */
+export interface EarningsSessionItem {
+  id: string;
+  roomId: string;
+  title: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  durationSeconds: number;
+  coins: number;
+  giftCount: number;
+  status: "live" | "ended";
+}
+
+/** 按天汇总（只含当天有场次的日期，按日期升序） */
+export interface EarningsDailyItem {
+  /** 上海时区日期 YYYY-MM-DD */
+  date: string;
+  coins: number;
+  sessionCount: number;
+  giftCount: number;
+}
+
+/** 时间范围收益汇总（服务端按 Asia/Shanghai 切天 / 切月） */
+export interface EarningsSummary {
+  /** 起始毫秒（含） */
+  from: number;
+  /** 结束毫秒（不含） */
+  to: number;
+  /** 展示文案：YYYY-MM-DD / YYYY-MM / 区间 */
+  label: string;
+  totalCoins: number;
+  sessionCount: number;
+  giftCount: number;
+  avgCoins: number;
+  daily: EarningsDailyItem[];
+  sessions: EarningsSessionItem[];
+}
+
+export interface EarningsQuery {
+  range: EarningsRangeKind;
+  /** range=custom 时二选一：具体某天 YYYY-MM-DD */
+  date?: string;
+  /** range=custom 时二选一：某个自然月 YYYY-MM */
+  month?: string;
+}
+
+export const earningsApi = {
+  /** 按时间范围汇总我的直播收益（数据以 live_sessions 表为准） */
+  summary: (q: EarningsQuery) => {
+    const sp = new URLSearchParams();
+    sp.set("range", q.range);
+    if (q.range === "custom") {
+      if (q.date) sp.set("date", q.date);
+      else if (q.month) sp.set("month", q.month);
+    }
+    return api.get<EarningsSummary>(`/room/my-earnings?${sp.toString()}`);
+  },
+};
+
 export const walletApi = {
   balance: () => api.get<{ coins: number; totalRecharged: number; totalWithdrawn: number }>("/balance"),
   orders: () => api.get<unknown[]>("/payment/orders"),

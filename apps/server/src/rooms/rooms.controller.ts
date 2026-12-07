@@ -15,6 +15,7 @@ import { AuthGuard, OptionalAuthGuard, type AuthedRequest } from "../common/guar
 import { ensureGuestId } from "../common/guest-identity";
 import { BizException } from "../common/errors";
 import { ErrorCode } from "@starlive/shared";
+import type { EarningsRange } from "../common/live-session-store";
 import { RoomsService } from "./rooms.service";
 import { ThumbnailService } from "./thumbnail.service";
 import { OnDemandPullService } from "./on-demand-pull.service";
@@ -27,7 +28,11 @@ export class RoomsController {
     private readonly onDemand: OnDemandPullService,
   ) {}
 
-  /** 主播我的直播场次收益（每场一条，按开始时间倒序） */
+  /**
+   * 主播我的直播场次收益（每场一条，按开始时间倒序）。
+   * 注意：这里只返回业务数据 { items, total }，由全局 TransformInterceptor 统一包成
+   * { code, message, data }；不要再手写 code/data，否则客户端拿到的 data 里还套一层。
+   */
   @Get("my-sessions")
   @UseGuards(AuthGuard)
   async mySessions(
@@ -40,7 +45,65 @@ export class RoomsController {
       page: page ? Number(page) : 1,
       pageSize: pageSize ? Number(pageSize) : 20,
     });
-    return { code: 0, data: { items, total } };
+    return { items, total };
+  }
+
+  /**
+   * 按时间范围汇总主播收益（复盘用）。
+   * 契约（时区一律按 Asia/Shanghai 切天/切月）：
+   *   GET /room/my-earnings?range=today|yesterday|month|lastMonth
+   *   GET /room/my-earnings?range=custom&date=YYYY-MM-DD   // 自定义某一天
+   *   GET /room/my-earnings?range=custom&month=YYYY-MM     // 自定义某个月
+   *   GET /room/my-earnings?from=<ms>&to=<ms>              // 任意区间，from 含、to 不含
+   * 返回：总额、场次数、礼物笔数、平均每场、按天汇总、场次明细（数据以 live_sessions 表为准）。
+   */
+  @Get("my-earnings")
+  @UseGuards(AuthGuard)
+  async myEarnings(
+    @Req() req: AuthedRequest,
+    @Query("range") range?: string,
+    @Query("date") date?: string,
+    @Query("month") month?: string,
+    @Query("from") from?: string,
+    @Query("to") to?: string,
+  ) {
+    const store = await import("../common/live-session-store");
+    let resolved: EarningsRange;
+
+    if (from !== undefined || to !== undefined) {
+      // 任意毫秒区间：优先于 range；两端都必须是有限数字且 to > from
+      const f = Number(from);
+      const t = Number(to);
+      if (!from || !to || !Number.isFinite(f) || !Number.isFinite(t) || t <= f) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "时间范围不合法");
+      }
+      resolved = {
+        from: f,
+        to: t,
+        label: `${store.shanghaiDateKey(f)} ~ ${store.shanghaiDateKey(t - 1)}`,
+      };
+    } else if (!range || range === "today" || range === "yesterday" || range === "month" || range === "lastMonth") {
+      const preset: "today" | "yesterday" | "month" | "lastMonth" =
+        range === "yesterday" || range === "month" || range === "lastMonth" ? range : "today";
+      resolved = store.earningsPresetRange(preset);
+    } else if (range === "custom") {
+      if (date && month) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "自定义范围只能选一天或一个月");
+      }
+      const custom = date
+        ? store.earningsDayRange(date)
+        : month
+          ? store.earningsMonthRange(month)
+          : null;
+      if (!custom) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "日期格式应为 YYYY-MM-DD 或 YYYY-MM");
+      }
+      resolved = custom;
+    } else {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "不支持的时间范围");
+    }
+
+    return store.summarizeLiveEarnings(req.user!.sub, resolved);
   }
 
   /**

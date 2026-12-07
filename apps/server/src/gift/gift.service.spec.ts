@@ -40,7 +40,10 @@ vi.mock("../common/lock", () => ({
 
 vi.mock("../common/event-bus", () => ({ EVT: { GIFT: "gift" }, publishEvent: vi.fn() }));
 
-vi.mock("../common/live-session-store", () => ({ addGiftToLiveSession: vi.fn(async () => undefined) }));
+const liveSession = vi.hoisted(() => ({
+  addGiftToLiveSession: vi.fn(async () => undefined),
+}));
+vi.mock("../common/live-session-store", () => liveSession);
 
 import { ErrorCode } from "@starlive/shared";
 import { GiftService } from "./gift.service";
@@ -63,16 +66,18 @@ beforeEach(() => {
 });
 
 describe("GiftService.send 资金去向", () => {
-  it("普通开播房：礼物流向房主", async () => {
+  it("普通开播房：礼物流向房主，并按实际到账全额累计到场次收益", async () => {
     roomStore.getRoom.mockResolvedValue(NORMAL);
     await new GiftService().send(input("room_n"));
     expect(wallet.transferCoins.mock.calls[0].slice(0, 3)).toEqual(["u_fan", "u_streamer", 10]);
+    expect(liveSession.addGiftToLiveSession).toHaveBeenCalledWith("room_n", 10);
   });
 
-  it("导入频道：打赏归平台账户，不进导入它的管理员个人钱包", async () => {
+  it("导入频道：打赏归平台账户，不进导入它的管理员个人钱包，也不计入主播场次", async () => {
     roomStore.getRoom.mockResolvedValue(REDIRECT);
     await new GiftService().send(input("room_r"));
     expect(wallet.transferCoins.mock.calls[0].slice(0, 3)).toEqual(["u_fan", "platform", 10]);
+    expect(liveSession.addGiftToLiveSession).not.toHaveBeenCalled();
   });
 
   it("不能给自己送礼", async () => {

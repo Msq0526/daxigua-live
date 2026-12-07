@@ -2,13 +2,13 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.6.1";
+const APP_VERSION = "1.6.2";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
 const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
 const UPDATED_AT = "2026-12-07";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
-const FALLBACK_SIZE = 43008621;
+const FALLBACK_SIZE = 43016117;
 
 const GRADIENT = "linear-gradient(135deg,#f97316 0%,#e6a23c 45%,#f43f5e 100%)";
 

@@ -98,9 +98,13 @@ export class GiftService {
         }),
       ]);
 
-      // 累加到当前直播场次收益（无 live 场次则忽略）
-      const { addGiftToLiveSession } = await import("../common/live-session-store");
-      await addGiftToLiveSession(input.roomId, total).catch(() => undefined);
+      // 累加到当前直播场次收益（无 live 场次则忽略）。
+      // 现有分成逻辑是全额到主播（普通房 toUserId = 房主）；导入频道的打赏归平台账户，
+      // 不属于主播个人收益，不能计入主播场次（这类房也不会建直播场次）。
+      if (toUserId !== PLATFORM_USER_ID) {
+        const { addGiftToLiveSession } = await import("../common/live-session-store");
+        await addGiftToLiveSession(input.roomId, total).catch(() => undefined);
+      }
 
       const msg: GiftMessage = {
         id: rewardId,
