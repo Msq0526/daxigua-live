@@ -5,9 +5,11 @@ export type PaywallKind = "trial_expired" | "insufficient_balance" | "site_trial
 
 interface Props {
   kind: PaywallKind;
-  /** VIP 价格（币）与时长（小时） */
+  /** VIP 价格（币）与时长（小时）：没拿到档位时的兜底文案 */
   vipPriceCoins?: number;
   vipDurationHours?: number;
+  /** 会员档位（后台配置的）：有档位时文案写「X 币起」，不再写死「500 币 / 24 小时」 */
+  vipTiers?: { days: number; coins: number; permanent?: boolean; label?: string }[];
   /** 房间单价（币/分钟），余额不足时展示 */
   pricePerMinCoins?: number;
   busy?: boolean;
@@ -28,6 +30,7 @@ export default function PaywallOverlay({
   kind,
   vipPriceCoins,
   vipDurationHours,
+  vipTiers,
   pricePerMinCoins,
   busy = false,
   message,
@@ -37,9 +40,14 @@ export default function PaywallOverlay({
 }: Props) {
   const balance = kind === "insufficient_balance";
   const title = balance ? "余额不足" : "试看结束";
+  const tierCoins = (vipTiers ?? []).map((t) => t.coins).filter((c) => c > 0);
+  const vipText =
+    tierCoins.length > 0
+      ? `开通会员 ${Math.min(...tierCoins)} 币起${tierCoins.length > 1 ? `（${tierCoins.length} 档可选）` : ""}畅看全部直播间`
+      : `开通会员 ${vipPriceCoins ?? 0} 币 / ${vipDurationHours ?? 24} 小时畅看全部直播间`;
   const desc = balance
     ? `本直播间 ${pricePerMinCoins ?? 0} 币/分钟，余额不足，请先充值`
-    : `免费试看已结束，开通会员 ${vipPriceCoins ?? 0} 币 / ${vipDurationHours ?? 24} 小时畅看全部直播间`;
+    : `免费试看已结束，${vipText}`;
   const hint = balance
     ? "充值入口在「我的」页面，到账由后台人工核对"
     : "试看额度在所有直播间累计，换房间不会重新计时；西瓜币不够可退出后在「我的」页充值";

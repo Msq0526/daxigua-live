@@ -20,11 +20,30 @@ export const GIFT_EMOJI: Record<string, string> = {
   crown: "👑",
 };
 
-export function giftEmoji(id: string, icon?: string): string {
-  return icon ?? GIFT_EMOJI[id] ?? "🎁";
+/**
+ * 礼物图标是不是图片地址：http(s) 绝对地址、站内相对路径（/upload/…、./x.png）或 data:image。
+ * 都不是就当 emoji 字符用——后台配的 icon 两种都有可能：网页端一律当文字显示，
+ * App 里图片得用 Image 才画得出来，所以先在这里分一下。
+ */
+export function isGiftIconUrl(icon?: string): boolean {
+  const v = (icon ?? "").trim();
+  return /^(https?:\/\/|data:image\/|\/|\.\/)/i.test(v);
 }
 
-/** 特效档位：按单次总价值分级（与 Web GiftEffectLayer.giftTier 同口径） */
+/**
+ * 礼物图标当文字用（emoji）。图片地址 / 空串 / 没配时按礼物 id 查默认 emoji，再不行给 🎁。
+ * 以前是 `icon ?? 默认`：服务端把 icon 给成空串时走不到默认值，飘出来的就是一片空白。
+ */
+export function giftEmoji(id: string, icon?: string): string {
+  const v = (icon ?? "").trim();
+  if (v && !isGiftIconUrl(v)) return v;
+  return GIFT_EMOJI[id] ?? "🎁";
+}
+
+/**
+ * 特效档位：按单次总价值分级。档位名和阈值（10 / 88 / 188 / 388 / 888）跟 Web GiftEffectLayer.giftTier 一致，
+ * 两边算出来的档位永远对得上；每一档在 App 上播什么动画见 components/GiftFxOverlay。
+ */
 export type GiftTier = "float" | "drive" | "fireworks" | "rocket" | "carteam" | "epic";
 
 export function giftTier(totalValue: number): GiftTier {

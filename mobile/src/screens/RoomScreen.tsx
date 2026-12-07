@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   BackHandler,
   Image,
   Pressable,
@@ -8,6 +9,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
   type TextStyle,
   type ViewStyle,
@@ -37,7 +39,6 @@ import {
   type WatchDenyReason,
 } from "../api/client";
 import {
-  absoluteUrl,
   normalizeMediaUrl,
   normalizeStreamUrl,
   normalizeWhep,
@@ -45,16 +46,23 @@ import {
   socketBase,
   withPlayToken,
 } from "../config";
+import {
+  moderationApi,
+  MUTE_CHOICES,
+  KICK_DURATION_SEC,
+  type ModerationTarget,
+  type RoomModerationInfo,
+} from "../api/moderation";
 import { useAuth } from "../auth/AuthContext";
 import { Animated, Easing } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import WhepPlayer from "../components/WhepPlayer";
-import GiftFxOverlay, { type GiftFxItem } from "../components/GiftFxOverlay";
+import GiftFxOverlay, { giftFxShake, giftIconUri, type GiftFxHandle } from "../components/GiftFxOverlay";
 import PaywallOverlay from "../components/PaywallOverlay";
 import BottomSheet from "../components/BottomSheet";
 import ToolButton from "../components/ToolButton";
 import CallScreen from "./CallScreen";
-import { giftEmoji, giftTier } from "../lib/gift-emoji";
+import { giftEmoji } from "../lib/gift-emoji";
 import { useWhipPublish } from "../hooks/useWhipPublish";
 import { mmss, secondsUntil, useMic, usePvCall, useTicker } from "../hooks/useRoomInteractions";
 
@@ -65,8 +73,11 @@ interface Props {
   onNeedMe?: () => void;
 }
 
-/** 底部弹层：礼物 / 连麦 / 私密通话 / 红包抽奖 */
-type Sheet = "gift" | "mic" | "call" | "interact" | null;
+/** 底部弹层：礼物 / 连麦 / 私密通话 / 红包抽奖 / 房管操作 */
+type Sheet = "gift" | "mic" | "call" | "interact" | "moderate" | null;
+
+/** 弹幕列表里的一条：DanmakuItem 没声明 guestId（游客弹幕只带它），房管要管游客时按这个类型读 */
+type ChatMessage = DanmakuItem & ModerationTarget;
 
 /** 进场消息档位样式（tier0 灰字不进 map，走默认） */
 const TIER_BADGE: Record<Exclude<EntryEffectTier, 0>, string> = {
@@ -104,8 +115,18 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   const { user } = useAuth();
   const insets = useSafeAreaInsets();
   const isSuperAdmin = !!user?.isSuperAdmin;
-  const [room, setRoom] = useState<RoomDetail | null>(null);
-  const [giftFx, setGiftFx] = useState<GiftFxItem | null>(null);
+  const [room, setRoom] = useState<(RoomDetail & RoomModerationInfo) | null>(null);
+  /**
+   * 礼物特效层：socket 回调里经 ref 调 push（不用把处理函数绑进重连 effect 的依赖）。
+   * 排队、合并连击都在特效层里，这里只管把礼物递进去。
+   */
+  const giftFxRef = useRef<GiftFxHandle>(null);
+  const { width: winW } = useWindowDimensions();
+  /**
+   * 弹幕区顶部的位置：礼物的大横幅固定在那儿，盖不到上面信息条那一行的返回键。
+   * 布局量出来之前先按播放器 16:9 + 信息条估一个，反正这会儿也没有特效在播。
+   */
+  const [chatTop, setChatTop] = useState(() => (winW * 9) / 16 + 70);
   /**
    * 播放凭据：进房时服务端签发（room.playSid），观看心跳每次续期；
    * 心跳返回了不同的凭据（旧会话失效后新签的）时以心跳的为准。拉流地址不带它会被流服务器拒绝。
@@ -134,6 +155,10 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   /** 操作结果 toast（抢红包金额 / 错误文案，3s 自动消失） */
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 房管操作：点了一条弹幕后要处理的人；房管名单用来拦「对别的房管操作」
+  const [modTarget, setModTarget] = useState<ChatMessage | null>(null);
+  const [modBusy, setModBusy] = useState(false);
+  const [moderatorIds, setModeratorIds] = useState<string[]>([]);
   // 红包 / 抽奖表单
   const [rpTotal, setRpTotal] = useState("100");
   const [rpCount, setRpCount] = useState("10");
@@ -152,6 +177,16 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   /** 用户往上翻聊天记录时不再自动滚到底（回到离底部 80px 以内恢复） */
   const nearBottomRef = useRef(true);
   const paywallRef = useRef<WatchDenyReason | null>(null);
+  /** 会员档位（后台配置的）：付费墙上写「X 币起」，一键开通买的是最便宜的那一档 */
+  const [vipTiers, setVipTiers] = useState<{ days: number; coins: number; permanent?: boolean; label?: string }[]>([]);
+  /**
+   * 被踢出 / 拉黑：不再留在房间里，整页换成提示。服务端已经断流、吊销了播放凭据，留着只是一直黑屏重试。
+   * kickedRef 给心跳和连接的回调读（它们的闭包是建立时的）
+   */
+  const [kickedOut, setKickedOut] = useState<string | null>(null);
+  const kickedRef = useRef(false);
+  const userRef = useRef(user);
+  userRef.current = user;
 
   const closeSheet = useCallback(() => {
     setSheet(null);
@@ -178,12 +213,13 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
 
   const load = useCallback(async () => {
     try {
-      const [r, history, g, w, v] = await Promise.all([
+      const [r, history, g, w, v, pk] = await Promise.all([
         roomApi.get(roomId),
         danmakuApi.recent(roomId).catch(() => []),
         giftApi.list().catch(() => []),
         walletApi.balance().catch(() => null),
         vipApi.status().catch(() => null), // VIP 接口未就绪时容错不崩
+        vipApi.packages().catch(() => null),
       ]);
       setRoom(r);
       setHeartSid(undefined);
@@ -191,6 +227,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       setGifts(g);
       if (w) setCoins(w.coins);
       if (v) setVip(v);
+      setVipTiers(pk?.packages ?? []);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -315,14 +352,14 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       if (sheetRef.current) {
-        setSheet(null);
+        closeSheet();
         return true;
       }
       onBackRef.current();
       return true;
     });
     return () => sub.remove();
-  }, []);
+  }, [closeSheet]);
 
   /** 红包列表刷新（web 同款：初始拉一次 + redpacket.created/claimed ws 事件驱动） */
   const loadRedpackets = useCallback(() => {
@@ -362,6 +399,29 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     toastTimer.current = setTimeout(() => setToast(null), 3000);
   }, []);
 
+  /**
+   * 能不能管这个房间里的观众：以 /room/get 的 canModerate 为准（服务端判定：房主 / 房管 /
+   * 有内容治理权限的管理员 / 持有「房管」权限点的账号），房主再兜一手——和网页 Room.tsx 同口径。
+   */
+  const canModerate = !!room && (room.canModerate === true || user?.id === room.ownerId);
+
+  // 房管名单：房管不能对别的房管操作（房主和管理员可以）。有管理权的人才拉；拉不到就只拦自己和房主，剩下的交给服务端判
+  useEffect(() => {
+    if (!canModerate) return;
+    moderationApi
+      .listModerators(roomId)
+      .then((list) => setModeratorIds(list.map((m) => m.id)))
+      .catch(() => undefined);
+  }, [roomId, canModerate]);
+
+  // 礼物图标是图片的先预热：特效里的图标要跟着动画跑，等现加载就错过那两秒
+  useEffect(() => {
+    gifts.forEach((g) => {
+      const uri = giftIconUri(g.icon);
+      if (uri) Image.prefetch(uri).catch(() => undefined);
+    });
+  }, [gifts]);
+
   // 卸载清理定时器
   useEffect(() => {
     return () => {
@@ -376,6 +436,24 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     if (el && nearBottomRef.current) requestAnimationFrame(() => el.scrollToEnd({ animated: false }));
   }, [messages]);
 
+  /** 被踢出 / 拉黑：离开聊天房间、停掉心跳，整页换成提示（心跳和连接两个 effect 都会调它） */
+  const leaveAsKicked = useCallback(
+    (msg: string) => {
+      if (kickedRef.current) return;
+      kickedRef.current = true;
+      setKickedOut(msg);
+      setSheet(null);
+      setPaywall(null);
+      const s = socketRef.current;
+      if (s) {
+        s.emit("leave_room", { roomId });
+        s.disconnect();
+        socketRef.current = null;
+      }
+    },
+    [roomId],
+  );
+
   // 观看心跳：每 10 秒；谁都要发（房主免票但凭据同样靠它续期）；
   // 402 → 弹付费墙并停发心跳（购买成功后由 resumeRef 恢复）
   const resumeHeartbeatRef = useRef<(() => void) | null>(null);
@@ -385,7 +463,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     let inFlight = false;
 
     const beat = async () => {
-      if (stopped || inFlight || paywallRef.current) return;
+      if (stopped || inFlight || paywallRef.current || kickedRef.current) return;
       inFlight = true;
       try {
         // 带上当前凭据：服务端据此续期（同一 sid 原样返回）；密码房只给验过密码的那个会话续期
@@ -411,8 +489,15 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         }
         // 剩余试看时间以服务端为准（试看额度全站累计，所有直播间共用）
         if (typeof hb.remainingSeconds === "number") setTrialLeft(hb.remainingSeconds);
-      } catch {
-        /* 心跳失败静默，下个周期重试 */
+      } catch (e) {
+        // 被踢出（时限内）/ 被拉黑：服务端心跳回 403（错误码 1005 / 1006），手里的播放凭据已经作废 → 提示并离开
+        // （以前一律吞掉：被踢的人只看到画面停住、播放器一遍遍重试）
+        const code = (e as { code?: number }).code;
+        if (!stopped && (code === 1005 || code === 1006)) {
+          leaveAsKicked((e as Error).message);
+          return;
+        }
+        /* 其余心跳失败静默，下个周期重试 */
       } finally {
         inFlight = false;
       }
@@ -431,7 +516,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       if (timer) clearInterval(timer);
       resumeHeartbeatRef.current = null;
     };
-  }, [roomId]);
+  }, [roomId, leaveAsKicked]);
 
   // 进出房间 + 弹幕/礼物/在线人数/麦位/通话状态
   useEffect(() => {
@@ -473,26 +558,35 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       });
       socket.on(
         "gift",
-        (m: { fromName: string; giftName: string; count: number; giftId?: string; price?: number }) => {
+        (m: {
+          id?: string;
+          fromUserId?: string;
+          fromName: string;
+          giftName: string;
+          giftId?: string;
+          giftIcon?: string;
+          count: number;
+          price?: number;
+        }) => {
           setMessages((prev) => [
             ...prev.slice(-199),
             {
-              id: `gift_${Date.now()}`,
+              id: m.id ? `gift_${m.id}` : `gift_${Date.now()}`,
               name: "礼物",
               content: `${m.fromName} 送出 ${m.giftName} ×${m.count}`,
               ts: Date.now(),
             },
           ]);
-          // 礼物特效：按档位播放覆盖层（float/drive 单 emoji，fireworks+ 全屏爆发+横幅）
-          const total = (m.price ?? 0) * m.count;
-          const emoji = giftEmoji(m.giftId ?? "", "");
-          const tier = giftTier(total);
-          const fxId = `fx_${Date.now()}`;
-          setGiftFx({ id: fxId, emoji, fromName: m.fromName, giftName: m.giftName, count: m.count, tier });
-          const dur = tier === "epic" || tier === "carteam" ? 3800 : tier === "fireworks" ? 3200 : 2600;
-          setTimeout(() => {
-            setGiftFx((prev) => (prev && prev.id === fxId ? null : prev));
-          }, dur);
+          // 礼物特效：交给特效层按档位排队播放（小档并行、大档排队、2 秒内连送合并成一条）
+          giftFxRef.current?.push({
+            fromKey: m.fromUserId ?? m.fromName,
+            fromName: m.fromName,
+            giftId: m.giftId ?? "",
+            giftName: m.giftName,
+            icon: m.giftIcon,
+            count: m.count,
+            price: m.price ?? 0,
+          });
         },
       );
       // 麦位 / 通话有变化：立即重拉（经 ref 调「最新的」刷新函数，不把处理函数绑进重连 effect 的依赖）
@@ -542,6 +636,33 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket.on("presence", (p: { registeredCount: number }) => {
         setRoom((prev) => (prev ? { ...prev, viewerCount: p.registeredCount } : prev));
       });
+      // 被禁言（房管操作，或者刷屏 / 反复命中违禁词被自动禁言）：提示原因。和网页端同一个 mute 事件
+      socket.on(
+        "mute",
+        (p: { roomId?: string; userId?: string; guestId?: string; durationSec?: number; reason?: string }) => {
+          if (p?.roomId && p.roomId !== roomId) return;
+          if (!p.userId || p.userId !== userRef.current?.id) return;
+          setError(`🔇 ${p.reason ? `${p.reason}，` : ""}已被禁言`);
+          setTimeout(() => setError(""), 6000);
+        },
+      );
+      // 被踢出 / 拉黑：服务端已经断流、不再让进。和网页端一样直接换成提示页
+      //（以前 App 不处理：被踢的人只看到画面停住、播放器一遍遍重试）
+      socket.on("room.kick", (p: { userId?: string; guestId?: string; permanent?: boolean }) => {
+        if (!p.userId || p.userId !== userRef.current?.id) return;
+        leaveAsKicked(
+          p.permanent ? "你已被房主拉黑，无法再进入这个直播间" : `你已被踢出直播间，${Math.round(KICK_DURATION_SEC / 60)} 分钟后才能再进`,
+        );
+      });
+      // 重连后被拒绝加入房间（还在被踢的时限里 / 已被拉黑）
+      socket.on("join_denied", (d: { roomId?: string; reason?: string }) => {
+        if (d?.roomId !== roomId) return;
+        if (d.reason === "kicked") {
+          leaveAsKicked(`你已被踢出直播间，${Math.round(KICK_DURATION_SEC / 60)} 分钟后才能再进`);
+        } else if (d.reason === "blacklisted") {
+          leaveAsKicked("你已被房主拉黑，无法再进入这个直播间");
+        }
+      });
       socket.on("connect_error", () => setError("聊天连接失败，正在重连…"));
     })();
 
@@ -551,7 +672,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
       socket?.disconnect();
       socketRef.current = null;
     };
-  }, [roomId, loadRedpackets, loadLottery, loadLotteryStatus]);
+  }, [roomId, loadRedpackets, loadLottery, loadLotteryStatus, leaveAsKicked]);
 
   const sendDanmaku = async () => {
     const content = text.trim();
@@ -578,7 +699,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     try {
       await giftApi.send(roomId, gift.id, 1);
       await refreshCoins();
-      showToast(`已送出 ${giftEmoji(gift.id)} ${gift.name}`, true);
+      showToast(`已送出 ${giftEmoji(gift.id, gift.icon)} ${gift.name}`, true);
     } catch (e) {
       showToast((e as Error).message, false);
     }
@@ -679,7 +800,9 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     setPayBusy(true);
     setPayMsg("");
     try {
-      const r = await vipApi.purchase();
+      // 付费墙上写的是「X 币起」：一键开通买的就是最便宜的那一档；没拿到档位时按服务端默认的第一档
+      const coins = vipTiers.map((t) => t.coins).filter((c) => c > 0);
+      const r = await vipApi.purchase(coins.length > 0 ? vipTiers.findIndex((t) => t.coins === Math.min(...coins)) : undefined);
       setVip((prev) => ({
         ...(prev ?? {}),
         active: true,
@@ -738,9 +861,80 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     );
   }
 
+  // 被踢出 / 拉黑：不留在这个房间里（播放器、聊天、心跳都已经停了），只给一个提示和返回
+  if (kickedOut) {
+    return (
+      <View style={[styles.wrap, styles.center]}>
+        <Text style={styles.kickedIcon}>🚫</Text>
+        <Text style={styles.kickedText}>{kickedOut}</Text>
+        <Pressable onPress={onBack} style={styles.backBtn}>
+          <Text style={styles.backText}>返回广场</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
   /** 内容源观看房：仅观看，隐藏弹幕输入与连麦 / 私密通话入口（礼物、红包、抽奖照常） */
   const viewOnly = room.roomType === "redirect";
   const isOwner = !!user && user.id === room.ownerId;
+
+  /**
+   * 这条弹幕的人能不能管：没有身份的（礼物提示）管不了；自己和房主不行；
+   * 别的房管只有房主 / 管理员能动。服务端对每一项都会再判一遍，这里只是不给点开的机会
+   * （和网页 Room.tsx 的 onMute 同口径；导入的直播间不能发弹幕，不会走到这里）。
+   */
+  const canActOn = (m: ChatMessage): boolean => {
+    if (!m.userId && !m.guestId) return false;
+    if (m.userId === user?.id || m.userId === room.ownerId) return false;
+    if (m.userId && moderatorIds.includes(m.userId)) return isOwner || isSuperAdmin;
+    return true;
+  };
+
+  /** 点（或长按）一条弹幕：弹出管理面板（禁言 / 踢出 / 拉黑） */
+  const openModeration = (m: ChatMessage) => {
+    if (modBusy) return;
+    setModTarget(m);
+    setSheet("moderate");
+  };
+
+  /**
+   * 房管操作。成功后收起面板、提示画在页面上（closeSheet 会把提示一起清掉，所以这里只收面板）；
+   * 失败留在面板里提示，可以换一档重试。禁言只影响这个房间的弹幕。
+   */
+  const moderate = async (action: "mute" | "kick" | "blacklist", muteSec = 0) => {
+    const t = modTarget;
+    if (!t || modBusy) return;
+    setModBusy(true);
+    try {
+      const who: ModerationTarget = { userId: t.userId, guestId: t.guestId };
+      if (action === "mute") {
+        await moderationApi.mute(roomId, who, muteSec);
+        const label = MUTE_CHOICES.find((c) => c.sec === muteSec)?.label;
+        showToast(`✅ 已禁言 ${t.name}${label ? `（${label}）` : ""}`, true);
+      } else if (action === "kick") {
+        await moderationApi.kick(roomId, who);
+        showToast(`✅ 已把 ${t.name} 踢出直播间（${Math.round(KICK_DURATION_SEC / 60)} 分钟内不能再进）`, true);
+      } else {
+        await moderationApi.blacklist(roomId, who);
+        showToast(`✅ 已拉黑 ${t.name}`, true);
+      }
+      setSheet(null);
+    } catch (e) {
+      showToast((e as Error).message, false);
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  /** 拉黑是永久的，先确认一下（对应网页端的确认框） */
+  const confirmBlacklist = () => {
+    if (!modTarget || modBusy) return;
+    Alert.alert(`拉黑 ${modTarget.name}？`, "对方将永远不能进入这个直播间。", [
+      { text: "取消", style: "cancel" },
+      { text: "确认拉黑", style: "destructive", onPress: () => void moderate("blacklist") },
+    ]);
+  };
+
   const showMic = !viewOnly && !isSuperAdmin && !!mic?.info?.enabled;
   const showCall =
     !viewOnly && !!user && !isSuperAdmin && !!(pv.view?.pvAvailable || pv.myPending || pv.inCall);
@@ -1118,10 +1312,14 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
     </View>
   );
 
+  // 根节点是 Animated.View：大档礼物的「屏幕震动」位移绑在它上面，整页跟着抖
   return (
-    <View style={[styles.wrap, { paddingBottom: insets.bottom }]}>
-      {/* 礼物特效覆盖层（悬浮在最上层） */}
-      <GiftFxOverlay fx={giftFx} />
+    <Animated.View
+      style={[
+        styles.wrap,
+        { paddingBottom: insets.bottom, transform: [{ translateX: giftFxShake.x }, { translateY: giftFxShake.y }] },
+      ]}
+    >
       {callScreen}
 
       {/* 播放器 */}
@@ -1186,6 +1384,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
             kind={paywall}
             vipPriceCoins={vip?.priceCoins}
             vipDurationHours={vip?.durationHours}
+            vipTiers={vipTiers}
             pricePerMinCoins={room.pricePerMinCoins}
             busy={payBusy}
             message={payMsg}
@@ -1232,6 +1431,8 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         style={styles.chat}
         contentContainerStyle={styles.chatContent}
         keyboardShouldPersistTaps="handled"
+        // 记下弹幕区的顶：礼物的大横幅固定在那儿，盖不到上面的返回键
+        onLayout={(e) => setChatTop(e.nativeEvent.layout.y)}
         onScroll={(e) => {
           const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
           nearBottomRef.current =
@@ -1263,6 +1464,25 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
                   {m.levelBadge ? `${m.levelBadge} ` : ""}
                   {m.name} 进入直播间
                 </Text>
+              );
+            }
+            // 房主 / 房管 / 管理员点（或长按）弹幕：弹管理面板。其余照旧是纯文本，不可点
+            const target = m as ChatMessage;
+            if (canModerate && canActOn(target)) {
+              return (
+                <Pressable
+                  key={m.id}
+                  onPress={() => openModeration(target)}
+                  onLongPress={() => openModeration(target)}
+                  style={({ pressed }) => (pressed ? styles.msgPressed : null)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`管理 ${m.name}`}
+                >
+                  <Text style={styles.msg}>
+                    <Text style={styles.msgName}>{m.name}：</Text>
+                    {m.content}
+                  </Text>
+                </Pressable>
               );
             }
             const isGift = m.id.startsWith("gift_");
@@ -1317,10 +1537,10 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         <View style={styles.giftGrid}>
           {gifts.map((g) => (
             <Pressable key={g.id} style={styles.gift} onPress={() => void sendGift(g)}>
-              {absoluteUrl(g.icon) ? (
-                <Image source={{ uri: absoluteUrl(g.icon)! }} style={styles.giftIcon} />
+              {giftIconUri(g.icon) ? (
+                <Image source={{ uri: giftIconUri(g.icon)! }} style={styles.giftIcon} />
               ) : (
-                <Text style={styles.giftEmoji}>{giftEmoji(g.id)}</Text>
+                <Text style={styles.giftEmoji}>{giftEmoji(g.id, g.icon)}</Text>
               )}
               <Text style={styles.giftName} numberOfLines={1}>{g.name}</Text>
               <Text style={styles.giftPrice}>{g.price} 币</Text>
@@ -1340,6 +1560,49 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
         {sheetToast}
         {interactSheet}
       </BottomSheet>
+
+      {/* 房管操作：点弹幕弹出（禁言 / 踢出 / 拉黑） */}
+      <BottomSheet
+        visible={sheet === "moderate"}
+        title={`🛡️ 管理 ${modTarget?.name ?? ""}`}
+        onClose={closeSheet}
+      >
+        {sheetToast}
+        <Text style={styles.sheetHint}>禁言后对方不能在本房间发弹幕（只影响这个直播间）</Text>
+        <View style={styles.rowWrap}>
+          {MUTE_CHOICES.map((c) => (
+            <Pressable
+              key={c.label}
+              style={[styles.modChip, modBusy && styles.disabled]}
+              disabled={modBusy}
+              onPress={() => void moderate("mute", c.sec)}
+            >
+              <Text style={styles.modChipText}>🔇 禁言 {c.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+        <Pressable
+          style={[styles.btn, styles.btnModKick, modBusy && styles.disabled]}
+          disabled={modBusy}
+          onPress={() => void moderate("kick")}
+        >
+          <Text style={styles.btnText}>{modBusy ? "处理中…" : "🚪 踢出直播间"}</Text>
+        </Pressable>
+        <Text style={[styles.sheetHint, { marginTop: 6 }]}>踢出后 {Math.round(KICK_DURATION_SEC / 60)} 分钟内不能再进</Text>
+        <Pressable
+          style={[styles.btn, styles.btnModBlock, modBusy && styles.disabled]}
+          disabled={modBusy}
+          onPress={confirmBlacklist}
+        >
+          <Text style={styles.btnText}>⛔ 拉黑（永久禁止进入本直播间）</Text>
+        </Pressable>
+      </BottomSheet>
+
+      {/* 提示画在页面上：面板已经收起时（房管操作成功后）弹层里那一份看不见，这里补一份 */}
+      {sheet === null ? <View pointerEvents="none" style={styles.pageToast}>{sheetToast}</View> : null}
+
+      {/* 礼物特效覆盖层：zIndex / elevation 压过其它兄弟节点（含进场横幅），盖在整个直播间上面；不接触摸，挡不到任何按钮 */}
+      <GiftFxOverlay ref={giftFxRef} bannerTop={chatTop + 10} />
 
       {/* tier3 进场横幅：顶部 slide-down，3s 后移除 */}
       {banner ? (
@@ -1361,7 +1624,7 @@ export default function RoomScreen({ roomId, onBack, onNeedMe }: Props) {
           </View>
         </Animated.View>
       ) : null}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -1422,6 +1685,8 @@ const styles = StyleSheet.create({
   chatEmpty: { color: "#475569", fontSize: 12 },
   msg: { color: "#cbd5e1", fontSize: 13, marginBottom: 5 },
   msgName: { color: "#60a5fa" },
+  /** 房管按下一条弹幕时的高亮（面板从这条上弹出来） */
+  msgPressed: { backgroundColor: "rgba(10,132,255,.16)", borderRadius: 6 },
   msgGift: { color: "#fbbf24", fontSize: 12, marginBottom: 5 },
   msgGiftName: { color: "#f59e0b" },
   msgEntry: { color: "#64748b", fontSize: 12, marginBottom: 4 },
@@ -1505,5 +1770,14 @@ const styles = StyleSheet.create({
   sheetToast: { alignSelf: "stretch", alignItems: "center", marginBottom: 8 },
   toastText: { color: "#fff", fontSize: 13, fontWeight: "600", backgroundColor: "rgba(15,23,42,.94)", borderWidth: 1, borderColor: "#22c55e", borderRadius: 999, paddingHorizontal: 18, paddingVertical: 9, overflow: "hidden" },
   toastErr: { borderColor: "rgba(248,113,113,.5)" },
+  /** 画在页面上的提示（面板收起后）：贴在弹幕区底部，压在礼物特效上面 */
+  pageToast: { position: "absolute", left: 12, right: 12, bottom: 96, zIndex: 70, elevation: 70 },
+  /* 房管操作 */
+  modChip: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 999, borderWidth: 1, borderColor: "#334155", backgroundColor: "rgba(148,163,184,.07)" },
+  modChipText: { color: "#e2e8f0", fontSize: 13, fontWeight: "600" },
+  btnModKick: { backgroundColor: "#2563eb", marginTop: 0 },
+  btnModBlock: { backgroundColor: "#dc2626", marginTop: 2 },
   backBtn: { marginTop: 16, padding: 10 },
+  kickedIcon: { fontSize: 44, marginBottom: 12 },
+  kickedText: { color: "#e5e7eb", fontSize: 15, textAlign: "center", lineHeight: 22, maxWidth: 280 },
 });
