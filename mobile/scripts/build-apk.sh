@@ -122,11 +122,14 @@ fi
 export ANDROID_HOME="$(to_native_path "$SDK_DIR")"
 SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
 [ -x "$SDKMANAGER" ] || die "找不到 sdkmanager：$SDKMANAGER"
-if [ ! -d "$SDK_DIR/platforms/android-36" ] || [ ! -d "$SDK_DIR/build-tools/36.0.0" ]; then
-  log "sdkmanager 安装 platform-tools / platforms;android-36 / build-tools;36.0.0（自动接受许可）…"
+# 平台和构建工具用 Expo SDK 58 的默认值（compileSdk 37 / build-tools 37.0.0，与 docker/Dockerfile 的 apk 阶段一致）。
+# build-tools 36.0.0 也要装：没显式指定 buildToolsVersion 的原生模块按 AGP 的默认值 36.0.0 走，缺了报
+# 「Failed to find Build Tools revision 36.0.0」。缺了不装的话，编的时候 AGP 会自己上 dl.google.com 下载，连不上就失败
+if [ ! -d "$SDK_DIR/platforms/android-37.0" ] || [ ! -d "$SDK_DIR/build-tools/37.0.0" ] || [ ! -d "$SDK_DIR/build-tools/36.0.0" ]; then
+  log "sdkmanager 安装 platform-tools / platforms;android-37.0 / build-tools;37.0.0 / build-tools;36.0.0（自动接受许可）…"
   yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-  "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 \
-    || "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+  "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0" > /dev/null 2>&1 \
+    || "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0"
 fi
 log "Android SDK：$SDK_DIR"
 

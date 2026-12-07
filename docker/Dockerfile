@@ -145,7 +145,11 @@ ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
     ANDROID_HOME=/opt/android-sdk \
     TOOLCHAIN_CACHE=/toolchain \
     PATH=/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:$PATH
-# SDK 组件版本与 mobile/scripts/build-apk.sh、android-fix.sh 里的一致（NDK 28.2.13676358）
+# SDK 组件版本与 mobile/scripts/build-apk.sh、android-fix.sh 里的一致（NDK 28.2.13676358）。
+# 平台和构建工具是 Expo SDK 58 的默认值（compileSdk 37 / build-tools 37.0.0，见 expo 的 ExpoRootProjectPlugin）；
+# build-tools 36.0.0 也要装——没显式指定 buildToolsVersion 的原生模块（如 react-native-safe-area-context）
+# 按 AGP 的默认值 36.0.0 走，缺了报「Failed to find Build Tools revision 36.0.0」。
+# 必须预装：缺了的话 AGP 会自己上 dl.google.com 下载，连不上就报上面这类错
 RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
  && curl -fsSL --retry 5 --retry-delay 5 -o /tmp/clt.zip \
       https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
@@ -153,14 +157,16 @@ RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
  && mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" \
  && rm -f /tmp/clt.zip \
  && (yes | sdkmanager --licenses > /dev/null 2>&1 || true) \
- && sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
-# Node 22（与项目一致：Expo 58 / React Native 0.88 要求 ^22.13）。脚本先落盘再执行——
-# 写成 `curl … | bash -` 的话 curl 失败会被管道吞掉，结果装成系统自带的 Node 18 也不报错，编 APK 时才莫名失败。
-RUN curl -fsSL --retry 5 --retry-all-errors https://deb.nodesource.com/setup_22.x -o /tmp/nodesource-setup.sh \
- && bash /tmp/nodesource-setup.sh \
- && apt-get -o Acquire::Retries=5 install -y --no-install-recommends nodejs \
- && rm -rf /var/lib/apt/lists/* /tmp/nodesource-setup.sh \
- && node -e "if (process.versions.node.split('.')[0] !== '22') { console.error('Node 版本不对：' + process.version + '（应为 22）'); process.exit(1); }"
+ && sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+# Node 22（与项目一致：Expo 58 / React Native 0.88 要求 ^22.13）：直接取官方 node:22 镜像里的，和平台运行时同一个版本，
+# 不用再联网下载。以前走 NodeSource 的 apt 源：国内网络下经常连不上，它的安装脚本连不上时不报错退出，
+# 结果装成 Ubuntu 自带的 Node 18（全靠最后那行版本检查才拦住）。
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && node -e "if (process.versions.node.split('.')[0] !== '22') { console.error('Node 版本不对：' + process.version + '（应为 22）'); process.exit(1); }" \
+ && npm -v
 WORKDIR /app
 COPY mobile ./mobile
 COPY docker/apk-build.sh /usr/local/bin/dxg-apk-build

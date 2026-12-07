@@ -4,7 +4,11 @@
 //
 // 适合国内服务器 / 本机 Docker Desktop：services.gradle.org、plugins.gradle.org 直连经常超时或被掐断。
 // 只改写仓库地址（顺序、过滤规则都不变），仓库里没有的组件照样回不到官方源——镜像站缺某个新版本时
-// 去掉这个脚本重新构建即可。例外见文件末尾：改写不到的那一段仓库保持「官方源优先、镜像兜底」。
+// 去掉这个脚本重新构建即可。
+//
+// 为什么不是「官方源在前、镜像兜底」：Gradle 查到某个仓库连不上（握手被掐断、超时）时不会换下一个仓库
+// 接着找，而是直接判构建失败——兜底只在「官方源连得上、只是没有这个组件」时才轮得到，而国内网络下
+// 官方源恰恰是连不上。所以声明了仓库的地方一律原位改写，没声明的地方（见文件末尾）把镜像加进去。
 //
 // Gradle 发行包本身（gradle-x.y-bin.zip）不归这里管：那个在 gradle-wrapper.properties 里，
 // 由 build-apk.sh 的 GRADLE_DIST_MIRROR 改写。
@@ -30,9 +34,8 @@ Closure rewrite = { repo ->
   }
 }
 
-// settings：插件解析（plugins { } 块）与「统一声明依赖仓库」两种方式都可能用到
+// settings：统一声明的依赖仓库（dependencyResolutionManagement）
 settingsEvaluated { settings ->
-  settings.pluginManagement.repositories.configureEach(rewrite)
   try {
     settings.dependencyResolutionManagement.repositories.configureEach(rewrite)
   } catch (Throwable ignored) {
@@ -46,23 +49,22 @@ allprojects {
   repositories.configureEach(rewrite)
 }
 
-// React Native 的构建插件是以「includeBuild」带进来的，它的 settings.gradle 里自己声明了一段 buildscript
-// （声明在 settings 文件里，上面几种 hook 都覆盖不到它）。这一段不改写它声明的仓库——官方源照旧排第一；
-// 只在后面追加国内镜像兜底：官方源连不上（plugins.gradle.org 被掐断）时，Gradle 会自动换下一个仓库找。
+// 插件仓库（pluginManagement）和 settings 文件里 buildscript { } 声明的仓库，在 beforeSettings 就能拿到：
+// 工程脚本之后自己声明的仓库照旧原位改写。
+// 另外要先把镜像放进插件仓库：RN / Expo 模板的 settings.gradle 只 includeBuild、不声明 repositories，
+// 这时 Gradle 会自己退到「官方插件门户」去下插件和插件的传递依赖（各模块 plugins { } 用到的 classpath 就是），
+// 那一段不是工程声明的仓库，上面的改写碰不到它。列表不为空，Gradle 就不再退回官方门户。
+// 顺序按「多数组件在哪个仓库」排，少查几次：Maven Central（插件的传递依赖大多在这）→ Google（AGP、androidx）→ 插件门户。
 beforeSettings { settings ->
   try {
-    Closure isMirror = { repo ->
-      repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://maven.aliyun.com/")
-    }
-    def repos = settings.buildscript.repositories
-    repos.maven { url = new URI("https://maven.aliyun.com/repository/public") }
-    repos.maven { url = new URI("https://maven.aliyun.com/repository/gradle-plugin") }
-    // 脚本之后声明的仓库挪到镜像前面（挪完再触发本回调时它已经在最前，不会循环）
-    repos.whenObjectAdded { repo ->
-      if (isMirror(repo) || repos.first() == repo) return
-      repos.remove(repo)
-      repos.addFirst(repo)
-    }
+    def pluginRepos = settings.pluginManagement.repositories
+    [
+      "https://maven.aliyun.com/repository/public",
+      "https://maven.aliyun.com/repository/google",
+      "https://maven.aliyun.com/repository/gradle-plugin",
+    ].each { mirror -> pluginRepos.maven { url = new URI(mirror) } }
+    pluginRepos.configureEach(rewrite)
+    settings.buildscript.repositories.configureEach(rewrite)
   } catch (Throwable ignored) {
     // 老版本 Gradle 没有 beforeSettings / 这些 API：忽略
   }

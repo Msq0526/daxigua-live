@@ -8,7 +8,7 @@ const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
 const UPDATED_AT = "2026-12-07";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
-const FALLBACK_SIZE = 82798022;
+const FALLBACK_SIZE = 42607518;
 
 const GRADIENT = "linear-gradient(135deg,#f97316 0%,#e6a23c 45%,#f43f5e 100%)";
 
