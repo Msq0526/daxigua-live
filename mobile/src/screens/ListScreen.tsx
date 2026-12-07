@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -12,249 +12,203 @@ import {
   TextInput,
   View,
 } from "react-native";
-import {
-  plazaApi,
-  roomApi,
-  systemApi,
-  tagsApi,
-  vodApi,
-  type PlazaPage,
-  type PlazaRoom,
-  type RoomListItem,
-  type TagRow,
-} from "../api/client";
+import { plazaApi, roomApi, type PlazaPage, type PlazaTag, type RoomListItem } from "../api/client";
+import { apiBase } from "../config";
+
+/**
+ * 直播广场（一屏，对齐 Web 端 LiveList）：搜索框 → 一行细分标签（没有「全部」）→ 房间列表。
+ * 数据走 /room/plaza?tag=：自己开播的（在播，按人气）在前 + 当前标签下的导入直播间；
+ * 标签行由服务端给（只列广场池里有房间的标签，房间多的在前），没点过标签时服务端选第一个。
+ * 搜索走 /room/list?q=（plaza 接口没有 q）；服务端没有 plaza 时降级 /room/list 按同样口径排序。
+ */
 
 interface Props {
   onOpenRoom: (roomId: string) => void;
-  onOpenVod: (vodId: string) => void;
+}
+
+/** 停留期间多久刷新一轮（毫秒）：人气、在播状态、标签行都在变 */
+const POLL_MS = 8000;
+
+/** 卡片上最多显示几个标签（与 Web 端一致） */
+const MAX_CARD_TAGS = 2;
+
+/** 封面加载失败后的重试间隔（毫秒，对齐 Web 端 LiveThumb）：开播 5 秒后才截第一张，头几秒多半还没有 */
+const THUMB_RETRY_MS = [1500, 4000, 8000, 15000, 30000];
+
+/** 自己开播的房间（老数据没有 roomType，缺省当 normal） */
+const isNormal = (r: RoomListItem) => (r.roomType ?? "normal") === "normal";
+
+/** /room/list 结果的本地排序（搜索 / 降级用，与 Web 端一致）：自己开播且在播的在前（按人气），其余随后 */
+function sortRooms(list: RoomListItem[]): RoomListItem[] {
+  const userLive = list
+    .filter((r) => isNormal(r) && r.status === "active")
+    .sort((a, b) => (b.viewerCount ?? 0) - (a.viewerCount ?? 0));
+  const seen = new Set(userLive.map((r) => r.id));
+  return [...userLive, ...list.filter((r) => !seen.has(r.id))];
 }
 
 /**
- * 广场四标签（与 Web 端一致）：
- * - 全部：所有房，娱乐直播排最前
- * - 娱乐直播：normal active 房
- * - 热门直播：观看数 top50 降序
- * - 精彩直播：redirect 房，分页每页 50
- * 数据走 /room/plaza 聚合接口；服务端未上线时降级 /room/list 本地派生同口径数据。
+ * 封面地址（/room/thumbnail，公开接口，不用登录）。
+ * 第一次请求不带重试参数——一场直播只截一两张、之后不变，不带参数的地址系统图片缓存得住；
+ * 重试时带上序号 = 换个地址：地址没变的话 Image 是不会重新请求的。
  */
-type TabKey = "" | "entertainment" | "hot" | "wonderful";
-
-const PLAZA_TABS: { label: string; key: TabKey }[] = [
-  { label: "全部", key: "" },
-  { label: "娱乐直播", key: "entertainment" },
-  { label: "热门直播", key: "hot" },
-  { label: "精彩直播", key: "wonderful" },
-];
-
-const WOND_PAGE_SIZE = 50;
-
-/** 后端 categories 未就绪时的默认分区 */
-const DEFAULT_CATEGORIES = ["全部", "娱乐直播", "热门影视"];
-
-/** 热门影视影片卡片（/vod/hot，无 url 字段） */
-interface VodHotCard {
-  id: string;
-  name: string;
-  cover?: string | null;
-  category: string;
-  playCount?: number;
+function thumbUri(roomId: string, token: number, attempt: number): string {
+  const retry = attempt > 0 ? `&r=${token}_${attempt}` : "";
+  return `${apiBase()}/room/thumbnail?roomId=${encodeURIComponent(roomId)}${retry}`;
 }
 
-/** 降级口径：与 Web 广场一致（rooms 里 roomType 缺省视为 normal） */
-const isNormal = (r: RoomListItem) => (r.roomType ?? "normal") === "normal";
-const isRedirect = (r: RoomListItem) => r.roomType === "redirect";
+/**
+ * 房间卡片左侧的封面：服务端 /room/thumbnail 给的「这一场直播截好的那张」。
+ * - 没截到 / 加载失败：按 1.5 / 4 / 8 / 15 / 30 秒重试，都失败就停在占位上；
+ * - 间隔用完后不再自己重试，等列表下一次刷新（round 变化）换个地址再试一次——
+ *   服务端现截封面按 IP 限流（30 次 / 分），不能每张图一直重试下去；
+ * - 没在播的房间服务端截不出封面：直接显示占位、不发请求（同 Web 端）。
+ */
+function RoomThumb({
+  roomId,
+  title,
+  live,
+  round,
+}: {
+  roomId: string;
+  title: string;
+  live: boolean;
+  /** 列表刷新轮次 */
+  round: number;
+}) {
+  // attempt：第几次尝试（0 = 第一次）；failed：这次加载失败了；done：重试间隔用完，停在占位上
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const [done, setDone] = useState(false);
+  // 这轮最多尝试到第几次：刚挂载时走完整的重试间隔；列表刷新换地址那次只试一下
+  const budget = useRef(THUMB_RETRY_MS.length);
+  const roundSeen = useRef(round);
+  // 换地址用的序号：每个卡片实例一个，重试地址不会和这个卡片之前用过的重复
+  const token = useRef(Date.now());
 
-export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
-  // 「热门影视」经典分区入口保留（categories 配置驱动，与四标签并存）
-  const [categories, setCategories] = useState<string[]>(DEFAULT_CATEGORIES);
-  const [legacyCategory, setLegacyCategory] = useState<string | null>(null); // null = 不在热门影视分区
-  const [tab, setTab] = useState<TabKey>(""); // 四标签当前项
-  const [rooms, setRooms] = useState<PlazaRoom[]>([]);
-  const [loading, setLoading] = useState(true);
+  // 失败后按间隔重试；这轮的次数用完就停
+  useEffect(() => {
+    if (!failed || done) return;
+    if (attempt >= budget.current) {
+      setDone(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setFailed(false);
+      setAttempt((n) => n + 1);
+    }, THUMB_RETRY_MS[attempt]);
+    return () => clearTimeout(timer);
+  }, [failed, done, attempt]);
+
+  // 停下之后列表刷新了：换个地址再试一次（已经加载出来 / 还在按间隔重试的不动）
+  useEffect(() => {
+    if (roundSeen.current === round) return;
+    roundSeen.current = round;
+    if (!done) return;
+    // 只许试这一次：失败了继续等下一次列表刷新
+    budget.current = attempt;
+    setFailed(false);
+    setDone(false);
+    setAttempt((n) => n + 1);
+  }, [round, done, attempt]);
+
+  const uri = thumbUri(roomId, token.current, attempt);
+  // 地址没变就不给 Image 新的 source 对象，免得每轮列表刷新都白重渲染一次
+  const source = useMemo(() => ({ uri }), [uri]);
+
+  return (
+    <View style={styles.thumbFill}>
+      {/* 占位（标题前两个字）垫在底下：封面没加载出来的时候露出来 */}
+      <View style={styles.thumbPlaceholder}>
+        <Text style={styles.thumbText}>{title.slice(0, 2)}</Text>
+      </View>
+      {live && !done ? (
+        // 地址变了就换一个新的 Image（key），让它重新请求
+        <Image key={uri} source={source} style={styles.thumbFill} resizeMode="cover" onError={() => setFailed(true)} />
+      ) : null}
+    </View>
+  );
+}
+
+export default function ListScreen({ onOpenRoom }: Props) {
+  const [rooms, setRooms] = useState<RoomListItem[]>([]);
+  const [tags, setTags] = useState<PlazaTag[]>([]);
+  // picked：用户点过的标签（"" = 没点过，由服务端选第一个）；activeTag：服务端这次实际选中的
+  const [picked, setPicked] = useState("");
+  const [activeTag, setActiveTag] = useState("");
+  // 首屏加载过没有：之后切标签 / 轮询都保留上一屏内容，不回整页加载态
+  const [loaded, setLoaded] = useState(false);
+  const [refreshing, setRefreshing] = useState(false); // 下拉刷新指示器（轮询不转圈）
   const [error, setError] = useState("");
-
-  // 精彩直播分页状态
-  const [wondRooms, setWondRooms] = useState<PlazaRoom[]>([]);
-  const [wondPage, setWondPage] = useState(1);
-  const [wondHasMore, setWondHasMore] = useState(false);
-  const [wondLoadingMore, setWondLoadingMore] = useState(false);
-  const wondReqId = useRef(0); // 竞态防护：切标签/翻页过期响应丢弃
-
-  // 精彩直播标签二级筛选（全动态，对齐 Web 端：/tags/list 拉取，wonderful tab 下 chips 展示）
-  const [tagList, setTagList] = useState<TagRow[]>([]);
-  const [wondTag, setWondTag] = useState<string>(""); // "" = 全部
+  const [degraded, setDegraded] = useState(false); // /room/plaza 不可用，已降级
+  const [thumbRound, setThumbRound] = useState(0); // 列表刷新轮次：封面重试用完了的靠它换地址再试
+  const [pollTick, setPollTick] = useState(0); // 下拉刷新时 +1：8 秒轮询从现在重新计时
+  const reqId = useRef(0); // 竞态防护：切标签 / 改搜索词 / 下拉时过期响应丢弃
+  const pullRef = useRef(false); // 这次刷新是不是下拉触发的
+  const listRef = useRef<FlatList<RoomListItem>>(null);
 
   const [query, setQuery] = useState("");
   const [searchText, setSearchText] = useState("");
-  const [hotVods, setHotVods] = useState<VodHotCard[]>([]);
-  const [needLogin, setNeedLogin] = useState(false);
-  const [plazaDegraded, setPlazaDegraded] = useState(false); // /room/plaza 不可用，已降级
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // 分区：读 /system/config 的 categories，失败用默认分区
-  useEffect(() => {
-    systemApi
-      .config()
-      .then((cfg) => {
-        const cats = (cfg.categories ?? []).filter(
-          (c) => typeof c === "string" && c.length > 0,
-        );
-        if (cats.length > 0) setCategories(cats);
-      })
-      .catch(() => {
-        /* 保持默认分区 */
-      });
-  }, []);
-
-  // 动态标签（全动态体系）：/tags/list 拉取，精彩直播 tab 下 chips 二级筛选
-  // 挂载时拉一次 + 切到精彩直播时重拉（登录态就绪后重试，避免启动早于 token 导致 401 空列表）
-  useEffect(() => {
-    if (tab !== "wonderful") return;
-    tagsApi
-      .list()
-      .then((tags) => setTagList(Array.isArray(tags) ? tags : []))
-      .catch(() => {
-        /* 标签不可用则不出 chips（仅四标签） */
-      });
-  }, [tab]);
-
-  /** 「热门影视」分区：拉影片播放量 top100（不请求房间列表） */
-  const loadHotVods = useCallback(async () => {
-    try {
-      const hot = await vodApi.hot();
-      setHotVods(hot ?? []);
-      setNeedLogin(false);
+  /** 拉广场：搜索词非空走 /room/list?q=（plaza 接口没有 q）；否则按选中的标签走 /room/plaza */
+  const load = useCallback(
+    async (pull = false) => {
+      const myReq = ++reqId.current;
       setError("");
-    } catch (e) {
-      const msg = (e as Error).message ?? "";
-      if (msg.includes("401") || msg.includes("认证") || msg.includes("登录")) {
-        setNeedLogin(true);
-        setHotVods([]);
-      } else {
-        setError(msg || "热门影视加载失败");
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  /** 降级：/room/list 全量拉取后按四标签口径本地派生 */
-  const deriveFromList = useCallback(
-    async (
-      key: TabKey,
-      page: number,
-    ): Promise<{ rooms: PlazaRoom[]; hasMore: boolean }> => {
-      const all = await roomApi.list(query ? { q: query } : undefined);
-      const list = all ?? [];
-      let rooms: PlazaRoom[];
-      switch (key) {
-        case "entertainment":
-          rooms = list.filter((r) => isNormal(r) && r.status === "active");
-          break;
-        case "hot":
-          rooms = [...list]
-            .filter((r) => r.status === "active")
-            .sort((a, b) => (b.viewerCount ?? 0) - (a.viewerCount ?? 0))
-            .slice(0, 50);
-          break;
-        case "wonderful": {
-          const red = list.filter(isRedirect);
-          const start = (page - 1) * WOND_PAGE_SIZE;
-          rooms = red.slice(start, start + WOND_PAGE_SIZE);
-          return { rooms, hasMore: start + WOND_PAGE_SIZE < red.length };
+      if (pull) setRefreshing(true);
+      try {
+        let result: PlazaPage;
+        let degradedNow = false;
+        if (query) {
+          const list = await roomApi.list({ q: query });
+          result = { rooms: sortRooms(list ?? []), hasMore: false, tags: [], tag: "" };
+        } else {
+          try {
+            result = await plazaApi.list(picked || undefined);
+          } catch {
+            // plaza 不可用（旧版服务端 / 出错）：降级 /room/list，按同样「自己开播的在前」排
+            const list = await roomApi.list();
+            result = { rooms: sortRooms(list ?? []), hasMore: false, tags: [], tag: "" };
+            degradedNow = true;
+          }
         }
-        default: {
-          // 全部：直播中优先，娱乐直播（normal）排最前
-          const live = list.filter((r) => r.status === "active");
-          const ent = live.filter(isNormal);
-          const restLive = live.filter((r) => !isNormal(r));
-          const idle = list.filter((r) => r.status !== "active");
-          rooms = [...ent, ...restLive, ...idle];
+        if (myReq !== reqId.current) return; // 过期响应丢弃
+        setRooms(result.rooms);
+        setTags(result.tags);
+        setActiveTag(result.tag);
+        setDegraded(degradedNow);
+        setThumbRound((n) => n + 1);
+      } catch (e) {
+        if (myReq === reqId.current) setError((e as Error).message);
+      } finally {
+        if (myReq === reqId.current) {
+          setLoaded(true);
+          setRefreshing(false);
         }
       }
-      return { rooms, hasMore: false };
     },
-    [query],
+    [picked, query],
   );
 
-  // 四标签主加载：tab/query 变化或下拉刷新时整页重置
-  const load = useCallback(async () => {
-    if (legacyCategory === "热门影视") {
-      await loadHotVods();
-      return;
-    }
-    setError("");
-    const myReq = ++wondReqId.current;
-    setLoading(true);
-    try {
-      let result: { rooms: PlazaRoom[]; hasMore: boolean };
-      // 搜索词非空时不走 plaza（契约无 q 参数）：直接本地派生，保证四标签下搜索可用
-      if (query) {
-        result = await deriveFromList(tab, 1);
-        setPlazaDegraded(true);
-      } else {
-        try {
-          // 精彩直播 tab 带标签筛选（wondTag="" 为全部，接口 tag 参数仅 wonderful 生效）
-          result = await plazaApi.page(tab, 1, WOND_PAGE_SIZE, wondTag || undefined);
-          setPlazaDegraded(false);
-        } catch {
-          // plaza 未上线/失败：降级 /room/list 同口径派生
-          result = await deriveFromList(tab, 1);
-          setPlazaDegraded(true);
-        }
-      }
-      if (myReq !== wondReqId.current) return; // 过期响应丢弃
-      if (tab === "wonderful") {
-        setWondRooms(result.rooms);
-        setWondPage(1);
-        setWondHasMore(result.hasMore);
-      } else {
-        setRooms(result.rooms);
-      }
-    } catch (e) {
-      if (myReq === wondReqId.current) setError((e as Error).message);
-    } finally {
-      if (myReq === wondReqId.current) setLoading(false);
-    }
-  }, [tab, query, legacyCategory, loadHotVods, deriveFromList, wondTag]);
-
   useEffect(() => {
-    void load();
-    // 精彩直播是分页拉取，不做 8s 轮询（避免翻页时重复加载第一页）；
-    // 其余标签保持广场 8s 轮询
-    if (tab === "wonderful") return;
-    const timer = setInterval(() => void load(), 8000);
+    const pull = pullRef.current;
+    pullRef.current = false;
+    // 从顶部开始看：切标签 / 改搜索词前列表可能滚到很下面，新内容更少时会停在空白处。
+    // 下拉刷新不动它：用户本来就在顶部，这时候滚一下会把刷新指示器顶出去
+    if (!pull) listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    void load(pull);
+    // 停留期间 8 秒刷新一轮；切标签 / 搜索词变化（load 变了）、下拉刷新（pollTick 变了）都从现在重新计时
+    const timer = setInterval(() => void load(), POLL_MS);
     return () => clearInterval(timer);
-  }, [load, tab]);
+  }, [load, pollTick]);
 
-  /** 精彩直播加载更多（只对 wonderful 生效） */
-  const loadMoreWonderful = useCallback(async () => {
-    if (tab !== "wonderful" || wondLoadingMore || !wondHasMore) return;
-    setWondLoadingMore(true);
-    const next = wondPage + 1;
-    const myReq = ++wondReqId.current;
-    try {
-      let result: { rooms: PlazaRoom[]; hasMore: boolean };
-      try {
-        result = await plazaApi.page("wonderful", next, WOND_PAGE_SIZE, wondTag || undefined);
-        setPlazaDegraded(false);
-      } catch {
-        result = await deriveFromList("wonderful", next);
-        setPlazaDegraded(true);
-      }
-      if (myReq !== wondReqId.current) return;
-      setWondRooms((prev) => {
-        const seen = new Set(prev.map((r) => r.id));
-        return [...prev, ...result.rooms.filter((r) => !seen.has(r.id))];
-      });
-      setWondPage(next);
-      setWondHasMore(result.hasMore);
-    } catch (e) {
-      if (myReq === wondReqId.current) setError((e as Error).message);
-    } finally {
-      if (myReq === wondReqId.current) setWondLoadingMore(false);
-    }
-  }, [tab, wondLoadingMore, wondHasMore, wondPage, deriveFromList]);
+  /** 下拉刷新：不直接调 load，改 pollTick 让上面的 effect 重跑，轮询同时重新计时（只发一次请求） */
+  const onPullRefresh = useCallback(() => {
+    setRefreshing(true);
+    pullRef.current = true;
+    setPollTick((n) => n + 1);
+  }, []);
 
   // 搜索防抖 400ms（回车提交由 onSubmitEditing 直接触发）
   const onSearchChange = (text: string) => {
@@ -274,73 +228,78 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
     setQuery(searchText.trim());
   };
 
-  const isAll = (c: string) => c === "全部" || c === categories[0];
+  // 点标签 = 只看这个标签；点已经选中的不重拉
+  const pickTag = useCallback((id: string) => {
+    setPicked((cur) => (cur === id ? cur : id));
+  }, []);
 
-  const pickTab = (key: TabKey) => {
-    setLegacyCategory(null);
-    // 切走精彩直播时清标签筛选（重进重拉）
-    if (key !== "wonderful") setWondTag("");
-    setTab(key);
-  };
+  // 高亮的标签：点过就用点的，没点过用服务端选的那个
+  const currentTag = picked || activeTag;
+  const current = tags.find((t) => t.id === currentTag);
+  const emptyText = query
+    ? `没有找到「${query}」相关直播间`
+    : current
+      ? `「${current.name}」里暂时没有在播的直播间`
+      : "还没有直播间";
 
-  const pickLegacyCategory = (cat: string) => {
-    // 「全部」分区回到四标签的「全部」；其他分区（热门影视）单独渲染
-    setLegacyCategory(isAll(cat) ? null : cat);
-    if (isAll(cat)) setTab("");
-  };
-
-  const currentTab = PLAZA_TABS.find((t) => t.key === tab) ?? PLAZA_TABS[0];
-  const data = tab === "wonderful" ? wondRooms : rooms;
-
-  const renderRoom: ListRenderItem<PlazaRoom> = useCallback(({ item }) => {
-    // redirect 房：卡片徽标用「精彩直播」，不出现来源房相关字样
-    const redirect = item.roomType === "redirect";
-    return (
-      <Pressable style={styles.card} onPress={() => onOpenRoom(item.id)}>
-        <View style={styles.thumbBox}>
-          <View style={styles.thumbPlaceholder}>
-            <Text style={styles.thumbText}>{item.title.slice(0, 2)}</Text>
-          </View>
-          {item.status === "active" ? (
-            <View style={styles.badgeLive}>
-              <Text style={styles.badgeLiveText}>直播中</Text>
-            </View>
-          ) : redirect ? (
-            <View style={styles.badgeWonderful}>
-              <Text style={styles.badgeWonderfulText}>精彩直播</Text>
-            </View>
-          ) : (
-            <View style={styles.badgeIdle}>
-              <Text style={styles.badgeIdleText}>未开播</Text>
-            </View>
-          )}
-          {redirect ? (
-            <View style={styles.badgeWonderfulCorner}>
-              <Text style={styles.badgeWonderfulCornerText}>📺</Text>
-            </View>
-          ) : item.isPaid ? (
-            <View style={styles.badgePaid}>
-              <Text style={styles.badgePaidText}>💰</Text>
-            </View>
-          ) : null}
-        </View>
-        <View style={styles.info}>
-          <Text style={styles.title} numberOfLines={1}>
-            {item.title}
-          </Text>
-          <Text style={styles.meta}>
-            {item.category ? `${item.category} · ` : ""}
-            {item.viewerCount ?? 0} 人在看
-          </Text>
-          {item.announcement ? (
-            <Text style={styles.announce} numberOfLines={1}>
-              {item.announcement}
+  const renderRoom: ListRenderItem<RoomListItem> = useCallback(
+    ({ item }) => {
+      const live = item.status === "active";
+      // 导入频道（redirect 房）：角标显示它自己的标签（最多两个，没打标签就不出角标），不出现「直播中」
+      const cardTags = item.roomType === "redirect" ? (item.tags ?? []).slice(0, MAX_CARD_TAGS) : [];
+      let statusBadge: React.ReactNode = null;
+      if (cardTags.length > 0) {
+        statusBadge = cardTags.map((t, i) => (
+          <View key={`${i}-${t}`} style={styles.badgeTag}>
+            <Text style={styles.badgeTagText} numberOfLines={1}>
+              {t}
             </Text>
-          ) : null}
-        </View>
-      </Pressable>
-    );
-  }, [onOpenRoom]);
+          </View>
+        ));
+      } else if (item.roomType !== "redirect") {
+        statusBadge = live ? (
+          <View style={styles.badgeLive}>
+            <Text style={styles.badgeLiveText}>直播中</Text>
+          </View>
+        ) : (
+          <View style={styles.badgeIdle}>
+            <Text style={styles.badgeIdleText}>未开播</Text>
+          </View>
+        );
+      }
+      return (
+        <Pressable style={styles.card} onPress={() => onOpenRoom(item.id)}>
+          <View style={styles.thumbBox}>
+            <RoomThumb roomId={item.id} title={item.title} live={live} round={thumbRound} />
+            <View style={styles.badgeRow}>
+              {statusBadge}
+              {item.isPaid ? (
+                <View style={styles.badgePaid}>
+                  <Text style={styles.badgePaidText}>💰付费</Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+          <View style={styles.info}>
+            <Text style={styles.title} numberOfLines={1}>
+              {item.title}
+            </Text>
+            {/* 导入频道的标签已经写在角标上，这里不再重复一遍分类（同 Web 端） */}
+            <Text style={styles.meta} numberOfLines={1}>
+              {item.roomType === "redirect" && cardTags.length > 0 ? "" : item.category ? `${item.category} · ` : ""}
+              {item.viewerCount ?? 0} 人在看
+            </Text>
+            {item.announcement ? (
+              <Text style={styles.announce} numberOfLines={1}>
+                {item.announcement}
+              </Text>
+            ) : null}
+          </View>
+        </Pressable>
+      );
+    },
+    [onOpenRoom, thumbRound],
+  );
 
   return (
     <View style={styles.wrap}>
@@ -367,161 +326,52 @@ export default function ListScreen({ onOpenRoom, onOpenVod }: Props) {
         </View>
       </View>
 
-      {/* 广场四标签（与 Web 一致） */}
-      <View style={styles.catsWrap}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.catsRow}
-        >
-          {PLAZA_TABS.map((t) => (
-            <Pressable
-              key={t.label}
-              style={[styles.catBtn, legacyCategory === null && tab === t.key && styles.catBtnActive]}
-              onPress={() => pickTab(t.key)}
-            >
-              <Text
-                style={[
-                  styles.catText,
-                  legacyCategory === null && tab === t.key && styles.catTextActive,
-                ]}
-              >
-                {t.label}
-              </Text>
-            </Pressable>
-          ))}
-          {/* 经典分区（热门影视等）保留在四标签右侧 */}
-          {categories
-            .filter((c) => !isAll(c))
-            .map((cat) => (
-              <Pressable
-                key={cat}
-                style={[styles.catBtn, legacyCategory === cat && styles.catBtnActive]}
-                onPress={() => pickLegacyCategory(cat)}
-              >
-                <Text style={[styles.catText, legacyCategory === cat && styles.catTextActive]}>
-                  {cat}
-                </Text>
-              </Pressable>
-            ))}
-        </ScrollView>
-      </View>
-
-      {/* 精彩直播标签二级筛选 chips（全动态：/tags/list，仅 wonderful tab 显示） */}
-      {legacyCategory === null && tab === "wonderful" && tagList.length > 0 ? (
+      {/* 标签行：只有细分标签，没有「全部」；一个标签都没有（搜索中 / 服务端没给）时整行不显示 */}
+      {tags.length > 0 ? (
         <View style={styles.catsWrap}>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.catsRow}
           >
-            <Pressable
-              style={[styles.catBtn, wondTag === "" && styles.catBtnActive]}
-              onPress={() => setWondTag("")}
-            >
-              <Text style={[styles.catText, wondTag === "" && styles.catTextActive]}>全部</Text>
-            </Pressable>
-            {tagList.map((tg) => (
-              <Pressable
-                key={tg.id}
-                style={[styles.catBtn, wondTag === tg.id && styles.catBtnActive]}
-                onPress={() => setWondTag(tg.id)}
-              >
-                <Text style={[styles.catText, wondTag === tg.id && styles.catTextActive]}>
-                  {tg.name}
-                </Text>
-              </Pressable>
-            ))}
+            {tags.map((t) => {
+              const active = t.id === currentTag;
+              return (
+                <Pressable
+                  key={t.id}
+                  style={[styles.catBtn, active && styles.catBtnActive]}
+                  onPress={() => pickTag(t.id)}
+                >
+                  <Text style={[styles.catText, active && styles.catTextActive]}>
+                    {t.name}
+                    {typeof t.count === "number" ? <Text style={styles.catCount}> {t.count}</Text> : null}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </ScrollView>
         </View>
       ) : null}
 
-      {plazaDegraded && legacyCategory === null ? (
-        <Text style={styles.degradedTip}>广场服务升级中，已切换本地排序</Text>
-      ) : null}
+      {degraded ? <Text style={styles.degradedTip}>广场服务升级中，已切换本地排序</Text> : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
 
-      {legacyCategory === "热门影视" ? (
-        needLogin ? (
-          <Text style={styles.empty}>
-            登录后可浏览热门影视（会员专享内容）
-          </Text>
-        ) : (
-          <FlatList
-            data={hotVods}
-            keyExtractor={(item) => item.id}
-            contentContainerStyle={{ padding: 12, paddingBottom: 40 }}
-            refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor="#60a5fa" />}
-            ListEmptyComponent={
-              !loading ? <Text style={styles.empty}>暂无影视内容，敬请期待</Text> : undefined
-            }
-            renderItem={({ item, index }) => (
-              <Pressable style={styles.card} onPress={() => onOpenVod(item.id)}>
-                <View style={styles.thumbBox}>
-                  {item.cover ? (
-                    <Image
-                      source={{ uri: item.cover }}
-                      style={{ width: "100%", height: 110, borderRadius: 10 }}
-                      resizeMode="cover"
-                    />
-                  ) : (
-                    <View style={[styles.thumbPlaceholder, { height: 110 }]}>
-                      <Text style={styles.thumbText}>🎬</Text>
-                    </View>
-                  )}
-                  {index < 3 ? (
-                    <View style={[styles.badgeLive, { backgroundColor: "#b45309" }]}>
-                      <Text style={styles.badgeLiveText}>🔥 No.{index + 1}</Text>
-                    </View>
-                  ) : null}
-                  <View style={styles.badgePaid}>
-                    <Text style={styles.badgePaidText}>👑</Text>
-                  </View>
-                </View>
-                <View style={styles.info}>
-                  <Text style={styles.title} numberOfLines={1}>
-                    {item.name}
-                  </Text>
-                  <Text style={styles.meta}>
-                    {item.category} · ▶️ {item.playCount ?? 0} 次播放 · 会员专享
-                  </Text>
-                </View>
-              </Pressable>
-            )}
-          />
-        )
+      {!loaded ? (
+        <View style={styles.center}>
+          <ActivityIndicator color="#60a5fa" />
+          <Text style={styles.loadingText}>加载中…</Text>
+        </View>
       ) : (
         <FlatList
-          data={data}
-          extraData={tab}
+          ref={listRef}
+          data={rooms}
+          // 封面重试用完了要靠 thumbRound 换地址再试，行得跟着重渲染
+          extraData={thumbRound}
           keyExtractor={(item) => item.id}
           contentContainerStyle={{ padding: 12, paddingBottom: 40 }}
-          refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor="#60a5fa" />}
-          ListEmptyComponent={
-            !loading ? (
-              <Text style={styles.empty}>
-                {query ? `没有找到「${query}」相关直播间` : "还没有直播间"}
-              </Text>
-            ) : undefined
-          }
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onPullRefresh} tintColor="#60a5fa" />}
+          ListEmptyComponent={!error ? <Text style={styles.empty}>{emptyText}</Text> : undefined}
           renderItem={renderRoom}
-          // 精彩直播分页：滚到底部自动加载下一页（每页 50）
-          onEndReached={tab === "wonderful" ? () => void loadMoreWonderful() : undefined}
-          onEndReachedThreshold={0.3}
-          ListFooterComponent={
-            tab === "wonderful" && wondRooms.length > 0 ? (
-              wondLoadingMore ? (
-                <View style={styles.footer}>
-                  <ActivityIndicator color="#60a5fa" size="small" />
-                  <Text style={styles.footerText}>加载中…</Text>
-                </View>
-              ) : wondHasMore ? (
-                <Text style={styles.footerText}>上拉加载更多</Text>
-              ) : (
-                <Text style={styles.footerText}>没有更多了</Text>
-              )
-            ) : undefined
-          }
         />
       )}
     </View>
@@ -561,6 +411,8 @@ const styles = StyleSheet.create({
   catBtnActive: { backgroundColor: "#1d4ed8" },
   catText: { color: "#8b97a8", fontSize: 13 },
   catTextActive: { color: "#fff", fontWeight: "600" },
+  // 标签后的房间数：颜色跟外面的标签名走（选中跟着变白）
+  catCount: { fontSize: 11, fontWeight: "400" },
   degradedTip: { color: "#94a3b8", fontSize: 11, paddingHorizontal: 12, paddingTop: 6 },
   card: {
     flexDirection: "row",
@@ -570,12 +422,20 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   thumbBox: { width: 132, height: 78, backgroundColor: "#0f1520" },
+  // 封面区里铺满一层（占位 / 图片各一层）
+  thumbFill: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
   thumbPlaceholder: { flex: 1, alignItems: "center", justifyContent: "center" },
   thumbText: { color: "#334155", fontSize: 22, fontWeight: "700" },
-  badgeLive: {
+  // 角标行：贴在封面左上角，放不下时（标签名长）各自收缩截断
+  badgeRow: {
     position: "absolute",
     left: 6,
+    right: 6,
     top: 6,
+    flexDirection: "row",
+    gap: 4,
+  },
+  badgeLive: {
     backgroundColor: "#dc2626",
     paddingHorizontal: 6,
     paddingVertical: 2,
@@ -583,51 +443,33 @@ const styles = StyleSheet.create({
   },
   badgeLiveText: { color: "#fff", fontSize: 10, fontWeight: "600" },
   badgeIdle: {
-    position: "absolute",
-    left: 6,
-    top: 6,
     backgroundColor: "rgba(0,0,0,.55)",
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
   },
   badgeIdleText: { color: "#cbd5e1", fontSize: 10 },
-  badgeWonderful: {
-    position: "absolute",
-    left: 6,
-    top: 6,
-    backgroundColor: "#7c3aed",
+  badgeTag: {
+    flexShrink: 1,
+    backgroundColor: "rgba(15,21,32,.8)",
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
   },
-  badgeWonderfulText: { color: "#fff", fontSize: 10, fontWeight: "600" },
-  badgeWonderfulCorner: {
-    position: "absolute",
-    right: 6,
-    top: 6,
-    backgroundColor: "rgba(0,0,0,.55)",
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  badgeWonderfulCornerText: { fontSize: 12 },
+  badgeTagText: { color: "#e5e7eb", fontSize: 10, fontWeight: "600" },
   badgePaid: {
-    position: "absolute",
-    right: 6,
-    top: 6,
     backgroundColor: "rgba(0,0,0,.55)",
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 4,
   },
-  badgePaidText: { fontSize: 12 },
+  badgePaidText: { color: "#fbbf24", fontSize: 10, fontWeight: "600" },
   info: { flex: 1, padding: 10, justifyContent: "center" },
   title: { color: "#e5e7eb", fontSize: 15, fontWeight: "600" },
   meta: { color: "#8b97a8", fontSize: 12, marginTop: 4 },
   announce: { color: "#64748b", fontSize: 11, marginTop: 4 },
-  footer: { flexDirection: "row", alignItems: "center", justifyContent: "center", paddingVertical: 12, gap: 6 },
-  footerText: { color: "#64748b", fontSize: 12, paddingVertical: 12, textAlign: "center" },
+  center: { alignItems: "center", paddingTop: 60 },
+  loadingText: { color: "#64748b", marginTop: 8 },
   empty: { color: "#64748b", textAlign: "center", marginTop: 60 },
   error: { color: "#f87171", padding: 12 },
 });

@@ -345,6 +345,8 @@ export interface RoomListItem {
   pricePerMinCoins?: number;
   /** 内容源观看房：仅观看（隐藏弹幕输入/礼物/连麦入口） */
   roomType?: "normal" | "redirect";
+  /** 导入频道的标签名（只有导入频道带；没打标签的不带这个字段），卡片上最多显示两个 */
+  tags?: string[];
   /**
    * 播放凭据：进房时服务端签发，拉流地址带上 ?tok=<playSid> 才能看（流地址本身不鉴权，凭据才是钥匙）；
    * 观看心跳每次续期，服务端拒绝续期（试看到期 / 余额不足）后流会随即中断。
@@ -419,48 +421,50 @@ export const tagsApi = {
   list: () => api.get<TagRow[]>("/tags/list"),
 };
 
-/* ---------------- 广场（四标签聚合，对齐 Web 端） ---------------- */
+/* ---------------- 广场（细分标签，对齐 Web 端） ---------------- */
 
-/** 广场标签：全部 / 娱乐直播 / 热门直播 / 精彩直播（与 Web 一致） */
-export type PlazaTab = "all" | "entertainment" | "hot" | "wonderful";
+/** 广场标签行里的一项：count 是这个标签下当前广场里有几个导入直播间 */
+export interface PlazaTag {
+  id: string;
+  name: string;
+  count: number;
+}
 
 export interface PlazaRoom extends RoomListItem {}
 
+/**
+ * 直播广场接口的返回（没有「全部」，只有一行细分标签）：
+ * - rooms  自己开播的（在播，按人气）在前 + 当前标签下的导入直播间（广场池一共最多 50 个，坏了自动补位）
+ * - tags   标签行：只列广场池里有房间的标签，房间多的在前
+ * - tag    这次实际选中的标签 id（没传 tag 参数时服务端选第一个）
+ */
 export interface PlazaPage {
-  /** 本页房间；watchTop50/all/entertainment 一次拉全量，wonderful 按 page 返回对应页 */
   rooms: PlazaRoom[];
-  /** wonderful 分页用：是否还有下一页 */
+  /** 服务端恒为 false（一次返回全部；字段留着对齐接口返回） */
   hasMore: boolean;
+  tags: PlazaTag[];
+  tag: string;
 }
 
-export type PlazaTabParam = PlazaTab | "";
-
 /**
- * 广场聚合接口 /room/plaza?tab=&page=&pageSize=
- * - all            所有房（娱乐直播排最前）
- * - entertainment  normal active 房
- * - hot            观看数 top50 降序
- * - wonderful      redirect 房，分页每页 50
- * 服务端未上线时由调用方降级（ListScreen 兜底走 /room/list 派生同口径数据）。
+ * 广场聚合接口 /room/plaza?tag=<标签 id>：不传 tag 由服务端选标签行的第一个。
+ * 搜索不走这里（接口没有 q 参数），用 roomApi.list({ q })。
+ * 服务端未上线时由调用方降级（ListScreen 兜底走 /room/list）。
  */
 export const plazaApi = {
-  page: async (
-    tab: PlazaTabParam,
-    page = 1,
-    pageSize = 50,
-    tag?: string,
-  ): Promise<PlazaPage> => {
-    const sp = new URLSearchParams();
-    if (tab) sp.set("tab", tab);
-    if (tag) sp.set("tag", tag);
-    sp.set("page", String(page));
-    sp.set("pageSize", String(pageSize));
-    const data = await api.get<PlazaPage | PlazaRoom[]>(`/room/plaza?${sp.toString()}`);
-    // 兼容两种实现：{rooms, hasMore} 包装体 / 直接返回数组（按 pageSize 推断 hasMore）
+  list: async (tag?: string): Promise<PlazaPage> => {
+    const qs = tag ? `?tag=${encodeURIComponent(tag)}` : "";
+    const data = await api.get<PlazaPage | PlazaRoom[]>(`/room/plaza${qs}`);
+    // 兼容两种实现：{rooms, hasMore, tags, tag} 包装体 / 直接返回数组；旧版服务端没有 tags、tag
     if (Array.isArray(data)) {
-      return { rooms: data, hasMore: data.length >= pageSize };
+      return { rooms: data, hasMore: false, tags: [], tag: "" };
     }
-    return { rooms: data?.rooms ?? [], hasMore: Boolean(data?.hasMore) };
+    return {
+      rooms: data?.rooms ?? [],
+      hasMore: Boolean(data?.hasMore),
+      tags: Array.isArray(data?.tags) ? data.tags : [],
+      tag: data?.tag ?? "",
+    };
   },
 };
 
@@ -662,6 +666,28 @@ export const walletApi = {
   orders: () => api.get<unknown[]>("/payment/orders"),
 };
 
+/**
+ * 功能开关（/system/features，公开）。字段全部按可选处理：旧版服务器不下发的项按 undefined 算。
+ * 取不到 / 没下发的开关一律当「关」处理，不能拿默认值去开功能。
+ */
+export interface SystemFeatures {
+  /** 维护模式：开启后除公开配置外的接口对普通用户一律 403「系统维护中」 */
+  maintenanceEnabled?: boolean;
+  /** 维护公告（后台填了才有） */
+  maintenanceMessage?: string;
+  registrationEnabled?: boolean;
+  /** 注册要不要邮箱验证码：只认服务端 .env 的 EMAIL_VERIFY_REQUIRED，后台的功能开关改不了它 */
+  emailVerifyRequired?: boolean;
+  /** 注册界面出不出「邀请码（选填）」栏；关掉后注册接口收到邀请码直接报「邀请码无效」 */
+  inviteCodeEnabled?: boolean;
+  recordingEnabled?: boolean;
+  transcodingEnabled?: boolean;
+  lotteryEnabled?: boolean;
+  publicListEnabled?: boolean;
+  /** 影视库对不对用户开放（默认关）：关着时 App 底部不显示「影视」页，公开的 /vod/* 接口一律 403 */
+  vodEnabled?: boolean;
+}
+
 export const systemApi = {
   /** 服务端下发的备用域名（公开接口；主域名打不开时 App 自动切换用） */
   endpoints: () => api.get<{ domains: string[] }>("/system/endpoints", false),
@@ -683,13 +709,8 @@ export const systemApi = {
       vipDurationHours?: number;
       paidRoomEnabled?: boolean;
     }>("/system/config", false),
-  /** 功能开关（公开）：注册开关、注册要不要邮箱验证码、注册出不出邀请码栏等，admin 只读配置卡 / 注册页用 */
-  features: () =>
-    api.get<{
-      registrationEnabled?: boolean;
-      emailVerifyRequired?: boolean;
-      inviteCodeEnabled?: boolean;
-    }>("/system/features", false),
+  /** 功能开关（公开）：注册开关、注册要不要邮箱验证码、注册出不出邀请码栏等，admin 只读配置卡 / 注册页 / 底部「影视」入口用 */
+  features: () => api.get<SystemFeatures>("/system/features", false),
 };
 
 /* ---------------- 排行榜 ---------------- */
