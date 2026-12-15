@@ -278,6 +278,10 @@ async function bootstrap(): Promise<void> {
         // Vite 产物带内容哈希可永久缓存；index.html 实时校验以感知新版本
         if (filePath.includes(`${path.sep}assets${path.sep}`)) {
           res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        } else if (filePath.includes(`${path.sep}downloads${path.sep}`)) {
+          // APK 文件名带版本号：允许浏览器 / CDN 缓存，否则 CDN 遵从 no-cache 每次都回源，
+          // 大文件下载会被源站带宽卡死（同名重编后最多一天生效，急用可在 CDN 控制台刷新）
+          res.setHeader("Cache-Control", "public, max-age=86400");
         } else {
           res.setHeader("Cache-Control", "no-cache");
         }
