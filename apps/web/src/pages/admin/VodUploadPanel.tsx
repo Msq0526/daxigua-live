@@ -212,7 +212,13 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
         it.file,
         { title: it.title.trim() || titleOfFile(it.file.name), category: batch.category, tagIds: batch.tagIds },
         {
-          onStage: (s) => patch(it.key, { state: s, error: "" }),
+          onStage: (s) =>
+            patch(it.key, { state: s, error: "", ...(s === "uploading" ? { progress: 0 } : {}) }),
+          onHashProgress: (done, total) => {
+            const pct = total > 0 ? Math.floor((done / total) * 100) : 100;
+            const cur = queueRef.current.find((x) => x.key === it.key);
+            if (cur && cur.progress !== pct) patch(it.key, { progress: pct });
+          },
           onProgress: (sent, total) => {
             const pct = total > 0 ? Math.floor((sent / total) * 100) : 100;
             const cur = queueRef.current.find((x) => x.key === it.key);
@@ -229,7 +235,13 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
         void reloadRef.current({ silent: true });
       } catch (e) {
         if (e instanceof UploadPaused) patch(it.key, { state: "paused" });
-        else patch(it.key, { state: "failed", error: friendlyError(e), retryable: true });
+        else
+          patch(it.key, {
+            state: "failed",
+            error: friendlyError(e),
+            // 重复视频（409）重试也是同样的结果，不给「重试」按钮
+            retryable: !(e instanceof ApiError && e.code === 409),
+          });
       } finally {
         uploaders.current.delete(it.key);
       }
@@ -604,7 +616,8 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                           <div style={{ width: 220, flexShrink: 0 }}>
                             <div className="small" style={{ marginBottom: it.progress > 0 && it.state !== "done" ? 4 : 0 }}>
                               {it.state === "queued" && "排队中"}
-                              {it.state === "preparing" && "正在开始…"}
+                              {it.state === "preparing" &&
+                                (it.progress > 0 ? `正在校验文件 ${it.progress}%` : "正在校验文件…")}
                               {it.state === "uploading" && `上传中 ${it.progress}%`}
                               {it.state === "completing" && "正在提交…"}
                               {it.state === "paused" && `已暂停 ${it.progress}%`}

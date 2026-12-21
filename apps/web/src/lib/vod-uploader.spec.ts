@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -148,8 +149,21 @@ class FakeXHR {
   }
 }
 
-const fakeFile = (size: number, name = "clip.mp4"): File =>
-  ({ name, size, type: "video/mp4", slice: (s: number, e: number) => ({ size: e - s }) }) as unknown as File;
+const sha256Of = (data: Uint8Array | number): string =>
+  createHash("sha256").update(typeof data === "number" ? Buffer.alloc(data) : data).digest("hex");
+
+const fakeFile = (size: number, name = "clip.mp4", bytes?: Uint8Array): File => {
+  const data = bytes ?? new Uint8Array(size);
+  return {
+    name,
+    size,
+    type: "video/mp4",
+    slice: (s: number, e: number) => {
+      const part = data.slice(s, e);
+      return { size: part.length, arrayBuffer: async () => part.buffer };
+    },
+  } as unknown as File;
+};
 
 function sentIndexes() {
   return FakeXHR.sent.map((c) => c.index);
@@ -190,10 +204,18 @@ describe("VodUploader", () => {
     expect(sentIndexes()).toEqual([0, 1, 2]);
     expect(FakeXHR.sent.every((c) => c.uploadId === "vu_abc")).toBe(true);
     expect(FakeXHR.sent.map((c) => c.bytes)).toEqual([8, 8, 4]);
-    // init 带上了文件信息和本批次的分类 / 标签
+    // init 带上了文件信息、文件哈希和本批次的分类 / 标签
     expect(api.post.mock.calls[0]).toEqual([
       "/admin/vod-upload/init",
-      { fileName: "clip.mp4", size: 20, mime: "video/mp4", title: "标题", category: "电影", tagIds: ["t1"] },
+      {
+        fileName: "clip.mp4",
+        size: 20,
+        sha256: sha256Of(20),
+        mime: "video/mp4",
+        title: "标题",
+        category: "电影",
+        tagIds: ["t1"],
+      },
     ]);
     expect(api.post.mock.calls[1]).toEqual(["/admin/vod-upload/complete", { id: "vu_abc" }]);
     expect(inits).toEqual([{ uploadId: "vu_abc", resumed: false }]);
@@ -290,5 +312,35 @@ describe("VodUploader", () => {
     const up = new VodUploader(fakeFile(20), { title: "t", category: "电影", tagIds: [] }, {}, { concurrency: 1 });
     await expect(up.start(SETTINGS)).rejects.toMatchObject({ code: 2002 });
     expect(FakeXHR.sent).toEqual([]);
+  });
+
+  it("上传前先算哈希：init 带文件内容的 sha256，哈希进度单独回调", async () => {
+    const data = Uint8Array.from({ length: 20 }, (_, i) => i + 1);
+    api.post.mockResolvedValueOnce({ id: "vu_abc", chunkSize: 8, received: [], resumed: false });
+    api.post.mockResolvedValue({ id: "vu_abc", status: "merging" });
+    const hashProgress: Array<[number, number]> = [];
+    const up = new VodUploader(
+      fakeFile(20, "clip.mp4", data),
+      { title: "t", category: "电影", tagIds: [] },
+      { onHashProgress: (a, b) => hashProgress.push([a, b]) },
+      { concurrency: 1 },
+    );
+    await up.start(SETTINGS);
+    expect(api.post.mock.calls[0]![1]).toMatchObject({ sha256: sha256Of(data) });
+    expect(hashProgress).toEqual([[20, 20]]);
+  });
+
+  it("重复视频（init 返回 409）：直接失败并带出提示，一个分片都不发", async () => {
+    api.post.mockRejectedValueOnce(new ApiError(409, "该视频已经上传过，无需重复上传"));
+    const stages: string[] = [];
+    const up = new VodUploader(
+      fakeFile(20),
+      { title: "t", category: "电影", tagIds: [] },
+      { onStage: (s) => stages.push(s) },
+      { concurrency: 1 },
+    );
+    await expect(up.start(SETTINGS)).rejects.toMatchObject({ code: 409, message: "该视频已经上传过，无需重复上传" });
+    expect(FakeXHR.sent).toEqual([]);
+    expect(stages.at(-1)).toBe("failed");
   });
 });

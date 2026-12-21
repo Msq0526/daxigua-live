@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { Readable } from "stream";
+import { ErrorCode } from "@starlive/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -37,10 +39,32 @@ const db = vi.hoisted(() => {
       for (const r of rows.values()) if (status === null || r.status === status) n += 1;
       return { n };
     }
-    if (s.includes("WHERE status = 'uploading' AND uploaded_by = ? AND file_name = ? AND size = ?")) {
+    if (s.includes("WHERE status = 'uploading' AND uploaded_by = ? AND sha256 = ?")) {
       for (const r of [...rows.values()].reverse()) {
-        if (r.status === "uploading" && r.uploaded_by === params[0] && r.file_name === params[1] && Number(r.size) === Number(params[2])) {
+        if (r.status === "uploading" && r.uploaded_by === params[0] && r.sha256 === params[1]) {
           return { id: r.id, chunk_size: r.chunk_size };
+        }
+      }
+      return null;
+    }
+    if (s.includes("WHERE status = 'uploading' AND uploaded_by = ? AND file_name = ? AND size = ? AND sha256 IS NULL")) {
+      for (const r of [...rows.values()].reverse()) {
+        if (
+          r.status === "uploading" &&
+          r.uploaded_by === params[0] &&
+          r.file_name === params[1] &&
+          Number(r.size) === Number(params[2]) &&
+          r.sha256 == null
+        ) {
+          return { id: r.id, chunk_size: r.chunk_size };
+        }
+      }
+      return null;
+    }
+    if (s.includes("WHERE sha256 = ? AND status IN ('uploading', 'merging', 'processing', 'ready')")) {
+      for (const r of rows.values()) {
+        if (r.sha256 === params[0] && ["uploading", "merging", "processing", "ready"].includes(String(r.status))) {
+          return { id: r.id, status: r.status };
         }
       }
       return null;
@@ -70,7 +94,7 @@ const db = vi.hoisted(() => {
     const s = sql.replace(/\s+/g, " ");
     if (s.includes("INSERT INTO vod_uploads")) {
       // 与服务里的 INSERT 一一对应（sort 是字面量 0、status 是字面量 'uploading'，不在参数里）
-      const [id, file_name, title, category, tag_ids, ext, mime, size, chunk_size, uploaded_by, created_at, updated_at] = params;
+      const [id, file_name, title, category, tag_ids, ext, mime, size, chunk_size, sha256, uploaded_by, created_at, updated_at] = params;
       rows.set(String(id), {
         id,
         file_name,
@@ -82,6 +106,7 @@ const db = vi.hoisted(() => {
         mime,
         size,
         chunk_size,
+        sha256,
         status: "uploading",
         error: null,
         file_path: null,
@@ -144,9 +169,11 @@ const ADMIN = "admin_ut";
 /** 模拟一片的请求体 */
 const bodyOf = (bytes: number): Readable => Readable.from([Buffer.alloc(bytes, 7)]);
 const KB = 1024;
+const H = (label: string): string => createHash("sha256").update(label).digest("hex");
+const defaultHash = (fileName: string, size: number): string => H(`${fileName}:${size}`);
 
-async function startUpload(size: number, fileName = "测试影片.mp4"): Promise<string> {
-  return (await svc.init({ fileName, size }, ADMIN)).id;
+async function startUpload(size: number, fileName = "测试影片.mp4", sha256 = defaultHash(fileName, size)): Promise<string> {
+  return (await svc.init({ fileName, size, sha256 }, ADMIN)).id;
 }
 
 beforeEach(() => {
@@ -166,31 +193,109 @@ afterEach(() => {
 
 describe("开始上传", () => {
   it("合法输入：建会话，返回 vu_ 开头的 id、8MB 分片大小、空的已收到的分片；分片目录已建好", async () => {
-    const r = await svc.init({ fileName: "我的影片.MKV", size: 3 * KB }, ADMIN);
+    const sha = H("m1");
+    const r = await svc.init({ fileName: "我的影片.MKV", size: 3 * KB, sha256: sha }, ADMIN);
     expect(r.id).toMatch(F.UPLOAD_ID_RE);
     expect(r.chunkSize).toBe(CHUNK_SIZE);
     expect(r.received).toEqual([]);
     expect(r.resumed).toBe(false);
     expect(fs.existsSync(path.join(tmp.dir, "tmp", r.id))).toBe(true);
     const row = db.rows.get(r.id)!;
-    expect(row).toMatchObject({ file_name: "我的影片.MKV", title: "我的影片", category: "电影", ext: "mkv", size: 3 * KB, status: "uploading", uploaded_by: ADMIN });
+    expect(row).toMatchObject({
+      file_name: "我的影片.MKV",
+      title: "我的影片",
+      category: "电影",
+      ext: "mkv",
+      size: 3 * KB,
+      sha256: sha,
+      status: "uploading",
+      uploaded_by: ADMIN,
+    });
   });
 
   it("标题 / 分类 / 标签：可指定；标题默认取文件名；非法的标签 id 被丢掉", async () => {
-    const r = await svc.init({ fileName: "a.mp4", size: KB, title: " 自定义标题 ", category: "综艺", tagIds: ["tag_1", "tag_1", "bad id!", "", "tag_2"] }, ADMIN);
+    const r = await svc.init(
+      { fileName: "a.mp4", size: KB, sha256: H("a"), title: " 自定义标题 ", category: "综艺", tagIds: ["tag_1", "tag_1", "bad id!", "", "tag_2"] },
+      ADMIN,
+    );
     expect(db.rows.get(r.id)).toMatchObject({ title: "自定义标题", category: "综艺", tag_ids: "tag_1,tag_2" });
-    const r2 = await svc.init({ fileName: "b.mp4", size: KB }, ADMIN);
+    const r2 = await svc.init({ fileName: "b.mp4", size: KB, sha256: H("b") }, ADMIN);
     expect(db.rows.get(r2.id)).toMatchObject({ title: "b", category: "电影", tag_ids: "" });
   });
 
   it("拒绝：不支持的扩展名、大小为 0 / 非整数、超过后台上限", async () => {
-    await expect(svc.init({ fileName: "x.exe", size: KB }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("不支持的格式") });
-    await expect(svc.init({ fileName: "noext", size: KB }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("不支持的格式") });
-    await expect(svc.init({ fileName: "a.mp4", size: 0 }, ADMIN)).rejects.toMatchObject({ message: "文件大小无效" });
-    await expect(svc.init({ fileName: "a.mp4", size: 1.5 }, ADMIN)).rejects.toMatchObject({ message: "文件大小无效" });
+    const sha = H("reject");
+    await expect(svc.init({ fileName: "x.exe", size: KB, sha256: sha }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("不支持的格式") });
+    await expect(svc.init({ fileName: "noext", size: KB, sha256: sha }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("不支持的格式") });
+    await expect(svc.init({ fileName: "a.mp4", size: 0, sha256: sha }, ADMIN)).rejects.toMatchObject({ message: "文件大小无效" });
+    await expect(svc.init({ fileName: "a.mp4", size: 1.5, sha256: sha }, ADMIN)).rejects.toMatchObject({ message: "文件大小无效" });
     biz.cfg.vod_upload_max_mb = "1";
-    await expect(svc.init({ fileName: "a.mp4", size: 2 * KB * KB }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("单个视频不能超过") });
+    await expect(svc.init({ fileName: "a.mp4", size: 2 * KB * KB, sha256: sha }, ADMIN)).rejects.toMatchObject({
+      message: expect.stringContaining("单个视频不能超过"),
+    });
     expect(db.rows.size).toBe(0);
+  });
+
+  it("缺少或非法的 sha256：拒绝（旧页面的 JS 必须刷新才能上传）", async () => {
+    await expect(svc.init({ fileName: "a.mp4", size: KB }, ADMIN)).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+      message: expect.stringContaining("校验值"),
+    });
+    await expect(svc.init({ fileName: "a.mp4", size: KB, sha256: "abc" }, ADMIN)).rejects.toMatchObject({
+      message: expect.stringContaining("校验值"),
+    });
+    expect(db.rows.size).toBe(0);
+  });
+
+  it("按 sha256 查重：同内容已经在传 / 处理 / 已入库 → 拒绝并提示已经上传过；允许大小写混写的哈希", async () => {
+    const sha = H("dup-content");
+    const first = await svc.init({ fileName: "x.mp4", size: KB, sha256: sha.toUpperCase() }, ADMIN);
+    expect(db.rows.get(first.id)).toMatchObject({ sha256: sha }); // 统一存小写
+
+    // 同一个管理员同一个内容：续传已有会话（不算重复上传）
+    const resume = await svc.init({ fileName: "改了个名字.mp4", size: KB, sha256: sha }, ADMIN);
+    expect(resume).toMatchObject({ id: first.id, resumed: true });
+
+    // 别的管理员传同一内容：拒绝
+    await expect(svc.init({ fileName: "x.mp4", size: KB, sha256: sha }, "admin_other")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      status: 409,
+      message: expect.stringContaining("已经上传过"),
+    });
+    // 同名同大小但内容不同（不同哈希）：允许
+    const otherContent = await svc.init({ fileName: "x.mp4", size: KB, sha256: H("other-content") }, ADMIN);
+    expect(otherContent.id).not.toBe(first.id);
+    expect(otherContent.resumed).toBe(false);
+
+    // 处理中 / 已入库后再传同样内容：同样拒绝，文案说明已上传过
+    Object.assign(db.rows.get(first.id)!, { status: "processing" });
+    await expect(svc.init({ fileName: "y.mp4", size: KB, sha256: sha }, ADMIN)).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: expect.stringContaining("已经上传过"),
+    });
+    Object.assign(db.rows.get(first.id)!, { status: "ready" });
+    await expect(svc.init({ fileName: "y.mp4", size: KB, sha256: sha }, ADMIN)).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: "该视频已经上传过，无需重复上传",
+    });
+  });
+
+  it("失败记录不挡重传：同一个文件（同哈希）可以重新上传", async () => {
+    const sha = H("retry-content");
+    const first = await svc.init({ fileName: "x.mp4", size: KB, sha256: sha }, ADMIN);
+    Object.assign(db.rows.get(first.id)!, { status: "failed" });
+    const again = await svc.init({ fileName: "x.mp4", size: KB, sha256: sha }, ADMIN);
+    expect(again.id).not.toBe(first.id);
+    expect(again.resumed).toBe(false);
+  });
+
+  it("升级前建的会话（sha256 为空）还停在上传中：同名同大小可以续传并补上哈希", async () => {
+    const sha = H("legacy-content");
+    const first = await svc.init({ fileName: "legacy.mp4", size: KB, sha256: H("legacy-old") }, ADMIN);
+    Object.assign(db.rows.get(first.id)!, { sha256: null });
+    const again = await svc.init({ fileName: "legacy.mp4", size: KB, sha256: sha }, ADMIN);
+    expect(again).toMatchObject({ id: first.id, resumed: true });
+    expect(db.rows.get(first.id)).toMatchObject({ sha256: sha });
   });
 
   it("后台把上限改了立即生效；上限填了非法值按 5GB 算", async () => {
@@ -202,26 +307,29 @@ describe("开始上传", () => {
     expect(s.policy).toBe("auto");
   });
 
-  it("续传：同一个管理员、同名同大小、还在上传中的会话直接复用，并报告已收到的分片", async () => {
+  it("续传：同一个管理员、同一个文件（同 sha256）、还在上传中的会话直接复用，并报告已收到的分片", async () => {
     const size = CHUNK_SIZE + 100;
-    const first = await svc.init({ fileName: "same.mp4", size }, ADMIN);
+    const sha = H("same-content");
+    const first = await svc.init({ fileName: "same.mp4", size, sha256: sha }, ADMIN);
     await svc.chunk(first.id, 0, bodyOf(CHUNK_SIZE));
-    const again = await svc.init({ fileName: "same.mp4", size }, ADMIN);
+    const again = await svc.init({ fileName: "same.mp4", size, sha256: sha }, ADMIN);
     expect(again.id).toBe(first.id);
     expect(again.resumed).toBe(true);
     expect(again.received).toEqual([0]);
-    // 别的管理员、或文件大小不同：各算各的
-    const other = await svc.init({ fileName: "same.mp4", size }, "admin_other");
-    expect(other.id).not.toBe(first.id);
-    const smaller = await svc.init({ fileName: "same.mp4", size: size - 1 }, ADMIN);
+    // 别的管理员传同内容被查重拒绝；同管理员换内容（不同哈希）各算各的
+    await expect(svc.init({ fileName: "same.mp4", size, sha256: sha }, "admin_other")).rejects.toMatchObject({ code: ErrorCode.CONFLICT });
+    const different = await svc.init({ fileName: "same.mp4", size, sha256: H("different-content") }, ADMIN);
+    expect(different.id).not.toBe(first.id);
+    expect(different.resumed).toBe(false);
+    const smaller = await svc.init({ fileName: "same.mp4", size: size - 1, sha256: H("smaller-content") }, ADMIN);
     expect(smaller.id).not.toBe(first.id);
   });
 
   it("同一个管理员同时最多 5 个未完成的上传", async () => {
-    for (let i = 0; i < 5; i++) await svc.init({ fileName: `f${i}.mp4`, size: KB }, ADMIN);
-    await expect(svc.init({ fileName: "f6.mp4", size: KB }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("未完成的上传太多") });
+    for (let i = 0; i < 5; i++) await svc.init({ fileName: `f${i}.mp4`, size: KB, sha256: H(`f${i}`) }, ADMIN);
+    await expect(svc.init({ fileName: "f6.mp4", size: KB, sha256: H("f6") }, ADMIN)).rejects.toMatchObject({ message: expect.stringContaining("未完成的上传太多") });
     // 别的管理员不受影响
-    await expect(svc.init({ fileName: "f6.mp4", size: KB }, "admin_other")).resolves.toMatchObject({ resumed: false });
+    await expect(svc.init({ fileName: "f6.mp4", size: KB, sha256: H("f6") }, "admin_other")).resolves.toMatchObject({ resumed: false });
   });
 });
 

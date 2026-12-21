@@ -25,6 +25,8 @@ export interface InitUploadInput {
   fileName?: string;
   /** 文件总大小（字节） */
   size?: number;
+  /** 文件内容的 SHA-256（64 位十六进制，浏览器上传前算好）：用来查重 */
+  sha256?: string;
   mime?: string;
   /** 影视条目名称，留空 = 文件名去掉扩展名 */
   title?: string;
@@ -99,7 +101,10 @@ export class VodUploadService {
 
   /**
    * 开始一次上传：建会话，返回分片大小和「已收到的分片」。
-   * 同一个管理员、同名同大小、还停在上传中的会话直接复用 —— 中断后重选同一个文件能接着传。
+   * 先按文件 SHA-256 查重：
+   *   - 平台上已有同内容的视频（上传中 / 处理中 / 已入库）→ 直接拒绝，提示「已经上传过」，一个分片都不让传；
+   *   - 同一个管理员上传中断后重选同一个文件（同哈希、还停在上传中）→ 复用会话续传。
+   * 缺 sha256 的请求一律拒绝（旧页面缓存的 JS 需要刷新；服务端不做「不查重直接放行」的后门）。
    */
   async init(
     input: InitUploadInput,
@@ -116,6 +121,10 @@ export class VodUploadService {
     }
     const size = Number(input?.size);
     if (!Number.isInteger(size) || size <= 0) throw new BizException(ErrorCode.INVALID_AMOUNT, "文件大小无效");
+    const sha256 = String(input?.sha256 ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少文件校验值（sha256），请刷新页面后重试");
+    }
     const cfg = await getBizConfig();
     const maxBytes = await this.maxBytes(cfg.vod_upload_max_mb);
     if (size > maxBytes) {
@@ -125,9 +134,10 @@ export class VodUploadService {
       );
     }
 
+    // 同一个管理员、同一个文件、还停在上传中：复用会话接着传
     const existing = await q1<{ id: string; chunk_size: number }>(
-      "SELECT id, chunk_size FROM vod_uploads WHERE status = 'uploading' AND uploaded_by = ? AND file_name = ? AND size = ? ORDER BY created_at DESC LIMIT 1",
-      [adminId, fileName, size],
+      "SELECT id, chunk_size FROM vod_uploads WHERE status = 'uploading' AND uploaded_by = ? AND sha256 = ? ORDER BY created_at DESC LIMIT 1",
+      [adminId, sha256],
     );
     if (existing && F.UPLOAD_ID_RE.test(existing.id)) {
       return {
@@ -136,6 +146,33 @@ export class VodUploadService {
         received: await F.listParts(existing.id, size, Number(existing.chunk_size) || U.CHUNK_SIZE),
         resumed: true,
       };
+    }
+    // 升级前建的会话还没有 sha256：同名同大小且还停在上传中的，复用并补上哈希
+    const legacy = await q1<{ id: string; chunk_size: number }>(
+      "SELECT id, chunk_size FROM vod_uploads WHERE status = 'uploading' AND uploaded_by = ? AND file_name = ? AND size = ? AND sha256 IS NULL ORDER BY created_at DESC LIMIT 1",
+      [adminId, fileName, size],
+    );
+    if (legacy && F.UPLOAD_ID_RE.test(legacy.id)) {
+      await exec("UPDATE vod_uploads SET sha256 = ? WHERE id = ?", [sha256, legacy.id]);
+      return {
+        id: legacy.id,
+        chunkSize: Number(legacy.chunk_size) || U.CHUNK_SIZE,
+        received: await F.listParts(legacy.id, size, Number(legacy.chunk_size) || U.CHUNK_SIZE),
+        resumed: true,
+      };
+    }
+
+    // 查重：同哈希的视频只要还在上传 / 处理 / 已入库，就拒绝本次上传（失败的记录不算，允许重传）
+    const dup = await q1<{ id: string; status: string }>(
+      "SELECT id, status FROM vod_uploads WHERE sha256 = ? AND status IN ('uploading', 'merging', 'processing', 'ready') ORDER BY created_at DESC LIMIT 1",
+      [sha256],
+    );
+    if (dup) {
+      throw new BizException(
+        ErrorCode.CONFLICT,
+        dup.status === "ready" ? "该视频已经上传过，无需重复上传" : "该视频已经上传过（正在处理中），请勿重复上传",
+        409,
+      );
     }
 
     const open = await q1<{ n: number }>("SELECT COUNT(*) AS n FROM vod_uploads WHERE status = 'uploading' AND uploaded_by = ?", [adminId]);
@@ -157,8 +194,8 @@ export class VodUploadService {
     const id = genId("vu_");
     const now = Date.now();
     await exec(
-      `INSERT INTO vod_uploads (id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, status, uploaded_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)`,
+      `INSERT INTO vod_uploads (id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, sha256, status, uploaded_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)`,
       [
         id,
         fileName,
@@ -169,6 +206,7 @@ export class VodUploadService {
         String(input?.mime ?? "").slice(0, 64) || null,
         size,
         U.CHUNK_SIZE,
+        sha256,
         adminId,
         now,
         now,

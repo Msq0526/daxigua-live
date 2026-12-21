@@ -34,6 +34,8 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
   async onModuleInit(): Promise<void> {
     await F.ensureVodDirs().catch((e: unknown) => this.log(`建目录失败：${errMsg(e)}`));
     void this.resumeInterrupted();
+    // 历史视频（升级前上传的）没有哈希：启动后在后台补算，之后重传同一文件也能被查重拦住
+    void this.backfillLegacyHashes();
     // 每小时清一次 48 小时没动静的「上传中」会话（传了一半就关页面留下的分片）
     this.cleanupTimer = setInterval(() => void this.cleanupStale(), 60 * 60 * 1000);
     this.cleanupTimer.unref?.();
@@ -99,6 +101,45 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
+  /**
+   * 给历史视频（sha256 为空）补算库里成品文件的 SHA-256，后台顺序执行，不挡启动也不挡上传。
+   * 注意：老视频如果当年被重新封装 / 转码过，原片已经删了，这里算的是成品文件的哈希——
+   * 之后重传当年的原片不一定对得上；原样保留入库的老视频能对上。
+   */
+  private async backfillLegacyHashes(): Promise<void> {
+    try {
+      const rows = await q<{ id: string; file_path: string }>(
+        "SELECT id, file_path FROM vod_uploads WHERE status = 'ready' AND file_path IS NOT NULL AND (sha256 IS NULL OR sha256 = '')",
+      );
+      if (rows.length === 0) return;
+      this.log(`给 ${rows.length} 个历史视频补算 SHA-256（后台进行）`);
+      let done = 0;
+      for (const r of rows) {
+        if (this.stopped) return;
+        if (!F.UPLOAD_ID_RE.test(r.id)) continue;
+        const root = F.vodRoot();
+        const file = path.resolve(root, r.file_path);
+        if (!file.startsWith(root + path.sep)) continue;
+        try {
+          if (!(await F.fileExists(file))) continue;
+          const sha = await F.hashFileSha256(file, () => this.stopped);
+          await exec("UPDATE vod_uploads SET sha256 = ?, updated_at = ? WHERE id = ? AND (sha256 IS NULL OR sha256 = '')", [
+            sha,
+            Date.now(),
+            r.id,
+          ]);
+          done += 1;
+        } catch (e) {
+          if (this.stopped) return;
+          this.log(`补算 ${r.id} 哈希失败：${errMsg(e)}`);
+        }
+      }
+      if (done > 0) this.log(`历史视频哈希补算完成：${done}/${rows.length}`);
+    } catch (e) {
+      this.log(`读取历史视频失败：${errMsg(e)}`);
+    }
+  }
+
   private async cleanupStale(): Promise<void> {
     try {
       const cutoff = Date.now() - 48 * 3600 * 1000;
@@ -131,13 +172,18 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
       // 2. 合并分片（上次合并完的，原片已在，跳过）
       if (!produced.finalPath) {
         const src = F.sourcePath(id, row.ext);
+        let sha256 = row.sha256;
         if (!(await F.fileExists(src))) {
           if (row.status === "processing") throw new Error("原文件不存在，无法继续处理，请重新上传");
           const received = await F.listParts(id, row.size, row.chunkSize);
           const total = U.chunkCount(row.size, row.chunkSize);
           if (received.length !== total) throw new Error(`分片不齐全（${received.length}/${total}），请重新上传`);
-          await this.merge(id, row);
+          sha256 = await this.merge(id, row);
         }
+        if (this.cancelled(id)) return;
+        // 升级前合并好的老任务没有哈希：补算。然后核对客户端声明的哈希并兜底查重。
+        if (!sha256) sha256 = await F.hashFileSha256(src, () => this.cancelled(id));
+        await this.verifyAndRecordHash(id, row, sha256);
         if (this.cancelled(id)) return;
         await updateUploadFields(id, { status: "processing" });
         row = (await getUpload(id)) ?? row;
@@ -161,12 +207,32 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
-  private async merge(id: string, row: VodUploadRow): Promise<void> {
+  private async merge(id: string, row: VodUploadRow): Promise<string> {
     await updateUploadFields(id, { status: "merging" });
     await fs.promises.mkdir(F.fileDir(id), { recursive: true });
     // 上次合并到一半留下的临时文件先清掉
     await fs.promises.rm(`${F.sourcePath(id, row.ext)}.tmp`, { force: true });
-    await F.mergeParts(id, row.size, row.chunkSize, row.ext, () => this.cancelled(id));
+    const merged = await F.mergeParts(id, row.size, row.chunkSize, row.ext, () => this.cancelled(id));
+    return merged.sha256;
+  }
+
+  /**
+   * 核对合并出来的原片哈希：与浏览器 init 时声明的哈希不一致 → 传输 / 计算有问题，失败让人重传；
+   * 再查一遍库里有没有别的同哈希活跃任务 / 已入库视频（防并发或老数据绕过 init 的查重）。
+   */
+  private async verifyAndRecordHash(id: string, row: VodUploadRow, sha256: string): Promise<void> {
+    if (row.sha256 && row.sha256 !== sha256) {
+      throw new Error("文件校验失败：上传的内容与校验值不一致，请重新上传");
+    }
+    const dup = await q1<{ id: string }>(
+      "SELECT id FROM vod_uploads WHERE sha256 = ? AND id <> ? AND status IN ('uploading', 'merging', 'processing', 'ready') LIMIT 1",
+      [sha256, id],
+    );
+    if (dup) throw new Error("该视频已经上传过，无需重复上传");
+    if (!row.sha256) {
+      await updateUploadFields(id, { sha256 });
+      row.sha256 = sha256;
+    }
   }
 
   /** 探测编码，决定保留 / 重新封装 / 转码，产出成品文件 */

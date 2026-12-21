@@ -1,8 +1,11 @@
 import { API_BASE, ApiError, get, post } from "./api";
+import { sha256File } from "./sha256";
 
 /**
  * 后台上传视频（视频库）的浏览器端：把本地文件切片逐个传给服务端。
  * 一片 8MB，远低于反向代理的请求体上限；中断后重选同一个文件，服务端回报已收到的分片，只补缺的。
+ * 开始传之前先边读边算 SHA-256（不占内存），把哈希随 init 报给服务端查重——已经上传过的视频
+ * 会在 init 直接被拒（409），一个分片都不会发出去。
  */
 
 /** 服务端配置（GET /admin/vod-upload/config） */
@@ -18,6 +21,8 @@ export type UploadStage = "preparing" | "uploading" | "completing" | "done" | "p
 
 export interface VodUploaderCallbacks {
   onStage?: (stage: UploadStage) => void;
+  /** 上传前算哈希的进度（已读字节 / 文件总字节） */
+  onHashProgress?: (doneBytes: number, totalBytes: number) => void;
   /** 已确认收到的字节数 / 文件总字节 */
   onProgress?: (sentBytes: number, totalBytes: number) => void;
   /** 上传会话已建立（续传时 resumed = true） */
@@ -201,11 +206,18 @@ export class VodUploader {
     this.ctrl = ctrl;
     try {
       this.setStage("preparing");
+      // 上传前先算哈希：服务端按哈希查重，重复的直接拒绝（还没有传任何分片）
+      const sha256 = await sha256File(this.file, {
+        onProgress: (done, total) => this.cb.onHashProgress?.(done, total),
+        signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted) throw new UploadPaused();
       const init = await post<{ id: string; chunkSize: number; received: number[]; resumed: boolean }>(
         "/admin/vod-upload/init",
         {
           fileName: this.file.name,
           size: this.file.size,
+          sha256,
           mime: this.file.type,
           title: this.meta.title,
           category: this.meta.category,
@@ -243,8 +255,11 @@ export class VodUploader {
       this.setStage("done");
       return { uploadId: init.id };
     } catch (e) {
-      // 暂停不是失败（真出错时上面的 catch 已经掐掉了其它分片，不能据此判断成暂停）
-      this.setStage(e instanceof UploadPaused ? "paused" : "failed");
+      // 暂停不是失败（算哈希中途被 pause() 掐断抛 AbortError，统一转成 UploadPaused）；
+      // 注意不能看 ctrl.signal.aborted：分片出错时也会 abort 其它分片，那种是失败
+      const paused = e instanceof UploadPaused || (e instanceof Error && e.name === "AbortError");
+      this.setStage(paused ? "paused" : "failed");
+      if (paused && !(e instanceof UploadPaused)) throw new UploadPaused();
       throw e;
     }
   }

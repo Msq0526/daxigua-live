@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { createReadStream, createWriteStream } from "fs";
 import fs from "fs";
 import path from "path";
@@ -124,19 +125,23 @@ export async function listParts(id: string, size: number, chunkSize: number): Pr
   return out.sort((a, b) => a - b);
 }
 
-/** 把分片按序号拼成原片；大小核对无误后改名，并删掉分片目录。shouldAbort 返回真时立即中止（任务被取消） */
+/**
+ * 把分片按序号拼成原片；大小核对无误后改名，并删掉分片目录。shouldAbort 返回真时立即中止（任务被取消）。
+ * 边合并边算原片的 SHA-256（不额外读一遍大文件），返回给调用方核对 / 查重。
+ */
 export async function mergeParts(
   id: string,
   size: number,
   chunkSize: number,
   ext: string,
   shouldAbort?: () => boolean,
-): Promise<string> {
+): Promise<{ dest: string; sha256: string }> {
   const dest = sourcePath(id, ext);
   await fs.promises.mkdir(fileDir(id), { recursive: true });
   const tmp = `${dest}.tmp`;
   await fs.promises.rm(tmp, { force: true });
   const out = createWriteStream(tmp, { flags: "w" });
+  const hash = createHash("sha256");
   let writeError: Error | null = null;
   out.on("error", (e: Error) => {
     writeError = e;
@@ -148,6 +153,7 @@ export async function mergeParts(
       // 逐片写入同一个输出流（pipe 自带背压）；end:false 让输出流在片与片之间保持打开
       await new Promise<void>((resolve, reject) => {
         const r = createReadStream(partPath(id, i));
+        r.on("data", (chunk) => hash.update(chunk));
         r.on("error", reject);
         r.on("end", resolve);
         r.pipe(out, { end: false });
@@ -167,7 +173,17 @@ export async function mergeParts(
     throw e;
   }
   await fs.promises.rm(partDir(id), { recursive: true, force: true });
-  return dest;
+  return { dest, sha256: hash.digest("hex") };
+}
+
+/** 流式计算一个文件的 SHA-256（小写十六进制）；shouldAbort 返回真时中止 */
+export async function hashFileSha256(filePath: string, shouldAbort?: () => boolean): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) {
+    if (shouldAbort?.()) throw new Error("已取消");
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
 }
 
 /** 成品（files/<id>/video.mp4 或 video.webm）；还没有返回 null */

@@ -2,7 +2,7 @@ import { execFileSync, spawnSync, type ChildProcess } from "child_process";
 import { EventEmitter } from "node:events";
 import fs from "fs";
 import path from "path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** 每条用例都要真跑 ffmpeg（合并、探测、重新封装、截封面）：机器忙的时候单条会超过默认的 5 秒，整组放宽 */
@@ -106,6 +106,16 @@ const db = vi.hoisted(() => {
   const q1 = vi.fn(async (sql: string, params: unknown[] = []): Promise<unknown> => {
     const s = sql.replace(/\s+/g, " ");
     if (s.includes("FROM vod_sources WHERE url = ?")) return null; // 没有重复入库的条目
+    if (s.includes("FROM vod_uploads WHERE sha256 = ? AND id <> ?")) {
+      const sha = String(params[0]);
+      const self = String(params[1]);
+      for (const r of rows.values()) {
+        if (r.sha256 === sha && String(r.id) !== self && ["uploading", "merging", "processing", "ready"].includes(String(r.status))) {
+          return { id: r.id };
+        }
+      }
+      return null;
+    }
     if (s.includes("FROM vod_uploads WHERE id = ?")) return rows.get(String(params[0])) ?? null;
     return null;
   });
@@ -253,6 +263,8 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { ti
     const row = await run(new VodUploadProcessor(), id);
     expect(row.status).toBe("ready");
     expect(row.error).toBeNull();
+    // 合并分片时算出的原片 SHA-256 记到了上传记录上
+    expect(row.sha256).toBe(createHash("sha256").update(buf).digest("hex"));
     // 成品就是原文件本身：一个字节都没变
     expect(row.file_path).toBe(path.join("files", id, "video.mp4"));
     const out = outPath(id, row);
@@ -455,6 +467,25 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { ti
     const row = await run(new VodUploadProcessor(), id);
     expect(row.status).toBe("failed");
     expect(String(row.error)).toContain("分片不齐全");
+  });
+
+  it("合并出来的原片哈希与上传时声明的不一致：失败提示校验失败，不入库", async () => {
+    const { id } = stage("fast.mp4", { sha256: "0".repeat(64) });
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("failed");
+    expect(String(row.error)).toContain("校验失败");
+    expect(mockedCreate).not.toHaveBeenCalled();
+  });
+
+  it("兜底查重：处理时发现另一个活跃 / 已入库的视频同哈希 → 失败提示已经上传过", async () => {
+    const buf = fs.readFileSync(S("fast.mp4"));
+    const sha = createHash("sha256").update(buf).digest("hex");
+    db.rows.set("vu_existing0000000001", { id: "vu_existing0000000001", sha256: sha, status: "ready" });
+    const { id } = stage("fast.mp4", { sha256: sha });
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("failed");
+    expect(String(row.error)).toContain("已经上传过");
+    expect(mockedCreate).not.toHaveBeenCalled();
   });
 
   // 这一条要跑三轮处理（拒绝转码 → 重新封装 → 真转码），真实 ffmpeg 要起五六次：机器忙的时候 5 秒不够，单独放宽

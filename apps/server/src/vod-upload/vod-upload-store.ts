@@ -22,6 +22,8 @@ export interface VodUploadRow {
   /** 原文件大小（字节） */
   size: number;
   chunkSize: number;
+  /** 原文件 SHA-256（小写十六进制）：上传前查重 + 合并时核对；老记录为 null */
+  sha256: string | null;
   status: UploadStatus;
   error: string | null;
   /** 成品文件（相对 VOD_DIR） */
@@ -50,6 +52,7 @@ interface RawUpload {
   mime: string | null;
   size: string | number;
   chunk_size: string | number;
+  sha256: string | null;
   status: UploadStatus | string;
   error: string | null;
   file_path: string | null;
@@ -83,6 +86,7 @@ export function mapUploadRow(r: RawUpload): VodUploadRow {
     mime: r.mime ?? null,
     size: Number(r.size ?? 0),
     chunkSize: Number(r.chunk_size ?? 0),
+    sha256: r.sha256 ?? null,
     status: r.status as UploadStatus,
     error: r.error ?? null,
     filePath: r.file_path ?? null,
@@ -100,7 +104,7 @@ export function mapUploadRow(r: RawUpload): VodUploadRow {
 }
 
 const COLS =
-  "id, vod_id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, status, error, " +
+  "id, vod_id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, sha256, status, error, " +
   "file_path, file_size, duration_ms, width, height, vcodec, acodec, transcoded, uploaded_by, created_at, updated_at";
 
 export async function getUpload(id: string): Promise<VodUploadRow | null> {
@@ -120,6 +124,7 @@ const UPDATABLE = new Set([
   "category",
   "sort",
   "tag_ids",
+  "sha256",
   "status",
   "error",
   "file_path",
