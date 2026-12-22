@@ -1,0 +1,10 @@
+.git
+.github
+target
+docs
+screenshots
+*.db
+*.db-shm
+*.db-wal
+.tmp
+AGENTS.md

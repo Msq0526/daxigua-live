@@ -192,6 +192,9 @@ services:
       TLS_INTERNAL: ${TLS_INTERNAL:-0}
       # 域名导航页的域名：也要签证书、也要反代到 app（页面本身由 app 按 Host 判定后输出）
       NAV_DOMAIN: ${NAV_DOMAIN:-}
+      # 短链跳转（跳跳猫）：后台域名（HTTPS，反代到 jump）；业务根域名（入口/中转/出口，HTTP 源站反代到 jump）
+      JUMP_ADMIN_DOMAIN: ${JUMP_ADMIN_DOMAIN:-}
+      JUMP_DOMAINS: ${JUMP_DOMAINS:-}
       # 443 映射到的对外端口：不是 443 时，HTTP → HTTPS 的跳转地址里要带上它
       HTTPS_PORT: ${HTTPS_PORT:-443}
     ports:
@@ -204,6 +207,39 @@ services:
     depends_on:
       app:
         condition: service_started
+      jump:
+        condition: service_started
+    logging: *default-logging
+
+  jump:
+    # 短链 / 多线路跳转（跳跳猫）：独立 Rust 服务 + SQLite，数据在 jump_data 卷（或数据盘的 jump 目录）。
+    # Caddy 按 Host 分流：JUMP_ADMIN_DOMAIN → 后台；JUMP_DOMAINS 的通配子域名（HTTP 源站）→ 跳转引擎。
+    build:
+      context: ./services/tiaotiaomao
+      dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        CARGO_MIRROR: ${CARGO_MIRROR:-}
+    image: daxigua-live-jump:local
+    container_name: daxigua-jump
+    restart: unless-stopped
+    init: true
+    environment:
+      TIAOTIAOMAO_BIND: 0.0.0.0
+      TIAOTIAOMAO_PORT: "3000"
+      TIAOTIAOMAO_DB_PATH: /data/tiaotiaomao.db
+      # 后台经 Caddy 走 HTTPS：会话 Cookie 带 Secure（纯 HTTP 部署在 .env 设 JUMP_COOKIE_SECURE=0）
+      ADMIN_COOKIE_SECURE: ${JUMP_COOKIE_SECURE:-1}
+      # 短链地址用的对外协议 / 端口（默认 https + 标准 443；非 443 端口或纯 HTTP 部署在 .env 覆盖）
+      TIAOTIAOMAO_PUBLIC_SCHEME: ${JUMP_PUBLIC_SCHEME:-https}
+      TIAOTIAOMAO_PUBLIC_PORT: ${JUMP_PUBLIC_PORT:-}
+      # 只信任反代（Caddy）传来的 X-Real-IP：跳跳猫不直接对宿主机暴露端口，普通来源伪造不了
+      TIAOTIAOMAO_TRUSTED_PROXIES: ${JUMP_TRUSTED_PROXIES:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      # 容器里不走内置在线更新（升级走大西瓜整套镜像重建）
+      TIAOTIAOMAO_UPDATE_DISABLE: "1"
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ${VOL_JUMP:-jump_data}:/data
     logging: *default-logging
 
   sync:
@@ -288,3 +324,4 @@ volumes:
   caddy_config:
   sync_data:
   gradle_cache:
+  jump_data:

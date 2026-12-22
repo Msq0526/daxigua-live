@@ -29,6 +29,9 @@
 #                      核对无误后再用新位置启动；任何一步不对都停在原地，原数据不动。
 #   --nav-domain 域名  域名导航页：用这个域名打开首页时，先显示「首用 / 备用 / 收藏域名」导航页
 #                      （60 秒无操作自动进首用域名），其余域名照常直接进业务；备用 / 收藏域名在后台维护
+#   --jump-admin-domain 域名  短链跳转（跳跳猫）后台域名，如 jump.example.com（单独解析到本机，Caddy 自动签证书）
+#   --jump-domains 根域名列表  短链跳转业务根域名（入口/中转/出口，英文逗号分隔），Caddy 把 *.根域名 的 HTTP 源站
+#                              请求转给跳跳猫；访客侧 HTTPS 由 CDN 终止
 #   --with-sync      同时启用聚合站同步机器人（COMPOSE_PROFILES 加 sync）
 #   --no-apk         这次不构建 APK
 #   --tls-internal   用本地自签证书代替 Let's Encrypt（内网 / 联调）
@@ -39,12 +42,15 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_DIR"
 
 DOMAINS=""; NAV_DOMAINS=""; NAV_GIVEN=0; EMAIL=""; WITH_SYNC=0; DO_APK=1; TLS_INTERNAL=""
+JUMP_ADMIN_ARG=""; JUMP_ADMIN_GIVEN=0; JUMP_DOMAINS_ARG=""; JUMP_DOMAINS_GIVEN=0
 DATA_DIR=""; DATA_DIR_GIVEN=0; DATA_OLD_VOLUMES=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     docker)              shift ;; # 由根目录 deploy.sh 转发进来时带的子命令
     --domain|--domains)  DOMAINS="${2:-}"; shift 2 ;;
     --nav-domain|--nav-domains) NAV_DOMAINS="${2:-}"; NAV_GIVEN=1; shift 2 ;;
+    --jump-admin-domain) JUMP_ADMIN_ARG="${2:-}"; JUMP_ADMIN_GIVEN=1; shift 2 ;;
+    --jump-domains)      JUMP_DOMAINS_ARG="${2:-}"; JUMP_DOMAINS_GIVEN=1; shift 2 ;;
     --email)             EMAIL="${2:-}"; shift 2 ;;
     --no-https)          DOMAINS="__NONE__"; shift ;;
     --with-sync)         WITH_SYNC=1; shift ;;
@@ -169,6 +175,10 @@ DOMAINS=
 # 域名导航页：用这个域名的首页先显示「首用 / 备用 / 收藏域名」（留空 = 关闭）。它也要解析到本机。
 # 备用 / 收藏域名在后台「站点与 OAuth 登录」里维护。
 NAV_DOMAIN=
+# 短链跳转（跳跳猫）后台域名：如 jump.example.com（单独解析到本机，Caddy 自动签证书并反代）
+JUMP_ADMIN_DOMAIN=
+# 短链跳转业务根域名（入口 / 中转 / 出口根域名，英文逗号分隔）：CDN 把 *.根域名 回源到本机 HTTP，Caddy 转给跳跳猫
+JUMP_DOMAINS=
 LETSENCRYPT_EMAIL=
 # 1 = 用本地自签证书（内网 / 联调），公网部署保持 0
 TLS_INTERNAL=0
@@ -184,6 +194,8 @@ NODE_ENV=production
 # 构建镜像时的 apt 源（留空 = 官方源）。构建时报下载软件包失败（502 / 超时）时换成国内源，例如：
 # APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 APT_MIRROR=
+# 构建跳跳猫（Rust）镜像时的 cargo 源（留空 = 官方 crates.io；拉依赖失败时部署脚本会自动用 rsproxy 重试一次）
+# CARGO_MIRROR=rsproxy
 # 构建 App 安装包（APK）时全程走国内镜像（Gradle 发行包 / Maven 依赖 / npm）。留空 = 官方源；
 # 部署脚本遇到「下载 Gradle / 依赖失败」会自动用镜像重试一次，重试成功的话建议在这里写上 1
 # APK_MIRROR=1
@@ -203,6 +215,7 @@ VOL_CADDY_DATA=
 VOL_CADDY_CONFIG=
 VOL_SYNC=
 VOL_GRADLE=
+VOL_JUMP=
 
 # ── 可选 ───────────────────────────────────────
 # 同步机器人配置
@@ -268,6 +281,55 @@ if [ -n "$TLS_INTERNAL" ]; then set_env TLS_INTERNAL 1; fi
 if [ "$NAV_GIVEN" = "1" ]; then set_env NAV_DOMAIN "$NAV_DOMAINS"; fi
 DOMAINS="$(env_of DOMAINS)"
 PRIMARY=""; [ -n "$DOMAINS" ] && PRIMARY="${DOMAINS%%,*}"
+
+# ── 短链跳转（跳跳猫）域名配置 ──────────────────
+# 后台域名：只有本次传了 --jump-admin-domain 才改 .env；不带参数沿用原值
+if [ "$JUMP_ADMIN_GIVEN" = "1" ]; then
+  JUMP_ADMIN_HOST="$(host_of "${JUMP_ADMIN_ARG%%,*}")"
+else
+  JUMP_ADMIN_HOST="$(host_of "$(env_of JUMP_ADMIN_DOMAIN)")"
+fi
+if [ -n "$JUMP_ADMIN_HOST" ]; then
+  case "$JUMP_ADMIN_HOST" in
+    *.*) ;;
+    *) fail "短链跳转后台域名格式不对：${JUMP_ADMIN_HOST}（示例：jump.example.com）" ;;
+  esac
+  for d in $(printf '%s,%s' "$DOMAINS" "$NAV_DOMAINS" | tr ',，' '   '); do
+    [ "$(host_of "$d")" = "$JUMP_ADMIN_HOST" ] && fail "短链跳转后台域名不能和业务域名 / 导航域名相同：${JUMP_ADMIN_HOST}"
+  done
+fi
+# 业务根域名列表：规范成小写、去协议/路径/通配前缀、去重
+if [ "$JUMP_DOMAINS_GIVEN" = "1" ]; then
+  JUMP_DOMAINS_RAW="$JUMP_DOMAINS_ARG"
+else
+  JUMP_DOMAINS_RAW="$(env_of JUMP_DOMAINS)"
+fi
+JUMP_ROOTS=""
+for raw in $(printf '%s' "$JUMP_DOMAINS_RAW" | tr ',，' '   ' | tr -d '\r'); do
+  r="$(host_of "$raw")"
+  r="${r#\*.}"
+  [ -n "$r" ] || continue
+  case "$r" in
+    *.*) ;;
+    *) fail "JUMP_DOMAINS 里的根域名无效：${raw}（示例：a.com,b.com）" ;;
+  esac
+  if [ -n "$JUMP_ADMIN_HOST" ]; then
+    case ".$JUMP_ADMIN_HOST." in
+      *".${r}."*) fail "短链跳转后台域名（${JUMP_ADMIN_HOST}）不能落在跳转业务根域名（${r}）的通配范围内：后台需要单独域名" ;;
+    esac
+  fi
+  case ",$JUMP_ROOTS," in *",$r,"*) continue ;; esac
+  JUMP_ROOTS="${JUMP_ROOTS:+$JUMP_ROOTS,}$r"
+done
+set_env JUMP_ADMIN_DOMAIN "$JUMP_ADMIN_HOST"
+set_env JUMP_DOMAINS "$JUMP_ROOTS"
+# 跳跳猫生成的短链协议 / 后台 Cookie Secure 默认跟随大西瓜是否配了 HTTPS；已在 .env 里手填的不覆盖
+if [ -z "$(env_of JUMP_PUBLIC_SCHEME)" ]; then
+  if [ -n "$PRIMARY" ]; then set_env JUMP_PUBLIC_SCHEME "https"; else set_env JUMP_PUBLIC_SCHEME "http"; fi
+fi
+if [ -z "$(env_of JUMP_COOKIE_SECURE)" ]; then
+  if [ -n "$PRIMARY" ]; then set_env JUMP_COOKIE_SECURE "1"; else set_env JUMP_COOKIE_SECURE "0"; fi
+fi
 HTTP_PORT="$(env_of HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
 HTTPS_PORT="$(env_of HTTPS_PORT)"; HTTPS_PORT="${HTTPS_PORT:-443}"
 # 非标准端口要写进站点地址（App 下载地址、TVBox 订阅地址、WebRTC 信令都按它拼）
@@ -352,7 +414,8 @@ downloads downloads VOL_DOWNLOADS
 caddy_data caddy/data VOL_CADDY_DATA
 caddy_config caddy/config VOL_CADDY_CONFIG
 sync_data sync VOL_SYNC
-gradle_cache gradle VOL_GRADLE"
+gradle_cache gradle VOL_GRADLE
+jump_data jump VOL_JUMP"
 
 while read -r vol sub var; do
   [ -n "$vol" ] || continue
@@ -485,6 +548,10 @@ build_fail_hint() {
     echo "   如果是下载软件包出错（Failed to fetch / 502 / 超时）：在 .env 里加一行换国内 apt 源，再重新执行本脚本：" >&2
     echo "     APT_MIRROR=mirrors.tuna.tsinghua.edu.cn" >&2
   fi
+  if grep -qiE "crates\.io|failed to download from|spurious network error|failed to get.*package|Could not resolve host" "$BUILD_LOG"; then
+    echo "   如果是跳跳猫镜像拉取 Rust 依赖失败：在 .env 里加一行换 cargo 源，再重新执行本脚本：" >&2
+    echo "     CARGO_MIRROR=rsproxy" >&2
+  fi
   exit 1
 }
 if build_and_up; then
@@ -492,8 +559,16 @@ if build_and_up; then
 elif [ -z "$(env_of APT_MIRROR)" ] && grep -qiE "^E: |^Err:[0-9]|Failed to fetch|502  Bad Gateway" "$BUILD_LOG"; then
   # 最常见的失败：下载系统软件包（国内服务器访问 Debian / Ubuntu 官方源经常 502 / 超时）。没配过换源就自动换国内源再试一次
   echo "   下载软件包失败（访问官方 apt 源不稳定）→ 自动换国内 apt 源重试一次…"
-  if APT_MIRROR=mirrors.tuna.tsinghua.edu.cn build_and_up; then
+  if (export APT_MIRROR=mirrors.tuna.tsinghua.edu.cn; build_and_up); then
     echo "   构建成功（这次用的是国内 apt 源）。之后想一直用，在 .env 里加一行：  APT_MIRROR=mirrors.tuna.tsinghua.edu.cn"
+  else
+    build_fail_hint
+  fi
+elif [ -z "$(env_of CARGO_MIRROR)" ] && grep -qiE "crates\.io|failed to download from|spurious network error|failed to get.*package" "$BUILD_LOG"; then
+  # 跳跳猫（Rust）镜像拉 crates.io 失败：自动改用 rsproxy 国内镜像重试一次
+  echo "   拉取 Rust 依赖失败（访问官方 crates.io 不稳定）→ 自动换国内 cargo 镜像重试一次…"
+  if (export CARGO_MIRROR=rsproxy; build_and_up); then
+    echo "   构建成功（这次用的是国内 cargo 镜像）。之后想一直用，在 .env 里加一行：  CARGO_MIRROR=rsproxy"
   else
     build_fail_hint
   fi
@@ -601,6 +676,13 @@ NAV_LINE=""
 if [ -n "$NAV_DOMAINS" ]; then
   NAV_LINE=$'\n  导航页： '"https://${NAV_DOMAINS%%,*}${HTTPS_SUFFIX}"$'   （打开先显示域名导航；备用 / 收藏域名在后台「站点与 OAuth 登录」维护）'
 fi
+JUMP_LINE=""
+if [ -n "$(env_of JUMP_ADMIN_DOMAIN)" ]; then
+  JUMP_URL_SCHEME="https"; JUMP_URL_SUFFIX="${HTTPS_SUFFIX}"
+  [ -n "$PRIMARY" ] || { JUMP_URL_SCHEME="http"; JUMP_URL_SUFFIX=""; }
+  JUMP_LINE=$'\n  短链跳转：'"${JUMP_URL_SCHEME}://$(env_of JUMP_ADMIN_DOMAIN)${JUMP_URL_SUFFIX}/admin"$'   （首次启动的后台账号密码：docker compose logs jump）'
+  [ -n "$(env_of JUMP_DOMAINS)" ] && JUMP_LINE+=$'\n           业务根域名：'"$(env_of JUMP_DOMAINS)"$'（CDN 回源到本机 HTTP，*.根域名 转给跳跳猫）'
+fi
 DATA_NOTE="数据在数据卷里，不会丢"
 if [ -n "$DATA_DIR" ]; then
   DATA_NOTE="数据在数据盘上，不会丢（地址见上面「数据盘」一行）"
@@ -609,7 +691,7 @@ dc ps
 cat <<EOF
 
 ✅ 部署完成
-  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${DATA_LINE}${REG_HINT}
+  平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${JUMP_LINE}${DATA_LINE}${REG_HINT}
   源目录： ${PROJECT_DIR}/sources   （把源文件放进去，平台自动识别、拉取、探活并定时同步；说明见 sources/README.md）
   状态：   docker compose ps
   日志：   docker compose logs -f app

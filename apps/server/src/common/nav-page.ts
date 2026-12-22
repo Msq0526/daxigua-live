@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import path from "path";
 import type { NextFunction, Request, Response } from "express";
 import { cached } from "./cache";
 import { getBizConfig, parseBackupDomains } from "./config-store";
@@ -15,6 +16,10 @@ import { config } from "../config/config";
  * 只拦导航域名的 GET/HEAD /——同一域名下的 /login、/api/* 等照常进业务，其余域名完全不受影响。
  * 首用域名上永远不出导航页（导航域名配成了首用域名 = 配置错了，按业务处理）。
  * 页面由服务端直接输出（样式、脚本内联，不依赖前端构建产物），数据库 / Redis 读不到时列表留空、照常出页面。
+ *
+ * 首次访问业务域名：浏览器还没有 7 天有效的 Cookie（dxg_nav_seen）时先 302 到导航页；
+ * 从导航页点某个域名进来会带 dxgnav=1，服务端写 Cookie、清掉参数后放行。换浏览器 / 清缓存会再出现。
+ * 导航页列出的域名会先经 /api/health 健康检查（结果缓存 30 秒），打不开的自动过滤掉。
  */
 
 const SITE_NAME = "大西瓜直播";
@@ -24,6 +29,16 @@ const MAX_REDIRECT_SECONDS = 3600;
 /** 导航页数据的缓存时长：后台改完配置最多这么久后反映到页面上 */
 const MODEL_TTL_MS = 10_000;
 const MODEL_CACHE_KEY = "nav_page_model";
+/** 首次访问业务域名先看导航页：Cookie 记 7 天，换浏览器 / 清缓存会重新出现 */
+const NAV_SEEN_COOKIE = "dxg_nav_seen";
+const NAV_SEEN_TTL_S = 7 * 24 * 3600;
+/** 从导航页进入业务域名的标记参数：带了它写 Cookie 后跳回干净地址 */
+const NAV_MARK_PARAM = "dxgnav";
+/** 带要去的站内路径（保持短链/收藏的深层链接不丢） */
+const NAV_NEXT_PARAM = "next";
+/** 域名健康检查：结果缓存 30 秒，单次超时 2 秒（/api/health） */
+const NAV_HEALTH_TTL_MS = 30_000;
+const NAV_HEALTH_TIMEOUT_MS = 2_000;
 
 /** 导航页展示用的一组地址 */
 export interface NavModel {
@@ -68,6 +83,11 @@ function requestHost(req: Request): string {
   return normalizeHost(String(req.headers.host ?? ""));
 }
 
+/** 请求的完整路径 + 查询串（没有 originalUrl 的测试桩退回 path） */
+function requestUrl(req: Request): string {
+  return String(req.originalUrl ?? req.url ?? req.path ?? "/");
+}
+
 /** 是不是「导航域名的首页」：只有这种请求才返回导航页 */
 export function isNavHomeRequest(req: Request, navHosts: string[]): boolean {
   if (navHosts.length === 0) return false;
@@ -106,7 +126,41 @@ function hostOf(url: string): string {
   }
 }
 
-/** 汇总导航页要展示的地址：首用 = 站点对外地址，备用 / 收藏 = 后台配置；导航域名与重复项剔除 */
+/** 探测一个域名是否可用：请求它的 /api/health，2xx 且响应是健康 JSON 才算可用；结果缓存 30 秒 */
+async function domainHealthy(origin: string): Promise<boolean> {
+  return cached(`nav_health:${origin}`, NAV_HEALTH_TTL_MS, async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), NAV_HEALTH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${origin}/api/health`, {
+        method: "GET",
+        redirect: "follow",
+        signal: ctrl.signal,
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => null)) as
+        | { code?: unknown; status?: unknown; data?: { status?: unknown } }
+        | null;
+      if (!data || typeof data !== "object") return false;
+      if (data.code !== undefined) return data.code === 0 || data.code === "0";
+      return data.status === "ok" || data.data?.status === "ok";
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
+/** 并行探测一组地址，返回仍然可用的（保持原顺序） */
+async function filterHealthy(urls: string[]): Promise<string[]> {
+  if (urls.length === 0) return [];
+  const results = await Promise.all(urls.map((u) => domainHealthy(u).catch(() => false)));
+  return urls.filter((_, i) => results[i]);
+}
+
+/** 汇总导航页要展示的地址：首用 = 站点对外地址，备用 / 收藏 = 后台配置；导航域名与重复项剔除，再按健康检查过滤 */
 export async function buildNavModel(): Promise<NavModel> {
   const navHosts = parseNavHosts(config.navDomain);
   // 导航域名自己不能出现在列表里：从它进导航页，再跳回它就死循环了
@@ -114,19 +168,25 @@ export async function buildNavModel(): Promise<NavModel> {
 
   // 读库失败（数据库瞬断等）不影响出页面：列表留空，首用域名退回环境变量里的站点地址
   const cfg = await getBizConfig().catch<Record<string, string>>(() => ({}));
-  const primary = originOf(await getAppBaseUrl().catch(() => config.appBaseUrl));
+  const primaryRaw = originOf(await getAppBaseUrl().catch(() => config.appBaseUrl));
 
-  const backups = parseBackupDomains(cfg.backup_domains).filter((u) => u !== primary && !isNav(u));
-  const seen = new Set(backups);
-  const favorites: string[] = [];
+  const backupsRaw = parseBackupDomains(cfg.backup_domains).filter((u) => u !== primaryRaw && !isNav(u));
+  const seen = new Set(backupsRaw);
+  const favoritesRaw: string[] = [];
   for (const u of parseBackupDomains(cfg.favorite_domains)) {
     // 与首用 / 备用重复的只留一处（备用列表里已经有了）
-    if (u === primary || isNav(u) || seen.has(u)) continue;
+    if (u === primaryRaw || isNav(u) || seen.has(u)) continue;
     seen.add(u);
-    favorites.push(u);
+    favoritesRaw.push(u);
   }
-  // 首用域名上不出导航页（见 navPageGuard），所以它总是有效的跳转目标；没配首用域名时退到第一个备用
-  const redirectTarget = primary || backups[0] || "";
+
+  // 健康检查：打不开的域名不展示（首用 / 备用 / 收藏都过一遍）
+  const healthy = new Set(await filterHealthy([primaryRaw, ...backupsRaw, ...favoritesRaw].filter(Boolean)));
+  const primary = primaryRaw && healthy.has(primaryRaw) ? primaryRaw : "";
+  const backups = backupsRaw.filter((u) => healthy.has(u));
+  const favorites = favoritesRaw.filter((u) => healthy.has(u));
+  // 自动跳转目标：健康的第一个可用地址（首用 → 备用 → 收藏）；一个都没有就不跳
+  const redirectTarget = primary || backups[0] || favorites[0] || "";
   return {
     primary,
     backups,
@@ -248,37 +308,68 @@ function hostLabel(url: string): string {
   }
 }
 
-function listItem(url: string): string {
-  const href = escapeHtml(url);
+/** 站内路径（只接受 / 开头的相对路径，拒绝 //host 和协议地址；控制字符直接丢） */
+function normalizeNextPath(raw: string | null | undefined): string {
+  const s = String(raw ?? "").trim();
+  if (!s.startsWith("/") || s.startsWith("//")) return "";
+  if (/[\u0000-\u001f]/.test(s)) return "";
+  return s;
+}
+
+/**
+ * 导航页上每个域名入口的链接：带上 dxgnav=1（点进来写 7 天 Cookie）并保留 next 站内路径。
+ * 例：https://vip.dxg1.lol + /room/abc?x=1 → https://vip.dxg1.lol/room/abc?x=1&dxgnav=1
+ */
+export function navEntryUrl(origin: string, nextPath = ""): string {
+  try {
+    const u = new URL(origin);
+    const next = normalizeNextPath(nextPath);
+    if (next) {
+      const n = new URL(next, "http://local.invalid");
+      u.pathname = n.pathname;
+      u.search = n.search;
+      u.hash = n.hash;
+    }
+    u.searchParams.set(NAV_MARK_PARAM, "1");
+    return u.toString();
+  } catch {
+    return origin;
+  }
+}
+
+function listItem(url: string, nextPath: string): string {
+  const href = escapeHtml(navEntryUrl(url, nextPath));
   return `<li><a class="item" href="${href}"><span class="host">${escapeHtml(hostLabel(url))}</span><span class="url">${escapeHtml(url)}</span><span class="arrow" aria-hidden="true">›</span></a></li>`;
 }
 
-function section(title: string, hint: string, urls: string[]): string {
+function section(title: string, hint: string, urls: string[], nextPath: string): string {
   if (urls.length === 0) return "";
   return `<section>
   <h2>${escapeHtml(title)}${hint ? `<span class="hint">${escapeHtml(hint)}</span>` : ""}</h2>
-  <ul class="list">${urls.map(listItem).join("")}</ul>
+  <ul class="list">${urls.map((u) => listItem(u, nextPath)).join("")}</ul>
 </section>`;
 }
 
-/** 渲染导航页 HTML；navHost 是用户当前访问所用的导航域名（提示收藏用） */
-export function renderNavPage(model: NavModel, navHost: string): string {
+/** 渲染导航页 HTML；navHost 是用户当前访问所用的导航域名（提示收藏用）；nextPath 是首次跳转前的站内路径 */
+export function renderNavPage(model: NavModel, navHost: string, nextPath = ""): string {
+  const primaryHref = escapeHtml(navEntryUrl(model.primary, nextPath));
+  const targetHref = escapeHtml(navEntryUrl(model.redirectTarget, nextPath));
   const primaryBlock = model.primary
     ? `<section>
   <div class="label">首用域名</div>
-  <a class="big" href="${escapeHtml(model.primary)}"><span class="host">${escapeHtml(hostLabel(model.primary))}</span><span class="url">${escapeHtml(model.primary)}</span></a>
+  <a class="big" href="${primaryHref}"><span class="host">${escapeHtml(hostLabel(model.primary))}</span><span class="url">${escapeHtml(model.primary)}</span></a>
 </section>`
     : "";
   // 「立即进入」始终有；只有配了倒计时（秒数 > 0 且有跳转目标）才带自动跳转
   const enterBlock = !model.redirectTarget
     ? ""
     : model.redirectSeconds > 0
-      ? `<div class="auto" id="auto" data-href="${escapeHtml(model.redirectTarget)}" data-seconds="${model.redirectSeconds}">
+      ? `<div class="auto" id="auto" data-href="${targetHref}" data-seconds="${model.redirectSeconds}">
   <span class="auto-label" id="auto-label">${model.redirectSeconds} 秒后自动进入…</span>
-  <a class="go" href="${escapeHtml(model.redirectTarget)}">立即进入</a>
+  <a class="go" href="${targetHref}">立即进入</a>
 </div>`
       : `<div class="enter">
-  <a class="go" href="${escapeHtml(model.redirectTarget)}">立即进入</a>
+  <a class="go" href="${targetHref}">立即进入</a>
 </div>`;
   return `<!doctype html>
 <html lang="zh-CN">
@@ -301,8 +392,8 @@ export function renderNavPage(model: NavModel, navHost: string): string {
   <p class="tip">请收藏本页地址 <b>${escapeHtml(navHost)}</b>：首用域名打不开时，从这里选一个地址进入。</p>
 ${primaryBlock}
 ${enterBlock}
-${section("备用域名", "首用域名打不开时依次尝试", model.backups)}
-${section("收藏域名", "更多可用地址", model.favorites)}
+${section("备用域名", "首用域名打不开时依次尝试", model.backups, nextPath)}
+${section("收藏域名", "更多可用地址", model.favorites, nextPath)}
   <footer class="foot">本页只做域名导航；各地址能否打开取决于你所在的网络环境。</footer>
 </main>
 <script>${NAV_SCRIPT}</script>
@@ -332,7 +423,8 @@ export function navPageGuard(): (req: Request, res: Response, next: NextFunction
           next();
           return;
         }
-        const html = renderNavPage(model, requestHost(req));
+        const nextPath = normalizeNextPath(new URL(requestUrl(req), "http://local.invalid").searchParams.get(NAV_NEXT_PARAM));
+        const html = renderNavPage(model, requestHost(req), nextPath);
         res.type("html");
         // 后台改完配置要立刻反映到页面上，任何一层都不要缓存
         res.setHeader("Cache-Control", "no-store");
@@ -346,5 +438,129 @@ export function navPageGuard(): (req: Request, res: Response, next: NextFunction
         next();
       }
     })();
+  };
+}
+
+/* ---------------- 首次访问业务域名：先到导航页（Cookie 记 7 天） ---------------- */
+
+/** 浏览器页面导航请求（要求 HTML 的 GET/HEAD；接口 / 静态资源 / 下载 / curl 探测不拦） */
+function wantsHtml(req: Request): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const accept = String(req.headers.accept ?? "");
+  return accept.includes("text/html");
+}
+
+/** 不进「首次先看导航页」的路径前缀（接口 / 管理后台 / 静态资源 / 下载 / 流 / 探测） */
+function isNonLandingPath(p: string): boolean {
+  return (
+    p.startsWith("/api") ||
+    p === "/admin" ||
+    p.startsWith("/admin/") ||
+    p.startsWith("/hls") ||
+    p.startsWith("/socket.io") ||
+    p.startsWith("/downloads") ||
+    p.startsWith("/uploads") ||
+    p.startsWith("/assets") ||
+    p.startsWith("/.well-known") ||
+    p.startsWith("/favicon")
+  );
+}
+
+/** 是不是需要「首次先到导航页」的请求：业务域名上的浏览器页面（导航域名本身除外） */
+export function isFirstVisitLandingRequest(req: Request, navHosts: string[]): boolean {
+  if (navHosts.length === 0) return false;
+  if (!wantsHtml(req)) return false;
+  const host = requestHost(req);
+  if (!host || navHosts.includes(host)) return false;
+  const p = req.path || "/";
+  if (isNonLandingPath(p)) return false;
+  if (path.extname(p) !== "") return false;
+  return true;
+}
+
+function cookieValue(req: Request, name: string): string {
+  for (const part of String(req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return "";
+}
+
+function navSeenCookieHeader(req: Request): string {
+  let secure = "";
+  try {
+    const base = new URL(config.appBaseUrl);
+    if (base.protocol === "https:" || (req as Request & { secure?: boolean }).secure) secure = "; Secure";
+  } catch {
+    /* 配置异常时不加 Secure */
+  }
+  return `${NAV_SEEN_COOKIE}=1; Max-Age=${NAV_SEEN_TTL_S}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+}
+
+/** 导航页首页地址：协议 / 端口沿用站点对外地址，主机换成导航域名 */
+function navHomeUrl(): string {
+  const navHosts = parseNavHosts(config.navDomain);
+  if (navHosts.length === 0) return "";
+  try {
+    const base = new URL(config.appBaseUrl);
+    const port = base.port ? `:${base.port}` : "";
+    return `${base.protocol}//${navHosts[0]}${port}/`;
+  } catch {
+    return "";
+  }
+}
+
+function stripQueryParam(rawUrl: string, name: string): string {
+  try {
+    const u = new URL(rawUrl, "http://local.invalid");
+    u.searchParams.delete(name);
+    return `${u.pathname || "/"}${u.search}`;
+  } catch {
+    return "/";
+  }
+}
+
+/**
+ * 首次访问业务域名先到导航页的中间件：
+ *   - 浏览器 GET/HEAD HTML 请求，业务域名、无 dxg_nav_seen=1 Cookie → 302 到导航页（可带 next=原站内路径）；
+ *   - 从导航页点进来带 dxgnav=1 → 写 7 天 Cookie（HttpOnly / SameSite=Lax / HTTPS 时 Secure），
+ *     302 回不带该参数的干净地址，再按正常页面放行；
+ *   - 已有 Cookie、导航域名自身、接口 / 静态资源 / 下载 / 管理后台一律放行。
+ * 挂在 navPageGuard 之后、静态资源中间件之前。
+ */
+export function firstVisitNavGuard(): (req: Request, res: Response, next: NextFunction) => void {
+  const navHosts = parseNavHosts(config.navDomain);
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!isFirstVisitLandingRequest(req, navHosts)) {
+      next();
+      return;
+    }
+    const rawUrl = requestUrl(req);
+    let marker: string | null = null;
+    try {
+      marker = new URL(rawUrl, "http://local.invalid").searchParams.get(NAV_MARK_PARAM);
+    } catch {
+      marker = null;
+    }
+    if (marker === "1") {
+      res.setHeader("Set-Cookie", navSeenCookieHeader(req));
+      res.setHeader("Cache-Control", "no-store");
+      res.redirect(302, stripQueryParam(rawUrl, NAV_MARK_PARAM));
+      return;
+    }
+    if (cookieValue(req, NAV_SEEN_COOKIE) === "1") {
+      next();
+      return;
+    }
+    const navUrl = navHomeUrl();
+    if (!navUrl) {
+      next();
+      return;
+    }
+    const nextPath = rawUrl && rawUrl !== "/" ? rawUrl : "";
+    const target = nextPath ? `${navUrl}?${NAV_NEXT_PARAM}=${encodeURIComponent(nextPath)}` : navUrl;
+    res.setHeader("Cache-Control", "no-store");
+    res.redirect(302, target);
   };
 }

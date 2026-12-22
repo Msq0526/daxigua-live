@@ -1,9 +1,11 @@
-import { Controller, Get } from "@nestjs/common";
+import { Controller, Get, UseGuards } from "@nestjs/common";
 import { createHash } from "crypto";
 import { readFileSync, existsSync, statSync } from "fs";
 import path from "path";
 import { parseBackupDomains } from "../common/config-store";
+import { AuthGuard } from "../common/guards";
 import { WEB_DOWNLOADS_DIR } from "../common/web-dist";
+import { config } from "../config/config";
 import { findLatestApk, type AppLatestInfo } from "./app-latest";
 import { SystemService } from "./system.service";
 import { parsePackages } from "../vip/vip.service";
@@ -36,6 +38,13 @@ export class SystemController {
   @Get("features")
   getFeatures() {
     return this.system.getFeatures();
+  }
+
+  /** 短链跳转（跳跳猫）后台入口：登录后给大西瓜后台菜单用；没配置时 url 为空串 */
+  @Get("jump-admin")
+  @UseGuards(AuthGuard)
+  getJumpAdmin() {
+    return { url: config.jumpAdminUrl };
   }
 
   /**

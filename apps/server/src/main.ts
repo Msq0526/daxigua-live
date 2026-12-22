@@ -11,7 +11,7 @@ import { AppModule } from "./app.module";
 import { AllExceptionsFilter } from "./common/filters";
 import { TransformInterceptor } from "./common/interceptor";
 import { maintenanceGuard } from "./common/maintenance";
-import { navPageGuard } from "./common/nav-page";
+import { firstVisitNavGuard, navPageGuard } from "./common/nav-page";
 import { WEB_DIST_DIR } from "./common/web-dist";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
@@ -257,6 +257,8 @@ async function bootstrap(): Promise<void> {
 
   // ── 域名导航页：导航域名（NAV_DOMAIN）的首页返回「首用 / 备用 / 收藏域名」，其余请求不受影响 ──
   app.use(navPageGuard());
+  // 首次访问业务域名（浏览器还没有 7 天 Cookie）先 302 到导航页；从导航页带 dxgnav=1 点回来写 Cookie 放行
+  app.use(firstVisitNavGuard());
 
   // 收款码图片目录：后台上传的支付二维码（/qr/current 302 到这里）
   const qrDir = path.resolve(process.cwd(), "apps/server/uploads/qr");

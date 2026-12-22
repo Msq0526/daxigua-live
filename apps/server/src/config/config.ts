@@ -55,6 +55,28 @@ if (emailVerifyDevBypassRaw && isProduction) {
 }
 const emailVerifyDevBypass = emailVerifyDevBypassRaw && !isProduction;
 
+/**
+ * 短链跳转（跳跳猫，独立容器）后台地址：给大西瓜后台的「短链跳转」菜单用。
+ * 优先 JUMP_ADMIN_URL；没配时按 JUMP_ADMIN_DOMAIN 和当前部署的 HTTPS/端口拼出来（未配置后台域名为空串）。
+ */
+function buildJumpAdminUrl(): string {
+  const explicit = env("JUMP_ADMIN_URL", "").trim();
+  if (explicit) return explicit;
+  const raw = env("JUMP_ADMIN_DOMAIN", "").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)[0] ?? "";
+  if (!raw) return "";
+  const host = raw
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .replace(/:\d+$/, "")
+    .toLowerCase();
+  if (!host) return "";
+  const https = env("DOMAINS", "").trim() !== "";
+  const scheme = https ? "https" : "http";
+  const defPort = https ? "443" : "80";
+  const port = (https ? env("HTTPS_PORT", defPort) : env("HTTP_PORT", defPort)).trim() || defPort;
+  return `${scheme}://${host}${port !== defPort ? `:${port}` : ""}/admin`;
+}
+
 export const config = {
   port: envInt("PORT", 3000),
   // 监听地址：默认全接口（容器/公网部署），仅本机访问可设 HOST=127.0.0.1
@@ -62,6 +84,8 @@ export const config = {
   appBaseUrl: env("APP_BASE_URL", "http://localhost:3000"),
   // 域名导航页：这些域名（逗号分隔）的首页返回「首用 / 备用 / 收藏域名」导航页；留空 = 关闭（见 common/nav-page.ts）
   navDomain: env("NAV_DOMAIN", ""),
+  // 短链跳转（跳跳猫）后台地址：后台侧边栏「🔗 短链跳转」用它；留空 = 不显示入口
+  jumpAdminUrl: buildJumpAdminUrl(),
 
   // 前端构建产物目录（留空则默认 apps/web/dist）
   webDist: env("WEB_DIST", ""),

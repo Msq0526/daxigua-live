@@ -1,0 +1,39 @@
+[package]
+name = "tiaotiaomao"
+version = "1.8.1"
+edition = "2021"
+# 入口只来自下面的 [[bin]]，不再按 src/main.rs 自动推断
+autobins = false
+
+# 两个二进制入口指向同一份 main.rs：新名字 tiaotiaomao，旧名字 multihop 保留为别名。
+# 用旧名字启动时会在标准错误提示已更名。
+[[bin]]
+name = "tiaotiaomao"
+path = "src/main.rs"
+
+[[bin]]
+name = "multihop"
+path = "src/main.rs"
+
+[dependencies]
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "1.0"
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.5", features = ["fs", "trace"] }
+tower-sessions = "0.12"
+time = "0.3"
+argon2 = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+reqwest = { version = "0.12", features = ["blocking", "rustls-tls", "json"], default-features = false }
+http-body-util = "0.1"
+ipnet = "2.10"
+sha2 = "0.10"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+

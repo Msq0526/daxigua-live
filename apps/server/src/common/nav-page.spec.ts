@@ -29,6 +29,8 @@ vi.mock("./runtime-config", () => ({ getAppBaseUrl: mocks.getAppBaseUrl }));
 
 import {
   buildNavModel,
+  firstVisitNavGuard,
+  isFirstVisitLandingRequest,
   isNavHomeRequest,
   navPageGuard,
   originOf,
@@ -38,13 +40,33 @@ import {
   type NavModel,
 } from "./nav-page";
 
+const fetchMock = vi.fn();
+vi.stubGlobal("fetch", fetchMock);
+
+function healthyResponse(): { ok: boolean; json: () => Promise<{ code: number; data: { status: string } }> } {
+  return { ok: true, json: async () => ({ code: 0, data: { status: "ok" } }) };
+}
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async () => healthyResponse());
+});
+
 function setConfig(cfg: Partial<Record<string, string>> = {}, base = "https://live.example.com"): void {
   mocks.getBizConfig.mockResolvedValue(cfg);
   mocks.getAppBaseUrl.mockResolvedValue(base);
 }
 
-function reqOf(method: string, path: string, host: string): Request {
-  return { method, path, headers: { host } } as unknown as Request;
+function reqOf(
+  method: string,
+  path: string,
+  host: string,
+  extra: { accept?: string; cookie?: string; originalUrl?: string } = {},
+): Request {
+  const headers: Record<string, string> = { host };
+  if (extra.accept) headers.accept = extra.accept;
+  if (extra.cookie) headers.cookie = extra.cookie;
+  return { method, path, originalUrl: extra.originalUrl ?? path, headers } as unknown as Request;
 }
 
 interface GuardResult {
@@ -52,9 +74,10 @@ interface GuardResult {
   headers: Record<string, string>;
   body: string;
   passed: boolean; // 是否放行给了下一个中间件（调了 next）
+  location?: string;
 }
 
-function runGuard(req: Request): Promise<GuardResult> {
+function runGuard(req: Request, mw: ReturnType<typeof navPageGuard> = navPageGuard()): Promise<GuardResult> {
   const out: GuardResult = { status: 0, headers: {}, body: "", passed: false };
   let finish: () => void = () => {};
   const done = () => finish();
@@ -70,6 +93,12 @@ function runGuard(req: Request): Promise<GuardResult> {
       out.status = code;
       return this;
     },
+    redirect(code: number, location: string) {
+      out.status = code;
+      out.location = location;
+      done();
+      return this;
+    },
     end(body?: string | Buffer) {
       out.body = body ? String(body) : "";
       done();
@@ -81,7 +110,7 @@ function runGuard(req: Request): Promise<GuardResult> {
   }) as NextFunction;
   return new Promise((resolve) => {
     finish = () => resolve(out);
-    navPageGuard()(req, res, next);
+    mw(req, res, next);
   });
 }
 
@@ -219,6 +248,42 @@ describe("域名导航页：展示数据", () => {
       redirectTarget: "https://env.example.com",
     });
   });
+
+  it("健康检查：打不开的域名自动过滤掉，自动跳转退到第一个可用域名", async () => {
+    setConfig(
+      {
+        backup_domains: "https://backup1.example.com,https://backup2.example.com",
+        favorite_domains: "https://fav.example.com",
+      },
+      "https://live.example.com",
+    );
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.startsWith("https://backup1.example.com/")) return healthyResponse();
+      if (u.startsWith("https://fav.example.com/")) return healthyResponse();
+      return { ok: false, json: async () => ({}) };
+    });
+    const m = await buildNavModel();
+    expect(m.primary).toBe("");
+    expect(m.backups).toEqual(["https://backup1.example.com"]);
+    expect(m.favorites).toEqual(["https://fav.example.com"]);
+    expect(m.redirectTarget).toBe("https://backup1.example.com");
+  });
+
+  it("健康检查：接口异常 / 非健康响应都算打不开；全部打不开时列表为空、不自动跳转", async () => {
+    setConfig({ backup_domains: "https://backup1.example.com" }, "https://live.example.com");
+    fetchMock.mockImplementation(async (url: unknown) => {
+      if (String(url).startsWith("https://backup1.example.com/")) {
+        return { ok: true, json: async () => ({ code: 500, data: {} }) };
+      }
+      throw new Error("timeout");
+    });
+    const m = await buildNavModel();
+    expect(m.primary).toBe("");
+    expect(m.backups).toEqual([]);
+    expect(m.redirectTarget).toBe("");
+    expect(m.redirectSeconds).toBe(0);
+  });
 });
 
 describe("域名导航页：页面渲染", () => {
@@ -238,7 +303,7 @@ describe("域名导航页：页面渲染", () => {
     expect(primaryAt).toBeGreaterThan(-1);
     expect(backupAt).toBeGreaterThan(primaryAt);
     expect(favoriteAt).toBeGreaterThan(backupAt);
-    expect(html).toContain('id="auto" data-href="https://live.example.com" data-seconds="60"');
+    expect(html).toContain('id="auto" data-href="https://live.example.com/?dxgnav=1" data-seconds="60"');
     expect(html).toContain("60 秒后自动进入…");
     expect(html).toContain("请收藏本页地址 <b>nav.example.com</b>");
   });
@@ -250,7 +315,7 @@ describe("域名导航页：页面渲染", () => {
     // 没有倒计时区块，入口是首用域名的大按钮 + 一个「立即进入」
     expect(html).not.toContain('id="auto"');
     expect(html).not.toContain('class="auto-label"');
-    expect(html).toContain('class="big" href="https://live.example.com"');
+    expect(html).toContain('class="big" href="https://live.example.com/?dxgnav=1"');
     expect(html).toContain('class="enter"');
     expect(html.match(/class="go"/g)).toHaveLength(1);
   });
@@ -275,6 +340,19 @@ describe("域名导航页：页面渲染", () => {
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
     // 页面上唯一的 <script> 是自己的倒计时脚本
     expect(html.match(/<script/g)).toHaveLength(1);
+  });
+
+  it("带 next 站内路径：所有域名入口都保留原路径并带上 dxgnav=1 标记", () => {
+    const html = renderNavPage(base, "nav.example.com", "/room/abc?x=1");
+    expect(html).toContain('class="big" href="https://live.example.com/room/abc?x=1&amp;dxgnav=1"');
+    expect(html).toContain('href="https://backup1.example.com/room/abc?x=1&amp;dxgnav=1"');
+    expect(html).toContain('data-href="https://live.example.com/room/abc?x=1&amp;dxgnav=1"');
+  });
+
+  it("外部地址 / 协议相对地址的 next 被忽略，只带 dxgnav=1", () => {
+    const html = renderNavPage(base, "nav.example.com", "//evil.example.com/x");
+    expect(html).toContain('class="big" href="https://live.example.com/?dxgnav=1"');
+    expect(html).not.toContain("evil.example.com");
   });
 
   it("内联脚本 / 样式的哈希与页面内容对得上（CSP 只按哈希放行它们）", async () => {
@@ -341,8 +419,8 @@ describe("域名导航页：中间件", () => {
     // 配了多个导航域名时：其它导航域名上照常出导航页，入口 / 自动跳转指向首用域名
     const r2 = await runGuard(reqOf("GET", "/", "nav.example.com"));
     expect(r2.status).toBe(200);
-    expect(r2.body).toContain('class="big" href="https://live.example.com:18443"');
-    expect(r2.body).toContain('id="auto" data-href="https://live.example.com:18443" data-seconds="60"');
+    expect(r2.body).toContain('class="big" href="https://live.example.com:18443/?dxgnav=1"');
+    expect(r2.body).toContain('id="auto" data-href="https://live.example.com:18443/?dxgnav=1" data-seconds="60"');
   });
 
   it("读库失败：页面照常返回（只有首用域名）", async () => {
@@ -351,6 +429,12 @@ describe("域名导航页：中间件", () => {
     expect(r.status).toBe(200);
     expect(r.body).toContain("https://live.example.com");
     expect(r.body).not.toContain("备用域名");
+  });
+
+  it("导航页链接保留 next 站内路径（从首次访问跳转过来时深层链接不丢）", async () => {
+    const r = await runGuard(reqOf("GET", "/", "nav.example.com", { originalUrl: "/?next=%2Froom%2Fabc%3Fx%3D1" }));
+    expect(r.status).toBe(200);
+    expect(r.body).toContain('class="big" href="https://live.example.com/room/abc?x=1&amp;dxgnav=1"');
   });
 
   it("后台改完配置：10 秒内缓存到期后反映到页面上", async () => {
@@ -368,6 +452,92 @@ describe("域名导航页：中间件", () => {
       expect(r.body).toContain("5 秒后自动进入…");
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("域名导航页：首次访问业务域名先跳导航页（Cookie 7 天）", () => {
+  const nav = ["nav.example.com"];
+  const html = { accept: "text/html,application/xhtml+xml" };
+
+  beforeEach(() => {
+    invalidateCache();
+    mocks.config.navDomain = "nav.example.com";
+    mocks.config.appBaseUrl = "https://env.example.com";
+    setConfig({ backup_domains: "https://backup1.example.com" });
+  });
+
+  it("哪些请求算：业务域名上的浏览器页面；导航域名 / 接口 / 后台 / 静态资源 / 下载 / 非 HTML GET 都不算", () => {
+    expect(isFirstVisitLandingRequest(reqOf("GET", "/", "vip.example.com", html), nav)).toBe(true);
+    expect(isFirstVisitLandingRequest(reqOf("GET", "/room/abc", "vip.example.com", html), nav)).toBe(true);
+    expect(isFirstVisitLandingRequest(reqOf("HEAD", "/", "vip.example.com", html), nav)).toBe(true);
+    for (const [m, p, host, extra] of [
+      ["GET", "/", "nav.example.com", html],
+      ["GET", "/api/health", "vip.example.com", { accept: "application/json" }],
+      ["GET", "/api/rooms", "vip.example.com", html],
+      ["GET", "/admin", "vip.example.com", html],
+      ["GET", "/admin/users", "vip.example.com", html],
+      ["GET", "/hls/a/b.m3u8", "vip.example.com", html],
+      ["GET", "/downloads/dxg_v1.6.3.apk", "vip.example.com", html],
+      ["GET", "/assets/index-abc.js", "vip.example.com", html],
+      ["GET", "/favicon.ico", "vip.example.com", html],
+      ["GET", "/room/abc", "vip.example.com", { accept: "*/*" }],
+      ["POST", "/", "vip.example.com", html],
+    ] as const) {
+      expect(isFirstVisitLandingRequest(reqOf(m, p, host, extra), nav), `${m} ${host}${p}`).toBe(false);
+    }
+    expect(isFirstVisitLandingRequest(reqOf("GET", "/", "vip.example.com", html), [])).toBe(false);
+  });
+
+  it("没有 Cookie：302 到导航页；带站内路径时放在 next 参数里", async () => {
+    const r1 = await runGuard(reqOf("GET", "/", "vip.example.com", html), firstVisitNavGuard());
+    expect(r1.passed).toBe(false);
+    expect(r1.status).toBe(302);
+    expect(r1.location).toBe("https://nav.example.com/");
+
+    const r2 = await runGuard(
+      reqOf("GET", "/room/abc", "vip.example.com", { ...html, originalUrl: "/room/abc?x=1" }),
+      firstVisitNavGuard(),
+    );
+    expect(r2.status).toBe(302);
+    expect(r2.location).toBe("https://nav.example.com/?next=%2Froom%2Fabc%3Fx%3D1");
+    expect(r2.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("Cookie 在有效期内：直接放行", async () => {
+    const r = await runGuard(
+      reqOf("GET", "/", "vip.example.com", { ...html, cookie: "a=1; dxg_nav_seen=1; b=2" }),
+      firstVisitNavGuard(),
+    );
+    expect(r.passed).toBe(true);
+    expect(r.status).toBe(0);
+  });
+
+  it("从导航页点回来（dxgnav=1）：写 7 天 HttpOnly Cookie，再 302 回不带参数的干净地址", async () => {
+    const r = await runGuard(
+      reqOf("GET", "/room/abc", "vip.example.com", { ...html, originalUrl: "/room/abc?x=1&dxgnav=1" }),
+      firstVisitNavGuard(),
+    );
+    expect(r.passed).toBe(false);
+    expect(r.status).toBe(302);
+    expect(r.location).toBe("/room/abc?x=1");
+    const cookie = r.headers["set-cookie"] ?? "";
+    expect(cookie).toContain("dxg_nav_seen=1");
+    expect(cookie).toContain("Max-Age=604800");
+    expect(cookie).toContain("Path=/");
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Lax");
+    expect(cookie).toContain("Secure");
+  });
+
+  it("导航域名自己、非 HTML、静态资源一律放行（交给 navPageGuard / 后续中间件）", async () => {
+    for (const req of [
+      reqOf("GET", "/", "nav.example.com", html),
+      reqOf("GET", "/api/health", "vip.example.com", { accept: "application/json" }),
+      reqOf("GET", "/assets/x.js", "vip.example.com", html),
+    ]) {
+      const r = await runGuard(req, firstVisitNavGuard());
+      expect(r.passed).toBe(true);
     }
   });
 });

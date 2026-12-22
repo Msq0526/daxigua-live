@@ -1,5 +1,7 @@
+import { useEffect, useState } from "react";
 import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
+import { get } from "../../lib/api";
 import { hasAdminPerm } from "./permission-labels";
 
 /**
@@ -33,6 +35,19 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
 export default function AdminLayout() {
   const { user, loading, isAdmin, isSuperAdmin } = useAuth();
   const location = useLocation();
+  // 短链跳转（跳跳猫）后台地址：服务端按 JUMP_ADMIN_DOMAIN / JUMP_ADMIN_URL 下发；没配置时为空
+  const [jumpAdminUrl, setJumpAdminUrl] = useState("");
+  useEffect(() => {
+    let alive = true;
+    get<{ url?: string }>("/system/jump-admin")
+      .then((r) => {
+        if (alive && typeof r?.url === "string") setJumpAdminUrl(r.url);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // 会话加载中先不渲染，避免误闪 403
   if (loading) {
@@ -88,6 +103,11 @@ export default function AdminLayout() {
             {l.label}
           </NavLink>
         ))}
+        {jumpAdminUrl && isSuperAdmin && (
+          <a href={jumpAdminUrl} target="_blank" rel="noopener noreferrer" data-testid="admin-jump-link">
+            🔗 短链跳转
+          </a>
+        )}
       </aside>
       <main className="admin-content">
         {pageAllowed ? (
