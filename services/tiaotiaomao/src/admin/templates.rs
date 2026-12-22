@@ -176,6 +176,60 @@ pub fn layout_with_actions(
     )
 }
 
+/// 开启大西瓜 SSO 后的登录页：不再显示本地的用户名 / 密码表单，只提示从大西瓜后台进入
+pub fn sso_login_page(error: Option<&str>, entry_url: &str) -> String {
+    let error_html = match error {
+        Some(e) => format!(
+            "<div class=\"alert alert-danger\">\
+             <svg class=\"icon alert-icon\"><use href=\"#icon-alert-circle\"/></svg>\
+             <div class=\"alert-content\">{}</div></div>",
+            esc(e)
+        ),
+        None => String::new(),
+    };
+    let action_html = if entry_url.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<a class=\"btn btn-primary\" href=\"{}\">前往大西瓜后台</a>",
+            esc(entry_url)
+        )
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 - 跳跳猫 TiaoTiaoMao</title>
+<link rel="stylesheet" href="/admin/static/tabler.css">
+<link rel="stylesheet" href="/admin/static/admin.css">
+</head>
+<body data-page="login">
+<div style="display:none">{icons_sprite}</div>
+<div class="login-page">
+<div class="login-card">
+<div class="login-brand">
+<span class="brand-mark"><img class="brand-logo" src="/admin/static/logo.png" alt=""></span>
+<h1 class="login-title">跳跳猫</h1>
+<p class="login-subtitle">TiaoTiaoMao 后台管理</p>
+</div>
+<div class="login-form">
+{error}
+<div class="alert alert-info" role="status">本后台不开放账号密码登录，请从大西瓜后台进入。</div>
+<p class="text-secondary">请先登录大西瓜后台，再点击左侧菜单「🔗 短链跳转」进入（一次性登录链接 60 秒内有效）。</p>
+{action}
+</div>
+</div>
+</div>
+</body>
+</html>"##,
+        error = error_html,
+        action = action_html,
+        icons_sprite = TABLER_ICONS_SPRITE,
+    )
+}
+
 pub fn login_page(error: Option<&str>, account_updated: bool) -> String {
     let error_html = match error {
         Some(e) => format!(

@@ -86,6 +86,8 @@ export const config = {
   navDomain: env("NAV_DOMAIN", ""),
   // 短链跳转（跳跳猫）后台地址：后台侧边栏「🔗 短链跳转」用它；留空 = 不显示入口
   jumpAdminUrl: buildJumpAdminUrl(),
+  // 跳跳猫 SSO 内部校验共享密钥（Docker 部署由 deploy.sh 自动生成）：跳跳猫容器拿一次性 token 回调校验
+  jumpSsoKey: env("JUMP_SSO_KEY", ""),
 
   // 前端构建产物目录（留空则默认 apps/web/dist）
   webDist: env("WEB_DIST", ""),

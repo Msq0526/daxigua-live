@@ -104,7 +104,26 @@ export default function AdminLayout() {
           </NavLink>
         ))}
         {jumpAdminUrl && isSuperAdmin && (
-          <a href={jumpAdminUrl} target="_blank" rel="noopener noreferrer" data-testid="admin-jump-link">
+          <a
+            href={jumpAdminUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="admin-jump-link"
+            onClick={(e) => {
+              e.preventDefault();
+              const w = window.open("about:blank", "_blank");
+              get<{ url?: string }>("/admin/jump-sso")
+                .then((r) => {
+                  if (!r?.url) throw new Error("短链跳转后台未配置");
+                  if (w) w.location.href = r.url;
+                  else window.location.href = r.url;
+                })
+                .catch((err: unknown) => {
+                  w?.close();
+                  window.alert(`打开短链跳转后台失败：${err instanceof Error ? err.message : "未知错误"}`);
+                });
+            }}
+          >
             🔗 短链跳转
           </a>
         )}

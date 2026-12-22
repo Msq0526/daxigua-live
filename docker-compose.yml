@@ -237,6 +237,11 @@ services:
       TIAOTIAOMAO_TRUSTED_PROXIES: ${JUMP_TRUSTED_PROXIES:-127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       # 容器里不走内置在线更新（升级走大西瓜整套镜像重建）
       TIAOTIAOMAO_UPDATE_DISABLE: "1"
+      # 后台免二次登录（方案 3）：禁止跳跳猫本地账号密码登录，只认大西瓜超管发的一次性 SSO token
+      JUMP_SSO_REQUIRED: "1"
+      JUMP_SSO_KEY: ${JUMP_SSO_KEY:-}
+      JUMP_SSO_VERIFY_URL: http://app:3000/api/internal/jump-sso/verify
+      JUMP_SSO_ENTRY_URL: ${JUMP_SSO_ENTRY_URL:-}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ${VOL_JUMP:-jump_data}:/data

@@ -17,6 +17,7 @@ mod plugin_view;
 mod plugins;
 mod routes;
 mod session_store;
+mod sso;
 mod stats;
 mod stats_api;
 mod stats_templates;

@@ -20,6 +20,8 @@ import {
 } from "../common/guards";
 import { adminHasAnyPerm } from "../common/admin";
 import { BizException } from "../common/errors";
+import { buildJumpSsoUrl, createJumpSsoToken } from "../common/jump-sso";
+import { config } from "../config/config";
 import { ErrorCode } from "@starlive/shared";
 import { AdminService } from "./admin.service";
 
@@ -345,6 +347,17 @@ export class AdminController {
   @AdminPerm("orders.review")
   orderReject(@Req() req: AuthedRequest, @Body() body: { orderId: string }) {
     return this.admin.rejectOrder(body.orderId, req.user!.sub);
+  }
+
+  /** 跳跳猫后台一次性 SSO 登录链接（仅超管）：60 秒内有效、只能用一次，免去跳跳猫独立登录 */
+  @Get("jump-sso")
+  @UseGuards(SuperAdminGuard)
+  async jumpSso(@Req() req: AuthedRequest) {
+    if (!config.jumpAdminUrl || !config.jumpSsoKey) {
+      throw new BizException(ErrorCode.CONFLICT, "短链跳转后台未配置", 409);
+    }
+    const token = await createJumpSsoToken(String(req.user!.sub));
+    return { url: buildJumpSsoUrl(token) };
   }
 
   @Get("roles")

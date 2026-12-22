@@ -20,6 +20,7 @@ use crate::admin::handlers::{
 };
 use crate::admin::plugins::{cloudflare_overview, MonitorJob};
 use crate::admin::session_store::SESSION_VERSION_KEY;
+use crate::admin::sso;
 use crate::admin::stats::build_stats;
 use crate::admin::stats_api;
 use crate::admin::stats_templates;
@@ -144,6 +145,8 @@ pub async fn login_page(
 ) -> Response {
     let response = if is_authenticated(&session).await {
         Redirect::to("/admin/dashboard").into_response()
+    } else if sso::required() {
+        Html(templates::sso_login_page(None, &sso::entry_url())).into_response()
     } else {
         let account_updated = query
             .get("account_updated")
@@ -151,6 +154,69 @@ pub async fn login_page(
         Html(templates::login_page(None, account_updated)).into_response()
     };
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+/// 大西瓜后台发来的一次性登录链接：/admin/sso?token=...（校验通过后建立本后台的会话）
+pub async fn sso_login(
+    State(state): State<AppState>,
+    session: Session,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !sso::required() {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let token = query.get("token").map(|s| s.as_str()).unwrap_or("");
+    match sso::verify(token).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return sso_error(
+                StatusCode::UNAUTHORIZED,
+                "登录链接无效或已过期，请从大西瓜后台重新进入",
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "大西瓜 SSO 校验失败");
+            return sso_error(
+                StatusCode::BAD_GATEWAY,
+                "暂时无法验证登录链接，请稍后从大西瓜后台重试",
+            );
+        }
+    }
+    // 会话记录管理员账号版本（与大西瓜账号密码登录同一套会话格式）。
+    // 用环境变量 ADMIN_PASSWORD 初始化的部署可能还没有 admin_account 行：按默认版本 0 处理。
+    let (username, version) = match state.sessions.account().await {
+        Ok(Some(account)) => (account.credentials.username, account.version),
+        Ok(None) => (
+            std::env::var("ADMIN_USERNAME").unwrap_or_else(|_| "admin".to_string()),
+            0,
+        ),
+        Err(err) => return sso_error(error_status(&err), &error_message(&err)),
+    };
+    if session.cycle_id().await.is_err()
+        || session
+            .insert(SESSION_VERSION_KEY, version)
+            .await
+            .is_err()
+        || session
+            .insert(SESSION_USER_KEY, username)
+            .await
+            .is_err()
+    {
+        return sso_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "登录失败：无法创建会话，请稍后重试",
+        );
+    }
+    Redirect::to("/admin/dashboard").into_response()
+}
+
+fn sso_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(templates::sso_login_page(Some(message), &sso::entry_url())),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +230,9 @@ pub async fn login_post(
     session: Session,
     Form(form): Form<LoginForm>,
 ) -> Response {
+    if sso::required() {
+        return sso_error(StatusCode::FORBIDDEN, "请从大西瓜后台进入");
+    }
     let account = match state.auth.account(&state.sessions).await {
         Ok(account) => account,
         Err(err) => return login_error(error_status(&err), &error_message(&err)),
@@ -208,6 +277,9 @@ pub async fn login_post(
 }
 
 fn login_error(status: StatusCode, message: &str) -> Response {
+    if sso::required() {
+        return sso_error(status, message);
+    }
     (status, Html(templates::login_page(Some(message), false))).into_response()
 }
 

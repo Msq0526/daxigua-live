@@ -179,6 +179,8 @@ NAV_DOMAIN=
 JUMP_ADMIN_DOMAIN=
 # 短链跳转业务根域名（入口 / 中转 / 出口根域名，英文逗号分隔）：CDN 把 *.根域名 回源到本机 HTTP，Caddy 转给跳跳猫
 JUMP_DOMAINS=
+# 跳跳猫 SSO 内部共享密钥（自动生成；大西瓜后台只能由超管拿一次性链接进入跳跳猫后台，跳跳猫本地登录禁用）
+JUMP_SSO_KEY=$(rand_hex 32)
 LETSENCRYPT_EMAIL=
 # 1 = 用本地自签证书（内网 / 联调），公网部署保持 0
 TLS_INTERNAL=0
@@ -330,6 +332,8 @@ fi
 if [ -z "$(env_of JUMP_COOKIE_SECURE)" ]; then
   if [ -n "$PRIMARY" ]; then set_env JUMP_COOKIE_SECURE "1"; else set_env JUMP_COOKIE_SECURE "0"; fi
 fi
+# 跳跳猫 SSO 内部共享密钥：老 .env 没有就自动生成（已有不覆盖）
+if [ -z "$(env_of JUMP_SSO_KEY)" ]; then set_env JUMP_SSO_KEY "$(rand_hex 32)"; fi
 HTTP_PORT="$(env_of HTTP_PORT)"; HTTP_PORT="${HTTP_PORT:-80}"
 HTTPS_PORT="$(env_of HTTPS_PORT)"; HTTPS_PORT="${HTTPS_PORT:-443}"
 # 非标准端口要写进站点地址（App 下载地址、TVBox 订阅地址、WebRTC 信令都按它拼）
