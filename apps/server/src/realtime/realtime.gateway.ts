@@ -15,9 +15,12 @@ import { verifySessionToken } from "../common/guards";
 import { guestIdOfHandshake } from "../common/guest-identity";
 import { buildEntryEffect } from "../common/level-store";
 import { getRoom } from "../common/room-store";
+import { hasAdminAccess, resolveAdmin } from "../common/admin";
+import { isUserSocialEnabled, maskNickname } from "../common/social";
 import { getUserById } from "../common/user-store";
 import {
   WS_EVENTS,
+  type DanmakuMessage,
   type JoinRoomPayload,
   type PrivateCallMessage,
   type RoomEntryMessage,
@@ -27,6 +30,12 @@ import {
 function roomKey(roomId: string): string {
   return `room:${roomId}`;
 }
+
+/** 个人定向房间（房主看完整弹幕/进场信息）与后台管理员房间（只要持任意后台权限就加入） */
+function userKey(userId: string): string {
+  return `user:${userId}`;
+}
+const ADMIN_FULL_ROOM = "audience:admins";
 
 function hashPassword(pwd: string): string {
   return createHash("sha256").update(pwd).digest("hex");
@@ -72,8 +81,15 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   onModuleInit(): void {
     // 订阅业务事件总线 → 广播到对应房间（事件名与 EVT 一致）
     for (const eventName of Object.values(EVT)) {
-      // PV_UPDATED 绝不走房间广播（见下方定向投递）；SYSTEM_RELOAD 是全站广播；ROOM_KICK 另有处理
-      if (eventName === EVT.SYSTEM_RELOAD || eventName === EVT.PV_UPDATED || eventName === EVT.ROOM_KICK) {
+      // PV_UPDATED 绝不走房间广播（见下方定向投递）；SYSTEM_RELOAD 是全站广播；ROOM_KICK 另有处理；
+      // DANMAKU / ROOM_ENTRY 要按接收者区分昵称是否打码，走下方定向投递
+      if (
+        eventName === EVT.SYSTEM_RELOAD ||
+        eventName === EVT.PV_UPDATED ||
+        eventName === EVT.ROOM_KICK ||
+        eventName === EVT.DANMAKU ||
+        eventName === EVT.ROOM_ENTRY
+      ) {
         continue;
       }
       eventBus.on(eventName, (payload: { roomId?: string }) => {
@@ -82,6 +98,13 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         }
       });
     }
+    // 弹幕 / 进场提示：社交关闭时普通观众与游客看到打码昵称，房主和后台管理员看到完整昵称
+    eventBus.on(EVT.DANMAKU, (payload: DanmakuMessage) => {
+      void this.emitWithNicknamePrivacy(EVT.DANMAKU, payload);
+    });
+    eventBus.on(EVT.ROOM_ENTRY, (payload: RoomEntryMessage) => {
+      void this.emitWithNicknamePrivacy(EVT.ROOM_ENTRY, payload);
+    });
     // 踢出 / 拉黑：先把事件告诉房间里的人（本人的客户端收到后自己退出），
     // 再把这个人的连接从房间里摘掉——他不退的话，之后也就收不到这个房间的弹幕了
     eventBus.on(EVT.ROOM_KICK, (payload: RoomKickMessage) => {
@@ -109,10 +132,24 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   handleConnection(client: Socket): void {
     // 握手时就记录归属用户：未进房间的连接在登录态被吊销时也要能被找到并断开
     void resolveUserId(client)
-      .then((userId) => {
+      .then(async (userId) => {
         client.data.userId = userId;
+        await this.joinAudienceRooms(client, userId);
       })
       .catch(() => undefined);
+  }
+
+  /** 加入个人房间（房主）和管理员房间（管理员），用于接收未打码的弹幕/进场信息 */
+  private async joinAudienceRooms(client: Socket, userId: string | undefined): Promise<void> {
+    if (!userId) return;
+    await client.join(userKey(userId));
+    try {
+      if (hasAdminAccess(await resolveAdmin(userId))) {
+        await client.join(ADMIN_FULL_ROOM);
+      }
+    } catch {
+      /* 查权限失败按普通用户处理（只看打码版） */
+    }
   }
 
   handleDisconnect(client: Socket): void {
@@ -185,7 +222,6 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       return;
     }
     // admin 可进入任意直播间巡查（含被封禁房间）
-    const { resolveAdmin } = await import("../common/admin");
     const admin = userId ? await resolveAdmin(userId) : null;
     const isAdmin = !!admin && admin.isSuperAdmin;
     if (room.banned && !isAdmin) {
@@ -214,6 +250,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     // 游客身份记下来，是为了被踢出 / 拉黑时能把他的连接也从房间里摘掉
     client.data.userId = userId;
     client.data.guestId = guestId;
+    await this.joinAudienceRooms(client, userId);
 
     // 进场提示广播：登录用户携带等级/进场特效档位（admin 恒 VIP10 最高档）
     if (userId) {
@@ -247,6 +284,43 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   emitToRoom(roomId: string, event: string, data: unknown): void {
     this.server.to(roomKey(roomId)).emit(event, data);
+  }
+
+  /**
+   * 带昵称隐私的广播：社交关闭时房间内普通观众收到打码版（首字 + ***），
+   * 房主（按 ownerId 对应的个人房间）和所有后台管理员收到完整版。
+   * 通过 except 排除特权接收者，避免同一条消息在「房间 + 个人/管理员房间」里重复下发。
+   */
+  private async emitWithNicknamePrivacy(
+    event: string,
+    payload: { roomId?: string; name: string; userId?: string },
+  ): Promise<void> {
+    if (!payload?.roomId) return;
+    if (await isUserSocialEnabled()) {
+      this.emitToRoom(payload.roomId, event, payload);
+      return;
+    }
+    const masked = { ...payload, name: maskNickname(payload.name) };
+    try {
+      const room = await getRoom(payload.roomId);
+      const fullTargets: string[] = [ADMIN_FULL_ROOM];
+      if (room?.ownerId) {
+        let ownerIsAdmin = false;
+        try {
+          ownerIsAdmin = hasAdminAccess(await resolveAdmin(room.ownerId));
+        } catch {
+          /* 忽略 */
+        }
+        if (!ownerIsAdmin) fullTargets.push(userKey(room.ownerId));
+      }
+      let maskedBcast = this.server.to(roomKey(payload.roomId));
+      for (const target of fullTargets) maskedBcast = maskedBcast.except(target);
+      maskedBcast.emit(event, masked);
+      for (const target of fullTargets) this.server.to(target).emit(event, payload);
+    } catch {
+      // 查房间/权限出错时宁可全部打码，也不泄露完整昵称
+      this.emitToRoom(payload.roomId, event, masked);
+    }
   }
 
   /**

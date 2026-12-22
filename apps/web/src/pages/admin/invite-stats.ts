@@ -38,6 +38,10 @@ export interface InviteCodeRow {
   code: string;
   remark: string;
   createdBy: string | null;
+  creatorName?: string;
+  creatorUsername?: string;
+  shortUrl?: string | null;
+  shortUrlId?: string | null;
   disabled: boolean;
   createdAt: number;
   updatedAt: number;

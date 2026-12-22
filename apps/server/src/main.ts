@@ -265,6 +265,17 @@ async function bootstrap(): Promise<void> {
   fs.mkdirSync(qrDir, { recursive: true });
   app.useStaticAssets(qrDir, { prefix: "/uploads-qr" });
 
+  // 瓜友圈配图：用户上传后由人工审核，通过后只有帖子接口返回地址（文件名随机不可枚举）
+  const momentsDir = path.resolve(process.cwd(), "apps/server/uploads/moments");
+  fs.mkdirSync(momentsDir, { recursive: true });
+  app.useStaticAssets(momentsDir, {
+    prefix: "/uploads-moments",
+    setHeaders: (res: Response) => {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+    },
+  });
+
   // 付款截图目录：用户提交收款码订单时上传的转账凭证。
   // 不公开静态托管（截图里有转账信息），后台通过 /api/admin/claim-shot/<文件名> 鉴权读取
   const claimShotDir = path.resolve(process.cwd(), "apps/server/uploads/claims");

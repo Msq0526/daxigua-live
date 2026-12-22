@@ -26,7 +26,7 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
   {
     to: "/admin/moderation",
     label: "🛡️ 内容治理",
-    perms: ["moderation.report", "moderation.sensitive", "moderation.danmaku"],
+    perms: ["moderation.report", "moderation.sensitive", "moderation.danmaku", "moderation.moments"],
   },
   { to: "/admin/audit", label: "📋 操作日志", perms: ["*"] },
   { to: "/admin/settings", label: "⚙️ 系统设置", perms: ["system.config", "system.features", "system.announce"] },

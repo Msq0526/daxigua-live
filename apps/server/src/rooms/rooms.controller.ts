@@ -19,6 +19,13 @@ import type { EarningsRange } from "../common/live-session-store";
 import { RoomsService } from "./rooms.service";
 import { ThumbnailService } from "./thumbnail.service";
 import { OnDemandPullService } from "./on-demand-pull.service";
+import { isUserSocialEnabled } from "../common/social";
+
+async function requireUserSocial(): Promise<void> {
+  if (!(await isUserSocialEnabled())) {
+    throw new BizException(ErrorCode.FORBIDDEN, "社交功能已关闭", 403);
+  }
+}
 
 @Controller("room")
 export class RoomsController {
@@ -290,31 +297,38 @@ export class RoomsController {
   }
 
   @Get("viewers")
-  viewers(@Query("roomId") roomId: string) {
-    return this.rooms.onlineViewers(roomId);
+  async viewers(@Query("roomId") roomId: string) {
+    const result = await this.rooms.onlineViewers(roomId);
+    if (await isUserSocialEnabled()) return result;
+    // 社交关闭：不暴露在线观众身份，只保留人数（心跳的 viewerCount 照常）
+    return { users: [], guestCount: result.guestCount };
   }
 
   @Post("follow")
   @UseGuards(AuthGuard)
-  follow(@Req() req: AuthedRequest, @Body() body: { targetUserId: string }) {
+  async follow(@Req() req: AuthedRequest, @Body() body: { targetUserId: string }) {
+    await requireUserSocial();
     return this.rooms.follow(req.user!.sub, body.targetUserId);
   }
 
   @Post("unfollow")
   @UseGuards(AuthGuard)
-  unfollow(@Req() req: AuthedRequest, @Body() body: { targetUserId: string }) {
+  async unfollow(@Req() req: AuthedRequest, @Body() body: { targetUserId: string }) {
+    await requireUserSocial();
     return this.rooms.unfollow(req.user!.sub, body.targetUserId);
   }
 
   @Get("follow-status")
   @UseGuards(OptionalAuthGuard)
-  followStatus(@Req() req: AuthedRequest, @Query("targetUserId") targetUserId: string) {
+  async followStatus(@Req() req: AuthedRequest, @Query("targetUserId") targetUserId: string) {
+    await requireUserSocial();
     return this.rooms.followStatus(req.user?.sub, targetUserId);
   }
 
   @Get("following")
   @UseGuards(AuthGuard)
-  following(@Req() req: AuthedRequest) {
+  async following(@Req() req: AuthedRequest) {
+    await requireUserSocial();
     return this.rooms.followingList(req.user!.sub);
   }
 

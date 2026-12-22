@@ -24,6 +24,7 @@ const Recordings = lazy(() => import("./pages/Recordings"));
 const DanmakuPopout = lazy(() => import("./pages/DanmakuPopout"));
 const Recharge = lazy(() => import("./pages/Recharge"));
 const UserProfile = lazy(() => import("./pages/UserProfile"));
+const Moments = lazy(() => import("./pages/Moments"));
 const Withdrawal = lazy(() => import("./pages/Withdrawal"));
 const ExternalSources = lazy(() => import("./pages/ExternalSources"));
 const Vod = lazy(() => import("./pages/Vod"));
@@ -147,6 +148,7 @@ function Shell() {
           <Route path="/room/:roomId/recordings" element={<Recordings />} />
           <Route path="/room/:roomId/danmaku-popout" element={<DanmakuPopout />} />
           <Route path="/user/:userId" element={<UserProfile />} />
+          <Route path="/moments" element={<Moments />} />
           <Route path="/recharge" element={<Recharge />} />
           <Route path="/withdrawal" element={<Withdrawal />} />
           <Route

@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { compileSensitiveWord, maskSensitive } from "@starlive/shared";
+import { useAuth } from "../../context/AuthContext";
 import { get, post } from "../../lib/api";
 import { auditActionLabel, formatAuditDetail } from "./audit-labels";
+import AdminMoments from "./AdminMoments";
+import { hasAdminPerm } from "./permission-labels";
 
 interface AuditEntry {
   action: string;
@@ -95,6 +98,8 @@ function previewOf(sample: string, words: string[], pending: string) {
 }
 
 export function AdminModeration() {
+  const { user, isSuperAdmin } = useAuth();
+  const canMoments = isSuperAdmin || hasAdminPerm(user?.permissions, "moderation.moments");
   const [words, setWords] = useState<string[]>([]);
   const [reports, setReports] = useState<Array<Record<string, string>>>([]);
   const [newWord, setNewWord] = useState("");
@@ -278,6 +283,7 @@ export function AdminModeration() {
           </table>
         </div>
       </div>
+      {canMoments && <AdminMoments />}
     </div>
   );
 }

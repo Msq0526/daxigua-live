@@ -13,6 +13,7 @@ import { LotteryModule } from "./lottery/lottery.module";
 import { PrivateCallModule } from "./private-call/private-call.module";
 import { MicModule } from "./mic/mic.module";
 import { MixModule } from "./mix/mix.module";
+import { MomentsModule } from "./moments/moments.module";
 import { ModerationModule } from "./moderation/moderation.module";
 import { PaymentModule } from "./payment/payment.module";
 import { RankModule } from "./rank/rank.module";
@@ -51,6 +52,7 @@ import { WalletModule } from "./wallet/wallet.module";
     ModerationModule,
     MicModule,
     MixModule,
+    MomentsModule,
     PrivateCallModule,
     VipModule,
     RankModule,

@@ -507,6 +507,15 @@ describe("AdminService 邀请码", () => {
     expect(audit.writeAdminAuditLog).not.toHaveBeenCalled();
   });
 
+  it("每个账号只能创建一个邀请码：已有自己创建的码时拒绝再建", async () => {
+    codes.set("PROMO2026", row("PROMO2026", { created_by: "u_admin" }));
+    await expect(svc().createInviteCode({ code: "SECOND" }, "u_admin")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: "每个账号只能创建一个邀请码",
+    });
+    expect(db.exec).not.toHaveBeenCalled();
+  });
+
   it("两个管理员同时建同一个码：数据库主键冲突也报「已存在」", async () => {
     db.exec.mockRejectedValueOnce(Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" }));
     await expect(svc().createInviteCode({ code: "PROMO2026" }, "u_admin")).rejects.toMatchObject({

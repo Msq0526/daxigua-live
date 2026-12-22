@@ -43,6 +43,7 @@ export default function ChatPanel({
   canModerate = false,
   onMute,
   mutedUntil = 0,
+  profileLinks = true,
 }: {
   messages: DanmakuMessage[];
   onSend: (content: string) => void;
@@ -53,6 +54,8 @@ export default function ChatPanel({
   onMute?: (m: DanmakuMessage) => void;
   /** 我被禁言到（ms 时间戳；Infinity = 永久；0 = 未禁言） */
   mutedUntil?: number;
+  /** 是否允许点昵称进公开主页（用户社交关闭时隐藏） */
+  profileLinks?: boolean;
 }) {
   const [text, setText] = useState("");
   const [showEmoji, setShowEmoji] = useState(false);
@@ -93,7 +96,7 @@ export default function ChatPanel({
           }
           return (
           <div className="chat-msg" key={m.id}>
-            {m.userId ? (
+            {m.userId && profileLinks ? (
               <Link className="nick" style={{ color: m.color }} to={`/user/${m.userId}`}>
                 {m.name}
               </Link>

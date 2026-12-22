@@ -23,6 +23,13 @@ export default function Register() {
   // 从邀请链接进来（/register?invite=码）时先填好
   const [inviteOn, setInviteOn] = useState(false);
   const [inviteCode, setInviteCode] = useState(() => search.get("invite")?.trim().slice(0, 32) ?? "");
+  // 从带邀请码的链接进来：邀请码自动填入且不可修改；不带邀请码进来时仍是选填可改
+  const [inviteLocked, setInviteLocked] = useState(() => !!search.get("invite")?.trim());
+  useEffect(() => {
+    const fromUrl = search.get("invite")?.trim().slice(0, 32) ?? "";
+    setInviteCode(fromUrl);
+    setInviteLocked(!!fromUrl);
+  }, [search]);
   const [countdown, setCountdown] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -200,16 +207,20 @@ export default function Register() {
           </div>
           {inviteOn && (
             <div className="field">
-              <label>邀请码（选填）</label>
+              <label>{inviteLocked ? "邀请码" : "邀请码（选填）"}</label>
               <input
                 className="input"
                 name="inviteCode"
                 autoComplete="off"
                 spellCheck={false}
                 maxLength={32}
-                placeholder="有邀请码就填，没有可以留空"
+                placeholder={inviteLocked ? undefined : "有邀请码就填，没有可以留空"}
                 value={inviteCode}
-                onChange={(e) => setInviteCode(e.target.value)}
+                readOnly={inviteLocked}
+                aria-readonly={inviteLocked}
+                onChange={(e) => {
+                  if (!inviteLocked) setInviteCode(e.target.value);
+                }}
                 data-testid="register-invite"
               />
             </div>
@@ -219,7 +230,10 @@ export default function Register() {
           </button>
           </form>
           <p className="small muted" style={{ marginTop: 16, textAlign: "center" }}>
-            已有账号？<Link to="/login">登录</Link>
+            已有账号？
+            <Link to={inviteCode.trim() ? `/login?invite=${encodeURIComponent(inviteCode.trim())}` : "/login"}>
+              登录
+            </Link>
           </p>
         </div>
         )}

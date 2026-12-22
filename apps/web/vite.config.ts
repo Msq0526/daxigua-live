@@ -45,6 +45,10 @@ export default defineConfig(({ mode }) => {
           target: env.HLS_PROXY_TARGET || "http://localhost:8888",
           changeOrigin: true,
         },
+        "/uploads-moments": {
+          target: apiTarget,
+          changeOrigin: true,
+        },
       },
     },
   };

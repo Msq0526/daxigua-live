@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Response } from "express";
 import { ErrorCode, Keys } from "@starlive/shared";
-import { invalidateAdminContext, resolveAdmin } from "../common/admin";
+import { adminHasAnyPerm, invalidateAdminContext, resolveAdmin } from "../common/admin";
 import { genId, writeAdminAuditLog } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
@@ -21,6 +21,7 @@ import {
   updateInviteCode as updateInviteCodeRow,
   type InviteCodeRecord,
 } from "../common/invite-store";
+import { resolveInviteLink } from "../common/invite-short";
 import { getPaymentOrder, getWithdrawal, orderDisplayNo } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
@@ -350,22 +351,30 @@ export class AdminService {
     });
   }
 
-  /** 邀请码列表 + 每个码的注册 / 充值 / 消费汇总（GET /api/admin/invites/codes） */
-  async listInviteCodes() {
-    const [codes, stats, uncoded] = await Promise.all([
+  /** 邀请码列表 + 注册 / 充值 / 消费汇总（GET /api/admin/invites/codes）；普通邀请码创建者只看自己创建的码 */
+  async listInviteCodes(opts?: { createdBy?: string }) {
+    const [allCodes, stats, uncoded] = await Promise.all([
       listInviteCodeRows(),
       inviteCodeStats(),
       countUsersWithoutInviteCode(),
     ]);
+    const codes = opts?.createdBy
+      ? allCodes.filter((c) => c.createdBy === opts.createdBy)
+      : allCodes;
     const byCode = new Map(stats.map((s) => [s.code, s]));
+    const creatorIds = [...new Set(codes.map((c) => c.createdBy).filter((x): x is string => !!x))];
+    const creators = creatorIds.length > 0 ? await getUsersByIds(creatorIds) : new Map();
     const num = (v: unknown) => Number(v ?? 0) || 0;
     return {
       /** 没填邀请码的账号数 */
       uncoded,
       items: codes.map((c) => {
         const s = byCode.get(c.code);
+        const u = c.createdBy ? creators.get(c.createdBy) : undefined;
         return {
           ...c,
+          creatorName: u?.name ?? u?.username ?? "",
+          creatorUsername: u?.username ?? "",
           users: num(s?.users),
           payers: num(s?.payers),
           paidFen: num(s?.paid_fen),
@@ -392,13 +401,20 @@ export class AdminService {
     if (await getInviteCode(code)) {
       throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
     }
+    // 单个账号只能有一个邀请码（与创建者永久绑定）
+    if ((await listInviteCodeRows()).some((c) => c.createdBy === adminId)) {
+      throw new BizException(ErrorCode.CONFLICT, "每个账号只能创建一个邀请码", 409);
+    }
     let created: InviteCodeRecord;
     try {
       created = await insertInviteCode({ code, remark, createdBy: adminId });
     } catch (e) {
-      // 两个管理员同时建同一个码：数据库主键兜底
+      // 并发建同一个码 / 同一账号并发建两个码：数据库约束兜底
       if ((e as { code?: string }).code === "ER_DUP_ENTRY") {
         throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
+      }
+      if ((e as Error).message === "INVITE_CREATOR_HAS_CODE") {
+        throw new BizException(ErrorCode.CONFLICT, "每个账号只能创建一个邀请码", 409);
       }
       throw e;
     }
@@ -417,6 +433,10 @@ export class AdminService {
     if (!existing) {
       throw new BizException(ErrorCode.NOT_FOUND, "邀请码不存在");
     }
+    // 只有能看全部邀请码的管理员（users.read 或超管）才能改别人的码；普通邀请码创建者只能管自己的
+    if (!(await adminHasAnyPerm(adminId, ["users.read"])) && existing.createdBy !== adminId) {
+      throw new BizException(ErrorCode.FORBIDDEN, "只能管理自己创建的邀请码", 403);
+    }
     const next: { remark?: string; disabled?: boolean } = {};
     if (patch.remark !== undefined) {
       next.remark = typeof patch.remark === "string" ? patch.remark.trim().slice(0, 200) : "";
@@ -431,9 +451,35 @@ export class AdminService {
   }
 
   /** 账号明细（GET /api/admin/invites/users）：某个邀请码注册的账号，不传 = 全部账号 */
-  async listInviteUsers(code?: string) {
+  async listInviteUsers(code?: string, opts?: { createdBy?: string }) {
     const normalized = normalizeInviteCode(code);
+    if (opts?.createdBy) {
+      const own = (await listInviteCodeRows()).filter((c) => c.createdBy === opts.createdBy);
+      const ownCodes = new Set(own.map((c) => c.code));
+      if (normalized) {
+        return ownCodes.has(normalized) ? listInviteUsers(normalized) : [];
+      }
+      const all = await listInviteUsers();
+      return all.filter((u) => !!u.inviteCode && ownCodes.has(u.inviteCode));
+    }
     return listInviteUsers(normalized || undefined);
+  }
+
+  /** 邀请码推广链接：优先跳跳猫短链，失败回落长链 */
+  async invitePromoLink(
+    codeRaw: string,
+    baseUrl: string,
+    opts: { adminId: string; canReadAll: boolean; refresh?: boolean },
+  ): Promise<{ code: string; url: string; kind: "short" | "long"; reason?: string; longUrl: string }> {
+    const code = normalizeInviteCode(codeRaw);
+    const existing = await getInviteCode(code);
+    if (!existing) throw new BizException(ErrorCode.NOT_FOUND, "邀请码不存在", 404);
+    if (!opts.canReadAll && existing.createdBy !== opts.adminId) {
+      throw new BizException(ErrorCode.FORBIDDEN, "只能管理自己创建的邀请码", 403);
+    }
+    const longUrl = `${baseUrl.replace(/\/+$/, "")}/register?invite=${encodeURIComponent(code)}`;
+    const r = await resolveInviteLink(code, longUrl, { refresh: opts.refresh });
+    return { code, longUrl, ...r };
   }
 
   /**

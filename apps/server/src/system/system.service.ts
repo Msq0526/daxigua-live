@@ -17,6 +17,7 @@ const DEFAULT_FEATURES: SystemFeatures = {
   publicListEnabled: true,
   // 影视库默认不对用户开放（用户拍板「整个先下掉」）：后台「功能开关 → 影视库」打开后才显示
   vodEnabled: false,
+  userSocialEnabled: false,
 };
 
 function toBool(v: string | undefined, def: boolean): boolean {
@@ -42,6 +43,7 @@ export class SystemService {
       lotteryEnabled: toBool(raw.lotteryEnabled, DEFAULT_FEATURES.lotteryEnabled),
       publicListEnabled: toBool(raw.publicListEnabled, DEFAULT_FEATURES.publicListEnabled),
       vodEnabled: toBool(raw.vodEnabled, DEFAULT_FEATURES.vodEnabled),
+      userSocialEnabled: toBool(raw.userSocialEnabled, DEFAULT_FEATURES.userSocialEnabled),
       maintenanceMessage: raw.maintenanceMessage ?? "",
     };
   }

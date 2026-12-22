@@ -88,6 +88,7 @@ export default function TopBar() {
         </Link>
         <nav className="nav-links">
           <NavLink to="/live-list">直播广场</NavLink>
+          {user && <NavLink to="/moments">🍉 瓜友圈</NavLink>}
           {vodEnabled && <NavLink to="/vod">影视</NavLink>}
           {/* 下载 App：公开入口，未登录游客同样可见 */}
           <NavLink to="/app">下载 App</NavLink>

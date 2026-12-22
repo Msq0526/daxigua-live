@@ -21,6 +21,7 @@ import {
 import { adminHasAnyPerm } from "../common/admin";
 import { BizException } from "../common/errors";
 import { buildJumpSsoUrl, createJumpSsoToken } from "../common/jump-sso";
+import { siteBaseForRequest } from "../common/site-base";
 import { config } from "../config/config";
 import { ErrorCode } from "@starlive/shared";
 import { AdminService } from "./admin.service";
@@ -204,18 +205,20 @@ export class AdminController {
     return this.admin.adminBalanceAdjust(body.userId, Number(body.delta), body.reason ?? "", req.user!.sub);
   }
 
-  /** 邀请码列表 + 每个码的汇总（后台「邀请统计」上半张表） */
+  /** 邀请码列表 + 每个码的汇总（后台「邀请统计」上半张表）；只有 users.invite 的账号只看自己创建的码 */
   @Get("invites/codes")
-  @AdminPerm("users.read")
-  inviteCodes() {
-    return this.admin.listInviteCodes();
+  @AdminPermAny("users.read", "users.invite")
+  async inviteCodes(@Req() req: AuthedRequest) {
+    const canReadAll = await adminHasAnyPerm(req.user!.sub, ["users.read"]);
+    return this.admin.listInviteCodes(canReadAll ? undefined : { createdBy: req.user!.sub });
   }
 
   /** 账号明细（下半张表）：某个邀请码注册的账号，不传 code = 全部账号 */
   @Get("invites/users")
-  @AdminPerm("users.read")
-  inviteUsers(@Query("code") code?: string) {
-    return this.admin.listInviteUsers(code);
+  @AdminPermAny("users.read", "users.invite")
+  async inviteUsers(@Req() req: AuthedRequest, @Query("code") code?: string) {
+    const canReadAll = await adminHasAnyPerm(req.user!.sub, ["users.read"]);
+    return this.admin.listInviteUsers(code, canReadAll ? undefined : { createdBy: req.user!.sub });
   }
 
   @Post("invite-create")
@@ -234,6 +237,22 @@ export class AdminController {
     @Body() body: { code?: string; remark?: string; disabled?: boolean },
   ) {
     return this.admin.updateInviteCode(body?.code ?? "", body ?? {}, req.user!.sub);
+  }
+
+  /** 邀请码推广链接（优先跳跳猫短链，失败自动回落长链） */
+  @Post("invite-link")
+  @AdminPermAny("users.read", "users.invite")
+  async inviteLink(
+    @Req() req: AuthedRequest,
+    @Body() body: { code?: string; refresh?: boolean },
+  ) {
+    const canReadAll = await adminHasAnyPerm(req.user!.sub, ["users.read"]);
+    const base = await siteBaseForRequest(req);
+    return this.admin.invitePromoLink(body?.code ?? "", base, {
+      adminId: req.user!.sub,
+      canReadAll,
+      refresh: body?.refresh === true,
+    });
   }
 
   @Get("rooms")

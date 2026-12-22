@@ -69,6 +69,11 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   sensitive_word_remove: "移除敏感词",
   report_resolve: "举报处理通过",
   report_dismiss: "举报驳回",
+  moments_post_review: "瓜友圈动态审核",
+  moments_comment_review: "瓜友圈评论审核",
+  moments_post_delete: "删除瓜友圈动态",
+  moments_comment_delete: "删除瓜友圈评论",
+  moments_report_process: "处理瓜友圈举报",
 
   // 收款码
   qr_upload: "更换收款码",

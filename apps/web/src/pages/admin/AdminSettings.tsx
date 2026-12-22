@@ -13,6 +13,7 @@ interface Features {
   lotteryEnabled: boolean;
   publicListEnabled: boolean;
   vodEnabled?: boolean;
+  userSocialEnabled?: boolean;
 }
 
 const PAY_PROVIDERS = [
@@ -949,6 +950,7 @@ export default function AdminSettings() {
                 ["lotteryEnabled", "抽奖"],
                 ["publicListEnabled", "直播广场"],
                 ["vodEnabled", "影视库（对用户开放）"],
+                ["userSocialEnabled", "用户社交（关注 / 公开主页 / 在线观众）"],
               ] as const
             ).map(([key, label]) => (
               <label className="flex between" key={key} style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
@@ -1062,6 +1064,45 @@ export default function AdminSettings() {
               />
             </div>
           ))}
+          <h4 style={{ margin: "16px 0 8px", fontSize: 14 }}>邀请码推广短链（跳跳猫）</h4>
+          <div className="grid grid-3">
+            <div className="field">
+              <label>短链接口地址</label>
+              <input
+                className="input"
+                value={config.invite_short_api_base ?? ""}
+                placeholder="http://jump:3000（同 compose 内的跳跳猫服务；留空读 .env）"
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, invite_short_api_base: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>API 密钥（跳跳猫后台「API 与 MCP」创建，需勾选 urls:write 和 urls:read）</label>
+              <input
+                className="input"
+                type="password"
+                value={config.invite_short_api_key ?? ""}
+                placeholder="留空读 .env 的 INVITE_SHORT_API_KEY"
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) => setConfig({ ...config, invite_short_api_key: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label>入口域名（需已在跳跳猫域名池里）</label>
+              <input
+                className="input"
+                value={config.invite_short_entry_domain ?? ""}
+                placeholder="入口池里带前缀的完整主机，如 go.dxgvip1.lol"
+                spellCheck={false}
+                onChange={(e) => setConfig({ ...config, invite_short_entry_domain: e.target.value })}
+              />
+            </div>
+          </div>
+          <p className="muted small" style={{ margin: "0 0 10px" }}>
+            配置后，邀请码的复制链接 / 二维码会优先由跳跳猫生成短链；未配置、接口失败或短链失效时自动改用长链
+            /register?invite=码。也可在 .env 设 INVITE_SHORT_API_BASE / INVITE_SHORT_API_KEY / INVITE_SHORT_ENTRY_DOMAIN。
+          </p>
           <h4 style={{ margin: "16px 0 8px", fontSize: 14 }}>OAuth 第三方登录</h4>
           <div className="grid grid-3">
             {OAUTH_FIELDS.map((f) => (

@@ -59,6 +59,7 @@ export default function Profile() {
   const [balance, setBalance] = useState<Balance | null>(null);
   const [txs, setTxs] = useState<Tx[]>([]);
   const [followings, setFollowings] = useState<FollowingItem[]>([]);
+  const [socialEnabled, setSocialEnabled] = useState(false);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [oauth, setOauth] = useState<{ enabled: boolean; name: string } | null>(null);
@@ -69,6 +70,16 @@ export default function Profile() {
 
   const loadFollowings = () =>
     get<FollowingItem[]>("/room/following").then(setFollowings).catch(() => undefined);
+
+  useEffect(() => {
+    get<{ userSocialEnabled?: boolean }>("/system/features")
+      .then((f) => {
+        const on = !!f.userSocialEnabled;
+        setSocialEnabled(on);
+        if (on) void loadFollowings();
+      })
+      .catch(() => undefined);
+  }, []);
 
   const loadBind = () =>
     get<{ bound: boolean; boundName: string }>("/auth/oauth-bind-status")
@@ -87,7 +98,6 @@ export default function Profile() {
     get<Tx[]>("/balance/transactions?limit=20").then(setTxs).catch(() => undefined);
     get<{ enabled: boolean; name: string }>("/auth/oauth-status").then(setOauth).catch(() => undefined);
     get<VipStatus>("/vip/status").then(setVip).catch(() => undefined);
-    void loadFollowings();
     void loadBind();
   }, []);
 
@@ -329,7 +339,8 @@ export default function Profile() {
         </div>
       </div>
 
-      {/* 我的关注 */}
+      {/* 我的关注（用户社交关闭时不显示） */}
+      {socialEnabled && (
       <div className="card" style={{ marginTop: 16 }}>
         <h3 style={{ fontSize: 16 }}>❤️ 我的关注</h3>
         {followings.length === 0 ? (
@@ -356,6 +367,7 @@ export default function Profile() {
           ))
         )}
       </div>
+      )}
 
       {/* 钱包 */}
       <div className="card" style={{ marginTop: 16 }}>

@@ -11,7 +11,6 @@ import {
   inviteUsersCsv,
   netSpend,
   randomInviteCode,
-  registerLinkOf,
   sortInviteUsers,
   SPEND_FILTERS,
   SPEND_LABELS,
@@ -164,6 +163,97 @@ function EditCodeModal({
   );
 }
 
+interface InviteLinkResp {
+  code: string;
+  url: string;
+  kind: "short" | "long";
+  reason?: string;
+  longUrl: string;
+}
+
+function InviteShareModal({
+  share,
+  busy,
+  onClose,
+  onRefresh,
+}: {
+  share: InviteLinkResp & { row: InviteCodeRow };
+  busy: boolean;
+  onClose: () => void;
+  onRefresh: () => void;
+}) {
+  const [qr, setQr] = useState("");
+  useEffect(() => {
+    let alive = true;
+    setQr("");
+    import("qrcode")
+      .then((Q) =>
+        Q.toDataURL(share.url, { width: 240, margin: 1, errorCorrectionLevel: "M" }),
+      )
+      .then((d) => {
+        if (alive) setQr(d);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [share.url]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(share.url);
+    } catch {
+      window.prompt("复制下面的推广链接", share.url);
+    }
+  };
+  return (
+    <Modal title={`分享邀请码 · ${share.row.code}`} onClose={onClose} width={460}>
+      <div style={{ textAlign: "center", marginBottom: 12 }}>
+        {share.kind === "short" ? (
+          <span className="badge badge-ok">跳跳猫短链</span>
+        ) : (
+          <span className="badge">长链</span>
+        )}
+        {share.kind === "long" && share.reason && (
+          <p className="muted small" style={{ margin: "8px 0 0" }}>
+            短链暂不可用（{share.reason}），已改用长链
+          </p>
+        )}
+      </div>
+      <div style={{ textAlign: "center", margin: "12px 0" }}>
+        {qr ? (
+          <img
+            src={qr}
+            alt="邀请二维码"
+            style={{ width: 220, height: 220, background: "#fff", padding: 8, borderRadius: 8 }}
+          />
+        ) : (
+          <div style={{ width: 220, height: 220, margin: "0 auto" }} className="empty">
+            生成二维码…
+          </div>
+        )}
+      </div>
+      <div className="field">
+        <label>推广链接</label>
+        <input
+          className="input"
+          value={share.url}
+          readOnly
+          onFocus={(e) => e.currentTarget.select()}
+          data-testid="invite-share-url"
+        />
+      </div>
+      <div className="flex">
+        <button className="btn btn-primary" style={{ flex: 1 }} onClick={copy}>
+          复制链接
+        </button>
+        <button className="btn" disabled={busy} onClick={onRefresh}>
+          {busy ? "刷新中…" : "刷新短链"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 /** 展开行：这个账号的钱花在哪、ID 和邮箱 */
 function UserBreakdown({ u }: { u: InviteUserRow }) {
   const spent = SPEND_LABELS.filter(([key]) => (u.spendByType[key] ?? 0) > 0);
@@ -239,6 +329,8 @@ export default function AdminInvites() {
   const [notice, setNotice] = useState("");
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<InviteCodeRow | null>(null);
+  const [share, setShare] = useState<(InviteLinkResp & { row: InviteCodeRow }) | null>(null);
+  const [shareBusy, setShareBusy] = useState("");
 
   const loadCodes = () =>
     get<{ uncoded: number; items: InviteCodeRow[] }>("/admin/invites/codes")
@@ -271,14 +363,46 @@ export default function AdminInvites() {
     setError("");
   };
 
-  const copyLink = async (code: string) => {
-    const link = registerLinkOf(code, window.location.origin);
+  const fetchInviteLink = async (code: string, refresh = false) => {
+    return post<InviteLinkResp>("/admin/invite-link", { code, refresh });
+  };
+
+  const copyLink = async (c: InviteCodeRow) => {
+    setShareBusy(c.code);
+    setNotice("");
+    setError("");
     try {
-      await navigator.clipboard.writeText(link);
-      show(`已复制注册链接：${link}`);
-    } catch {
-      // 非安全上下文（http）没有剪贴板接口：弹出来让管理员自己复制
-      window.prompt("复制下面的注册链接", link);
+      const r = await fetchInviteLink(c.code);
+      try {
+        await navigator.clipboard.writeText(r.url);
+        show(
+          r.kind === "short"
+            ? `已复制短链：${r.url}`
+            : `短链暂不可用，已复制长链：${r.url}`,
+        );
+      } catch {
+        // 非安全上下文（http）没有剪贴板接口：弹出来让管理员自己复制
+        window.prompt("复制下面的注册链接", r.url);
+      }
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setShareBusy("");
+    }
+  };
+
+  const openShare = async (c: InviteCodeRow, refresh = false) => {
+    setShareBusy(c.code);
+    setNotice("");
+    setError("");
+    try {
+      const r = await fetchInviteLink(c.code, refresh);
+      setShare({ ...r, row: c });
+    } catch (e) {
+      setShare(null);
+      setError(messageOf(e));
+    } finally {
+      setShareBusy("");
     }
   };
 
@@ -379,6 +503,7 @@ export default function AdminInvites() {
               <tr>
                 <th>邀请码</th>
                 <th>备注</th>
+                <th>创建人</th>
                 <th>状态</th>
                 <th>注册人数</th>
                 <th>充值人数</th>
@@ -391,7 +516,7 @@ export default function AdminInvites() {
             <tbody>
               {codesShown.length === 0 && (
                 <tr>
-                  <td className="table-empty" colSpan={canManage ? 9 : 8}>
+                  <td className="table-empty" colSpan={canManage ? 10 : 9}>
                     {codes.length === 0
                       ? canManage
                         ? "还没有邀请码，点右上角「新建邀请码」"
@@ -415,6 +540,18 @@ export default function AdminInvites() {
                   </td>
                   <td className="muted">{c.remark || "—"}</td>
                   <td>
+                    {c.creatorName || c.creatorUsername ? (
+                      <div>
+                        {c.creatorName || c.creatorUsername}
+                        {c.creatorUsername && c.creatorUsername !== c.creatorName && (
+                          <div className="muted small">@{c.creatorUsername}</div>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                  <td>
                     {c.disabled ? (
                       <span className="badge badge-danger">已停用</span>
                     ) : (
@@ -429,8 +566,20 @@ export default function AdminInvites() {
                   {canManage && (
                     <td>
                       <div className="flex">
-                        <button className="btn btn-sm" onClick={() => copyLink(c.code)} data-testid={`invite-link-${c.code}`}>
+                        <button
+                          className="btn btn-sm"
+                          disabled={shareBusy === c.code}
+                          onClick={() => copyLink(c)}
+                          data-testid={`invite-link-${c.code}`}
+                        >
                           复制链接
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => openShare(c)}
+                          data-testid={`invite-qr-${c.code}`}
+                        >
+                          二维码
                         </button>
                         <button className="btn btn-sm" onClick={() => setEditing(c)} data-testid={`invite-edit-${c.code}`}>
                           编辑
@@ -588,6 +737,14 @@ export default function AdminInvites() {
         <Pagination page={Math.min(page, pageCount)} pageCount={pageCount} total={filtered.length} onChange={setPage} />
       </div>
 
+      {share && (
+        <InviteShareModal
+          share={share}
+          busy={shareBusy === share.row.code}
+          onClose={() => setShare(null)}
+          onRefresh={() => void openShare(share.row, true)}
+        />
+      )}
       {creating && (
         <CreateCodeModal
           onClose={() => setCreating(false)}

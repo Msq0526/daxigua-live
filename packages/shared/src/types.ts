@@ -204,6 +204,8 @@ export interface SystemFeatures {
   publicListEnabled: boolean;
   /** 影视库对不对用户开放（默认关）：关着时客户端不显示影视页，公开的 /vod/* 接口一律 403；后台上传和管理不受影响 */
   vodEnabled: boolean;
+  /** 用户社交总开关（默认关）：关注、公开主页、在线观众头像；关着时弹幕昵称对普通观众打码（房主/管理员除外） */
+  userSocialEnabled: boolean;
 }
 
 /** StreamProvider 抽象 */

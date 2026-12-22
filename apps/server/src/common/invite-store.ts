@@ -18,6 +18,9 @@ export interface InviteCodeRecord {
   disabled: boolean;
   createdAt: number;
   updatedAt: number;
+  /** 跳跳猫推广短链（没生成/已失效为 null） */
+  shortUrl: string | null;
+  shortUrlId: string | null;
 }
 
 /** 把填进来的邀请码规范化：去首尾空格、转大写；不是字符串返回 "" */
@@ -32,9 +35,11 @@ interface CodeRow {
   disabled: number | string;
   created_at: string | number;
   updated_at: string | number;
+  short_url?: string | null;
+  short_url_id?: string | null;
 }
 
-const CODE_COLS = "code, remark, created_by, disabled, created_at, updated_at";
+const CODE_COLS = "code, remark, created_by, disabled, created_at, updated_at, short_url, short_url_id";
 
 function toRecord(r: CodeRow): InviteCodeRecord {
   return {
@@ -44,6 +49,8 @@ function toRecord(r: CodeRow): InviteCodeRecord {
     disabled: Number(r.disabled) === 1,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    shortUrl: r.short_url ?? null,
+    shortUrlId: r.short_url_id ?? null,
   };
 }
 
@@ -64,12 +71,44 @@ export async function createInviteCode(input: {
   createdBy: string;
 }): Promise<InviteCodeRecord> {
   const now = Date.now();
-  await exec(
+  // 单个账号只能有一个邀请码：用 INSERT ... SELECT ... WHERE NOT EXISTS 原子兜底，避免并发建出两个
+  const r = await exec(
     `INSERT INTO invite_codes (code, remark, created_by, disabled, created_at, updated_at)
-     VALUES (?, ?, ?, 0, ?, ?)`,
-    [input.code, input.remark, input.createdBy, now, now],
+     SELECT ?, ?, ?, 0, ?, ? FROM DUAL
+     WHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE created_by = ?)`,
+    [input.code, input.remark, input.createdBy, now, now, input.createdBy],
   );
-  return { code: input.code, remark: input.remark, createdBy: input.createdBy, disabled: false, createdAt: now, updatedAt: now };
+  if (Number(r.affectedRows) === 0) {
+    throw new Error("INVITE_CREATOR_HAS_CODE");
+  }
+  return {
+    code: input.code,
+    remark: input.remark,
+    createdBy: input.createdBy,
+    disabled: false,
+    createdAt: now,
+    updatedAt: now,
+    shortUrl: null,
+    shortUrlId: null,
+  };
+}
+
+export async function setInviteShortUrl(
+  code: string,
+  shortUrl: string,
+  shortUrlId: string,
+): Promise<void> {
+  await exec(
+    "UPDATE invite_codes SET short_url = ?, short_url_id = ?, updated_at = ? WHERE code = ?",
+    [shortUrl, shortUrlId || null, Date.now(), code],
+  );
+}
+
+export async function clearInviteShortUrl(code: string): Promise<void> {
+  await exec(
+    "UPDATE invite_codes SET short_url = NULL, short_url_id = NULL, updated_at = ? WHERE code = ?",
+    [Date.now(), code],
+  );
 }
 
 /** 改备注 / 停用或启用；返回是否改到了 */

@@ -32,6 +32,10 @@ const DEFAULT_CONFIG: Record<string, string> = {
   favorite_domains: "",
   // 域名导航页：无操作多少秒后自动进首用域名；0 = 不自动跳转
   nav_redirect_seconds: "60",
+  // 邀请码推广短链（跳跳猫 /api/v1/urls）：留空时从 .env 的 INVITE_SHORT_API_* 读取；没配置或调用失败自动回落长链
+  invite_short_api_base: "",
+  invite_short_api_key: "",
+  invite_short_entry_domain: "",
   // 后台上传的视频：单个文件大小上限（MB）
   vod_upload_max_mb: "5120",
   // 上传的视频不是通用格式时怎么办：auto = 后台自动转成 MP4（H.264）；off = 不转换，直接判为失败并提示换格式

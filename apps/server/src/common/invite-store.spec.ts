@@ -75,6 +75,8 @@ describe("邀请码增改查", () => {
       disabled: true,
       createdAt: 1700000000000,
       updatedAt: 1700000000001,
+      shortUrl: null,
+      shortUrlId: null,
     });
 
     db.q1.mockClear();

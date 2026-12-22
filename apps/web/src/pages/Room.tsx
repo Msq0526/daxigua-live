@@ -103,6 +103,7 @@ export default function Room() {
   const [rewards, setRewards] = useState<RewardRecord[]>([]);
   const [shared, setShared] = useState(false);
   const [follow, setFollow] = useState<{ followers: number; following: boolean } | null>(null);
+  const [socialEnabled, setSocialEnabled] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState<
     { id: string; name: string; avatarUrl?: string }[]
   >([]);
@@ -399,15 +400,25 @@ export default function Room() {
       .catch(() => undefined);
   }, [roomId]);
 
-  // 关注状态（依赖房主 ID，房间加载后触发）
+  // 用户社交开关（默认关）：关了不显示关注、主播主页入口、在线观众头像
   useEffect(() => {
-    if (!room?.ownerId) return;
+    get<{ userSocialEnabled?: boolean }>("/system/features")
+      .then((f) => setSocialEnabled(!!f.userSocialEnabled))
+      .catch(() => undefined);
+  }, []);
+
+  // 关注状态（依赖房主 ID 和社交开关，房间加载后触发）
+  useEffect(() => {
+    if (!room?.ownerId || !socialEnabled) {
+      setFollow(null);
+      return;
+    }
     get<{ followers: number; following: boolean }>(
       `/room/follow-status?targetUserId=${room.ownerId}`,
     )
       .then(setFollow)
       .catch(() => undefined);
-  }, [room?.ownerId]);
+  }, [room?.ownerId, socialEnabled]);
 
   const toggleFollow = async () => {
     if (!room) return;
@@ -1237,7 +1248,7 @@ export default function Room() {
             {!room.isPaid && vipCfg?.freeTrialSeconds != null && (
               <span className="muted small">· 全站免费试看 {vipCfg.freeTrialSeconds} 秒</span>
             )}
-            {onlineUsers.length > 0 && (
+            {socialEnabled && onlineUsers.length > 0 && (
               <span className="avatar-stack">
                 {onlineUsers.slice(0, 6).map((u) => (
                   <span className="avatar" key={u.id} title={u.name}>
@@ -1254,10 +1265,12 @@ export default function Room() {
           </span>
         </div>
         <div className="flex room-head-actions">
-          <Link className="btn btn-sm btn-ghost" to={`/user/${room.ownerId}`} title="主播主页">
-            👤 主播
-          </Link>
-          {!isOwner && follow && (
+          {socialEnabled && (
+            <Link className="btn btn-sm btn-ghost" to={`/user/${room.ownerId}`} title="主播主页">
+              👤 主播
+            </Link>
+          )}
+          {socialEnabled && !isOwner && follow && (
             <button
               className={`btn btn-sm ${follow.following ? "" : "btn-primary"}`}
               onClick={toggleFollow}
@@ -1391,6 +1404,7 @@ export default function Room() {
               setMuteTarget(m);
             }}
             mutedUntil={mutedUntil}
+            profileLinks={socialEnabled}
           />
         </div>
       </div>

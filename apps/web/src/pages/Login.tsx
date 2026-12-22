@@ -94,7 +94,7 @@ export default function Login() {
             </>
           )}
           <p className="small muted" style={{ marginTop: 16, textAlign: "center" }}>
-            还没有账号？<Link to="/register">立即注册</Link>
+            还没有账号？<Link to={{ pathname: "/register", search: window.location.search }}>立即注册</Link>
           </p>
         </div>
       </div>
