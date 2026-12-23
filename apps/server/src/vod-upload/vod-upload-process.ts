@@ -194,12 +194,20 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
       await this.finalize(id, row, produced.finalPath, produced.transcoded);
       this.log(`${id} 处理完成：${row.title}`);
     } catch (e) {
-      // 清掉半成品；已取消（被删除）的不再写库
-      for (const ext of [".mp4", ".webm"] as const) {
-        await fs.promises.rm(F.tmpPathOf(F.outputPath(id, ext)), { force: true }).catch(() => undefined);
+      const msg = errMsg(e).slice(0, 255);
+      // 兜底查重拒绝 / 哈希不一致：这次传上来的分片、合并文件、临时成品全部删掉（只保留失败提示），
+      // 绝不能去删已有的那条已入库视频文件。
+      const rejectDuplicate =
+        msg.includes("该视频已经上传过") || msg.includes("文件校验失败");
+      if (rejectDuplicate) {
+        await F.removeUploadFiles(id).catch(() => undefined);
+      } else {
+        // 其它失败清掉半成品；已取消（被删除）的不再写库
+        for (const ext of [".mp4", ".webm"] as const) {
+          await fs.promises.rm(F.tmpPathOf(F.outputPath(id, ext)), { force: true }).catch(() => undefined);
+        }
       }
       if (this.cancelled(id)) return;
-      const msg = errMsg(e).slice(0, 255);
       await updateUploadFields(id, { status: "failed", error: msg }).catch(() => undefined);
       this.log(`${id} 处理失败：${msg}`);
     } finally {

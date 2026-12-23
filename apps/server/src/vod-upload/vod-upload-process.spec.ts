@@ -475,6 +475,9 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { ti
     expect(row.status).toBe("failed");
     expect(String(row.error)).toContain("校验失败");
     expect(mockedCreate).not.toHaveBeenCalled();
+    // 校验失败的这次上传文件已被清掉（不留占磁盘的残片）
+    expect(fs.existsSync(F.partDir(id))).toBe(false);
+    expect(fs.existsSync(F.fileDir(id))).toBe(false);
   });
 
   it("兜底查重：处理时发现另一个活跃 / 已入库的视频同哈希 → 失败提示已经上传过", async () => {
@@ -486,6 +489,10 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { ti
     expect(row.status).toBe("failed");
     expect(String(row.error)).toContain("已经上传过");
     expect(mockedCreate).not.toHaveBeenCalled();
+    // 只删除这次重复上传的文件；已有的那条视频记录和文件不受影响
+    expect(fs.existsSync(F.partDir(id))).toBe(false);
+    expect(fs.existsSync(F.fileDir(id))).toBe(false);
+    expect(db.rows.get("vu_existing0000000001")?.status).toBe("ready");
   });
 
   // 这一条要跑三轮处理（拒绝转码 → 重新封装 → 真转码），真实 ffmpeg 要起五六次：机器忙的时候 5 秒不够，单独放宽
