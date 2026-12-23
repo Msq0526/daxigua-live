@@ -96,6 +96,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "vod.upload_delete_batch": "批量删除视频库视频",
   "vod.upload_reprocess": "重试处理视频库视频",
   "vod.upload_dedup_cleanup": "清理重复视频",
+  "vod.local_import": "从服务器导入视频",
 };
 
 /** 动态模板动作兜底（user_* / withdrawal_* / report_*） */

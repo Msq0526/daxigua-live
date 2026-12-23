@@ -12,8 +12,22 @@ import { getAppBaseUrl } from "../common/runtime-config";
 import { listContentTagsBatch } from "../tags/tag-store";
 import { deleteVodSource, getVodSource, updateVodSource } from "../vod/vod-store";
 import * as F from "./vod-upload-files";
+import * as Local from "./vod-upload-local";
 import { VodUploadProcessor } from "./vod-upload-process";
-import { getUpload, getUploadByVodId, updateUploadFields, type UploadStatus } from "./vod-upload-store";
+import {
+  getUpload,
+  getUploadByVodId,
+  updateUploadFields,
+  type UploadStatus,
+  type VodUploadRow,
+} from "./vod-upload-store";
+import {
+  listUploadEvents,
+  recordUploadEvent,
+  type UploadActorContext,
+  type UploadAuditItem,
+  type UploadAuditQuery,
+} from "./vod-upload-audit";
 import * as U from "./vod-upload.util";
 
 /**
@@ -62,11 +76,66 @@ export interface VodUploadItem {
   /** 上传 / 转码进度 0-100；不适用为 null */
   progress: number | null;
   createdAt: number;
+  updatedAt: number;
+  uploadedBy: string | null;
+  uploaderName: string;
+  uploaderUsername: string;
+  sourceType: "web" | "local_import";
+  sourcePath: string | null;
+  sha256: string | null;
+  ext: string;
+  mime: string | null;
+  vcodec: string | null;
+  acodec: string | null;
+}
+
+export interface LocalImportInput {
+  paths?: string[];
+  category?: string;
+  tagIds?: string[];
+  deleteSource?: boolean;
+}
+
+export interface LocalImportResult {
+  queued: Array<{ id: string; path: string; fileName: string }>;
+  skipped: Array<{ path: string; reason: string }>;
 }
 
 const STATUSES = new Set<UploadStatus>(["uploading", "merging", "processing", "ready", "failed"]);
+/** 本地路径导入一次最多排队多少个视频 */
+const MAX_LOCAL_IMPORT_FILES = 200;
 /** 最多绑定的标签数（tag_ids 列是 VARCHAR(512)） */
 const MAX_TAGS = 20;
+
+/** 删除 / 放弃 / 修改事件里保存的视频快照（不含磁盘绝对路径） */
+function snapshotOf(row: VodUploadRow): Record<string, unknown> {
+  return {
+    title: row.title,
+    fileName: row.fileName,
+    category: row.category,
+    sort: row.sort,
+    tagIds: row.tagIds,
+    size: row.size,
+    fileSize: row.fileSize,
+    status: row.status,
+    durationMs: row.durationMs,
+    width: row.width,
+    height: row.height,
+    transcoded: row.transcoded,
+    sourceType: row.sourceType,
+    sourcePath: row.sourcePath,
+    deleteSource: row.deleteSource,
+    uploadedBy: row.uploadedBy,
+    vodId: row.vodId,
+    sha256: row.sha256,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
 
 function cleanTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -112,6 +181,7 @@ export class VodUploadService {
   async init(
     input: InitUploadInput,
     adminId: string,
+    ip?: string | null,
   ): Promise<{ id: string; chunkSize: number; received: number[]; resumed: boolean }> {
     const fileName = U.baseNameOf(input?.fileName ?? "");
     const ext = U.extOf(fileName);
@@ -196,15 +266,18 @@ export class VodUploadService {
 
     const id = genId("vu_");
     const now = Date.now();
+    const title = (String(input?.title ?? "").trim().slice(0, 128) || U.titleOf(fileName)).slice(0, 128);
+    const category = String(input?.category ?? "").trim().slice(0, 32) || "电影";
+    const tagIds = cleanTags(input?.tagIds);
     await exec(
       `INSERT INTO vod_uploads (id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, sha256, status, uploaded_by, created_at, updated_at)
        VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)`,
       [
         id,
         fileName,
-        (String(input?.title ?? "").trim().slice(0, 128) || U.titleOf(fileName)).slice(0, 128),
-        (String(input?.category ?? "").trim().slice(0, 32) || "电影"),
-        cleanTags(input?.tagIds).join(","),
+        title,
+        category,
+        tagIds.join(","),
         ext,
         String(input?.mime ?? "").slice(0, 64) || null,
         size,
@@ -216,6 +289,15 @@ export class VodUploadService {
       ],
     );
     await fs.promises.mkdir(F.partDir(id), { recursive: true });
+    await recordUploadEvent({
+      uploadId: id,
+      title,
+      fileName,
+      action: "upload_create",
+      actorId: adminId,
+      ip: ip ?? null,
+      detail: { sourceType: "web", ext, size, sha256, category, tagIds },
+    });
     return { id, chunkSize: U.CHUNK_SIZE, received: [], resumed: false };
   }
 
@@ -289,7 +371,10 @@ export class VodUploadService {
   }
 
   /** 分片传齐 → 核对 → 交给后台处理（接口立即返回，页面轮询状态） */
-  async complete(idRaw: string): Promise<{ id: string; status: UploadStatus }> {
+  async complete(
+    idRaw: string,
+    actor?: UploadActorContext,
+  ): Promise<{ id: string; status: UploadStatus }> {
     const id = F.assertUploadId(idRaw);
     const row = await getUpload(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "上传任务不存在", 404);
@@ -300,35 +385,68 @@ export class VodUploadService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, `分片不齐全（${received.length}/${total}），请继续上传`);
     }
     await updateUploadFields(id, { status: "merging" });
+    await recordUploadEvent({
+      uploadId: id,
+      vodId: row.vodId,
+      title: row.title,
+      fileName: row.fileName,
+      action: "upload_complete",
+      actorId: actor?.actorId ?? null,
+      ip: actor?.ip ?? null,
+      detail: { size: row.size, sha256: row.sha256, sourceType: row.sourceType },
+    });
     this.processor.enqueue(id);
     return { id, status: "merging" };
   }
 
   /** 放弃一次还在上传的任务：删分片和记录 */
-  async abort(idRaw: string): Promise<{ ok: true }> {
+  async abort(idRaw: string, actor?: UploadActorContext): Promise<{ ok: true }> {
     const id = F.assertUploadId(idRaw);
     const row = await getUpload(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "上传任务不存在", 404);
     if (row.status !== "uploading") throw new BizException(ErrorCode.CONFLICT, "这个视频已在处理或已完成，请用「删除」");
+    // 删除前先记一条审计事件（即使记录失败也不影响放弃上传本身）
+    await recordUploadEvent({
+      uploadId: id,
+      vodId: row.vodId,
+      title: row.title,
+      fileName: row.fileName,
+      action: "upload_abort",
+      actorId: actor?.actorId ?? null,
+      ip: actor?.ip ?? null,
+      detail: { ...snapshotOf(row) },
+    });
     await F.removeUploadFiles(id);
     await exec("DELETE FROM vod_uploads WHERE id = ?", [id]);
     return { ok: true };
   }
 
-  /** 视频库列表：按状态 / 标签 / 分类 / 关键词筛选，附带当前所有分类供下拉框用 */
+  /** 视频库列表：按状态 / 标签 / 分类 / 关键词 / 上传人 / 来源筛选，附带分类与上传人下拉数据 */
   async list(params: {
     status?: string;
     tag?: string;
     category?: string;
     kw?: string;
+    uploader?: string;
+    source?: string;
     page?: number;
     pageSize?: number;
-  }): Promise<{ total: number; items: VodUploadItem[]; categories: string[] }> {
+  }): Promise<{
+    total: number;
+    items: VodUploadItem[];
+    categories: string[];
+    uploaders: Array<{ id: string; name: string; username: string }>;
+  }> {
     const status = String(params.status ?? "").trim();
     if (status && !STATUSES.has(status as UploadStatus)) throw new BizException(ErrorCode.INVALID_AMOUNT, "状态参数不对");
     const kw = String(params.kw ?? "").trim().slice(0, 64);
     const tag = String(params.tag ?? "").trim();
     const category = String(params.category ?? "").trim().slice(0, 32);
+    const uploader = String(params.uploader ?? "").trim().slice(0, 64);
+    const source = String(params.source ?? "").trim();
+    if (source && source !== "web" && source !== "local_import") {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "来源参数不对");
+    }
     const where: string[] = [];
     const args: unknown[] = [];
     if (status) {
@@ -352,6 +470,14 @@ export class VodUploadService {
       );
       args.push(tag, tag);
     }
+    if (uploader) {
+      where.push("vu.uploaded_by = ?");
+      args.push(uploader);
+    }
+    if (source) {
+      where.push("vu.source_type = ?");
+      args.push(source);
+    }
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const total = Number(
       (
@@ -365,9 +491,12 @@ export class VodUploadService {
     const page = Math.max(1, Math.floor(Number(params.page) || 1));
     const rows = await q<ListRow>(
       `SELECT vu.id, vu.vod_id, vu.title, vu.category, vu.sort, vu.tag_ids, vu.file_name, vu.size, vu.file_size, vu.chunk_size,
-              vu.duration_ms, vu.width, vu.height, vu.transcoded, vu.status, vu.error, vu.created_at,
-              v.name AS vod_name, v.category AS vod_category, v.sort AS vod_sort, v.cover, v.play_count
+              vu.duration_ms, vu.width, vu.height, vu.transcoded, vu.status, vu.error, vu.created_at, vu.updated_at,
+              vu.uploaded_by, vu.source_type, vu.source_path, vu.sha256, vu.ext, vu.mime, vu.vcodec, vu.acodec,
+              v.name AS vod_name, v.category AS vod_category, v.sort AS vod_sort, v.cover, v.play_count,
+              u.name AS uploader_name, u.username AS uploader_username
        FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id
+       LEFT JOIN users u ON u.id = vu.uploaded_by
        ${whereSql}
        ORDER BY vu.created_at DESC LIMIT ? OFFSET ?`,
       [...args, pageSize, (page - 1) * pageSize],
@@ -379,7 +508,202 @@ export class VodUploadService {
        ORDER BY category`,
     );
     const categories = [...new Set(catRows.map((r) => String(r.category ?? "").trim()).filter(Boolean))];
-    return { total, items: await this.toItems(rows), categories };
+    const uploaderRows = await q<{ id: string | null; name: string | null; username: string | null }>(
+      `SELECT DISTINCT vu.uploaded_by AS id, COALESCE(u.name, '') AS name, COALESCE(u.username, '') AS username
+       FROM vod_uploads vu LEFT JOIN users u ON u.id = vu.uploaded_by
+       WHERE vu.uploaded_by IS NOT NULL AND vu.uploaded_by <> ''
+       ORDER BY username, id`,
+    );
+    const uploaders = uploaderRows
+      .map((r) => ({
+        id: String(r.id ?? "").trim(),
+        name: String(r.name ?? "").trim(),
+        username: String(r.username ?? "").trim(),
+      }))
+      .filter((r) => r.id);
+    return { total, items: await this.toItems(rows), categories, uploaders };
+  }
+
+  /** 本地导入目录浏览（只读根；不暴露宿主真实路径） */
+  async listLocal(pathRaw?: string): Promise<Local.ImportListResult> {
+    return Local.listImportDir(pathRaw ?? "");
+  }
+
+  /**
+   * 服务器本地路径导入：展开文件 / 目录 → 逐文件校验（路径安全 / 扩展名 / 大小 / 磁盘 / SHA-256 查重）
+   * → 建 vod_uploads 记录（source_type='local_import'、status='merging'）→ 写 local_import 事件 → 入队处理。
+   * 重复 / 不支持 / 超限 / 源不存在都进 skipped，不影响同批其它文件；任何被跳过的文件绝不删除源文件。
+   */
+  async importLocal(input: LocalImportInput, actor?: UploadActorContext): Promise<LocalImportResult> {
+    const rawPaths = Array.isArray(input?.paths) ? input.paths.map((p) => String(p ?? "")) : [];
+    if (rawPaths.length === 0 || rawPaths.every((p) => !p.trim())) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "请选择要导入的文件或目录");
+    }
+    const scan = await Local.scanImportSelection(rawPaths);
+    const skipped: Array<{ path: string; reason: string }> = [...scan.skipped];
+    const queued: Array<{ id: string; path: string; fileName: string }> = [];
+    if (scan.files.length > MAX_LOCAL_IMPORT_FILES) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `一次最多导入 ${MAX_LOCAL_IMPORT_FILES} 个视频（本次选中了 ${scan.files.length} 个）`,
+      );
+    }
+    if (scan.files.length === 0) return { queued, skipped };
+
+    const cfg = await getBizConfig();
+    const maxBytes = await this.maxBytes(cfg.vod_upload_max_mb);
+    const category = String(input?.category ?? "").trim().slice(0, 32) || "电影";
+    const tagIds = cleanTags(input?.tagIds);
+    const ds = input?.deleteSource as unknown;
+    const deleteSource = ds === true || ds === 1 || ds === "1" || ds === "true";
+    const uploadedBy = actor?.actorId ? String(actor.actorId) : null;
+    const ip = actor?.ip ?? null;
+
+    await F.ensureVodDirs();
+    const free = await F.freeBytes(F.vodRoot()).catch(() => null);
+    let plannedBytes = 0;
+    const seenHashes = new Map<string, string>();
+
+    for (const file of scan.files) {
+      let resolved: Awaited<ReturnType<typeof Local.resolveImportPath>>;
+      try {
+        resolved = await Local.resolveImportPath(file.rel, "read", "file");
+      } catch (e) {
+        skipped.push({ path: file.rel, reason: errText(e) });
+        continue;
+      }
+      const fileName = resolved.rel.split("/").pop() ?? "";
+      if (!fileName || fileName.length > 255) {
+        skipped.push({ path: file.rel, reason: "文件名无效或过长" });
+        continue;
+      }
+      const ext = U.extOf(fileName);
+      if (!U.isAllowedExt(ext)) {
+        skipped.push({ path: resolved.rel, reason: `不支持的格式 .${ext || "?"}` });
+        continue;
+      }
+      const size = resolved.stat.size;
+      if (!Number.isInteger(size) || size <= 0) {
+        skipped.push({ path: resolved.rel, reason: "文件大小为 0" });
+        continue;
+      }
+      if (size > maxBytes) {
+        skipped.push({
+          path: resolved.rel,
+          reason: `单个视频不能超过 ${U.formatSize(maxBytes)}（这个文件 ${U.formatSize(size)}）`,
+        });
+        continue;
+      }
+      if (free !== null && free < plannedBytes + size + 1024 * U.MB) {
+        skipped.push({
+          path: resolved.rel,
+          reason: `服务器磁盘空间不足（剩余 ${U.formatSize(free)}，这个文件 ${U.formatSize(size)}）`,
+        });
+        continue;
+      }
+
+      let sha256: string;
+      try {
+        const hashed = await Local.hashImportFileSafe(resolved.rel);
+        sha256 = hashed.sha256;
+        if (hashed.size !== size) {
+          skipped.push({ path: resolved.rel, reason: "文件在导入过程中发生了变化，请重试" });
+          continue;
+        }
+      } catch (e) {
+        skipped.push({ path: resolved.rel, reason: `读取文件内容失败：${errText(e)}` });
+        continue;
+      }
+      // 哈希期间文件被替换成软链 / 改大小：拒绝，防止校验后再变化
+      const after = await fs.promises.lstat(resolved.abs).catch(() => null);
+      if (!after || after.isSymbolicLink() || !after.isFile() || after.size !== size) {
+        skipped.push({ path: resolved.rel, reason: "文件在导入过程中发生了变化，请重试" });
+        continue;
+      }
+
+      const batchDup = seenHashes.get(sha256);
+      if (batchDup) {
+        skipped.push({ path: resolved.rel, reason: `同一批中重复（与 ${batchDup} 内容相同）` });
+        continue;
+      }
+      const dup = await q1<{ id: string; status: string }>(
+        "SELECT id, status FROM vod_uploads WHERE sha256 = ? AND status IN ('uploading', 'merging', 'processing', 'ready') ORDER BY created_at DESC LIMIT 1",
+        [sha256],
+      );
+      if (dup) {
+        skipped.push({
+          path: resolved.rel,
+          reason:
+            dup.status === "ready"
+              ? "该视频已经上传过，无需重复导入"
+              : "该视频已经上传过（正在处理中），请勿重复导入",
+        });
+        continue;
+      }
+
+      const id = genId("vu_");
+      const now = Date.now();
+      const title = U.titleOf(fileName).slice(0, 128) || "未命名";
+      try {
+        await exec(
+          `INSERT INTO vod_uploads
+             (id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, sha256, status,
+              uploaded_by, source_type, source_path, delete_source, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            id,
+            fileName,
+            title,
+            category,
+            0,
+            tagIds.join(","),
+            ext,
+            null,
+            size,
+            U.CHUNK_SIZE,
+            sha256,
+            "merging",
+            uploadedBy,
+            "local_import",
+            resolved.rel,
+            deleteSource ? 1 : 0,
+            now,
+            now,
+          ],
+        );
+      } catch (e) {
+        skipped.push({ path: resolved.rel, reason: `创建导入记录失败：${errText(e).slice(0, 200)}` });
+        continue;
+      }
+
+      plannedBytes += size;
+      seenHashes.set(sha256, resolved.rel);
+      await recordUploadEvent({
+        uploadId: id,
+        title,
+        fileName,
+        action: "local_import",
+        actorId: uploadedBy,
+        ip,
+        detail: {
+          sourcePath: resolved.rel,
+          size,
+          sha256,
+          deleteSource,
+          category,
+          tagIds,
+        },
+      });
+      this.processor.enqueue(id);
+      queued.push({ id, path: resolved.rel, fileName });
+    }
+
+    return { queued, skipped };
+  }
+
+  /** 全局上传历史 / 审计事件查询（也用于单条视频的时间线：传 uploadId） */
+  async listAudit(params: UploadAuditQuery): Promise<{ total: number; items: UploadAuditItem[] }> {
+    return listUploadEvents(params ?? {});
   }
 
   /**
@@ -439,7 +763,10 @@ export class VodUploadService {
    * 清理重复视频：只允许删除「删掉之后同哈希还有别的 ready 视频留着」的那些条目；
    * 绝不允许把某一组同哈希视频全删光（每组至少保留一条）。删除会连文件、影视条目一起移除。
    */
-  async deleteDuplicates(deleteIdsRaw: unknown): Promise<{
+  async deleteDuplicates(
+    deleteIdsRaw: unknown,
+    actor?: UploadActorContext,
+  ): Promise<{
     removed: number;
     skipped: Array<{ id: string; reason: string }>;
   }> {
@@ -456,6 +783,7 @@ export class VodUploadService {
     const byId = new Map(rows.map((r) => [String(r.id), r]));
     const skipped: Array<{ id: string; reason: string }> = [];
     const removable: string[] = [];
+    const keepIds = new Map<string, string>();
     for (const id of ids) {
       const r = byId.get(id);
       if (!r) {
@@ -483,13 +811,18 @@ export class VodUploadService {
         skipped.push({ id, reason: "删除后这一组就没有保留的视频了（每组至少保留一条）" });
         continue;
       }
+      keepIds.set(id, String(keep.id));
       removable.push(id);
     }
     let removed = 0;
     for (const id of removable) {
       try {
-        await this.remove([id]);
-        removed += 1;
+        const ok = await this.deleteUploadById(id, actor, {
+          action: "dedup_cleanup",
+          detail: { keepId: keepIds.get(id) ?? null },
+        });
+        if (ok) removed += 1;
+        else skipped.push({ id, reason: "视频不存在" });
       } catch (e) {
         skipped.push({ id, reason: e instanceof Error ? e.message : "删除失败" });
       }
@@ -543,6 +876,17 @@ export class VodUploadService {
         playCount: Number(r.play_count ?? 0),
         progress,
         createdAt: Number(r.created_at ?? 0),
+        updatedAt: Number(r.updated_at ?? r.created_at ?? 0),
+        uploadedBy: r.uploaded_by ?? null,
+        uploaderName: String(r.uploader_name ?? ""),
+        uploaderUsername: String(r.uploader_username ?? ""),
+        sourceType: r.source_type === "local_import" ? "local_import" : "web",
+        sourcePath: r.source_path ?? null,
+        sha256: r.sha256 ?? null,
+        ext: String(r.ext ?? ""),
+        mime: r.mime ?? null,
+        vcodec: r.vcodec ?? null,
+        acodec: r.acodec ?? null,
       });
     }
     return out;
@@ -552,10 +896,27 @@ export class VodUploadService {
   async update(
     idRaw: string,
     patch: { title?: string; category?: string; sort?: number; tagIds?: string[] },
+    actor?: UploadActorContext,
   ): Promise<VodUploadItem> {
     const id = F.assertUploadId(idRaw);
     const row = await getUpload(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "视频不存在", 404);
+
+    // 事件里的「旧值」：已入库以影视条目 + content_tags 为准，未入库以上传记录为准
+    const vodBefore = row.vodId ? await getVodSource(row.vodId).catch(() => null) : null;
+    let beforeTags = row.tagIds;
+    if (row.vodId) {
+      const tagMap = await listContentTagsBatch("vod", [row.vodId]).catch(() => null);
+      if (tagMap?.has(row.vodId)) beforeTags = tagMap.get(row.vodId) ?? [];
+    }
+    const before = {
+      title: vodBefore?.name ?? row.title,
+      category: vodBefore?.category ?? row.category,
+      sort: Number(vodBefore?.sort ?? row.sort ?? 0),
+      tagIds: beforeTags,
+    };
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+
     const fields: Record<string, unknown> = {};
     const vodPatch: Parameters<typeof updateVodSource>[1] = {};
     if (patch.title !== undefined) {
@@ -563,63 +924,128 @@ export class VodUploadService {
       if (!title) throw new BizException(ErrorCode.INVALID_AMOUNT, "标题不能为空");
       fields.title = title;
       vodPatch.name = title;
+      if (title !== before.title) changes.title = { from: before.title, to: title };
     }
     if (patch.category !== undefined) {
       const category = String(patch.category).trim().slice(0, 32) || "电影";
       fields.category = category;
       vodPatch.category = category;
+      if (category !== before.category) changes.category = { from: before.category, to: category };
     }
     if (patch.sort !== undefined) {
       const sort = Math.floor(Number(patch.sort) || 0);
       fields.sort = sort;
       vodPatch.sort = sort;
+      if (sort !== before.sort) changes.sort = { from: before.sort, to: sort };
     }
     if (patch.tagIds !== undefined) {
       const tags = cleanTags(patch.tagIds);
       fields.tag_ids = tags.join(",");
       vodPatch.tagIds = tags;
+      if (JSON.stringify(tags) !== JSON.stringify(before.tagIds)) {
+        changes.tagIds = { from: before.tagIds, to: tags };
+      }
     }
     if (row.vodId && Object.keys(vodPatch).length > 0) await updateVodSource(row.vodId, vodPatch);
     await updateUploadFields(id, fields);
     const rows = await q<ListRow>(
       `SELECT vu.id, vu.vod_id, vu.title, vu.category, vu.sort, vu.tag_ids, vu.file_name, vu.size, vu.file_size, vu.chunk_size,
-              vu.duration_ms, vu.width, vu.height, vu.transcoded, vu.status, vu.error, vu.created_at,
-              v.name AS vod_name, v.category AS vod_category, v.sort AS vod_sort, v.cover, v.play_count
-       FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id WHERE vu.id = ? LIMIT 1`,
+              vu.duration_ms, vu.width, vu.height, vu.transcoded, vu.status, vu.error, vu.created_at, vu.updated_at,
+              vu.uploaded_by, vu.source_type, vu.source_path, vu.sha256, vu.ext, vu.mime, vu.vcodec, vu.acodec,
+              v.name AS vod_name, v.category AS vod_category, v.sort AS vod_sort, v.cover, v.play_count,
+              u.name AS uploader_name, u.username AS uploader_username
+       FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id
+       LEFT JOIN users u ON u.id = vu.uploaded_by WHERE vu.id = ? LIMIT 1`,
       [id],
     );
     const items = await this.toItems(rows);
     if (items.length === 0) throw new BizException(ErrorCode.NOT_FOUND, "视频不存在", 404);
-    return items[0]!;
+    const item = items[0]!;
+    await recordUploadEvent({
+      uploadId: id,
+      vodId: item.vodId ?? row.vodId,
+      title: item.title,
+      fileName: row.fileName,
+      action: "upload_update",
+      actorId: actor?.actorId ?? null,
+      ip: actor?.ip ?? null,
+      detail: { changes },
+    });
+    return item;
   }
 
   /** 删除（连文件一起）；正在处理的会先取消。可以传多个：批量删除 */
-  async remove(idsRaw: unknown): Promise<{ removed: number }> {
+  async remove(
+    idsRaw: unknown,
+    actor?: UploadActorContext,
+    opts?: { batch?: boolean },
+  ): Promise<{ removed: number }> {
     const ids = Array.isArray(idsRaw) ? idsRaw.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
     if (ids.length === 0 || ids.length > 100) throw new BizException(ErrorCode.INVALID_AMOUNT, "没有要删除的视频");
+    const batch = opts?.batch ?? ids.length > 1;
     let removed = 0;
     for (const raw of ids) {
-      if (!F.UPLOAD_ID_RE.test(raw)) continue;
-      const row = await getUpload(raw);
-      if (!row) continue;
-      this.processor.cancel(raw);
-      await F.removeUploadFiles(raw);
-      if (row.vodId) await deleteVodSource(row.vodId); // 连带删标签映射
-      await exec("DELETE FROM vod_uploads WHERE id = ?", [raw]);
-      removed += 1;
+      const ok = await this.deleteUploadById(raw, actor, {
+        action: batch ? "upload_delete_batch" : "upload_delete",
+        detail: batch ? { batch: true } : undefined,
+      });
+      if (ok) removed += 1;
     }
     return { removed };
   }
 
+  /** 删除单条上传（含文件 / 影视条目 / 记录）并按需写审计事件；不删除本地导入的原始源文件 */
+  private async deleteUploadById(
+    raw: string,
+    actor?: UploadActorContext,
+    event?: { action: string; detail?: Record<string, unknown> },
+  ): Promise<boolean> {
+    if (!F.UPLOAD_ID_RE.test(raw)) return false;
+    const row = await getUpload(raw);
+    if (!row) return false;
+    const snapshot = snapshotOf(row);
+    this.processor.cancel(raw);
+    await F.removeUploadFiles(raw);
+    if (row.vodId) await deleteVodSource(row.vodId); // 连带删标签映射
+    await exec("DELETE FROM vod_uploads WHERE id = ?", [raw]);
+    if (event) {
+      await recordUploadEvent({
+        uploadId: raw,
+        vodId: row.vodId,
+        title: row.title,
+        fileName: row.fileName,
+        action: event.action,
+        actorId: actor?.actorId ?? null,
+        ip: actor?.ip ?? null,
+        detail: { ...snapshot, ...(event.detail ?? {}) },
+      });
+    }
+    return true;
+  }
+
   /** 处理失败的重试（原片还在才行） */
-  async reprocess(idRaw: string): Promise<{ id: string; status: UploadStatus }> {
+  async reprocess(idRaw: string, actor?: UploadActorContext): Promise<{ id: string; status: UploadStatus }> {
     const id = F.assertUploadId(idRaw);
     const row = await getUpload(id);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "视频不存在", 404);
     if (row.status !== "failed") throw new BizException(ErrorCode.CONFLICT, "只有处理失败的视频可以重试");
-    const hasSource = (await F.findOutput(id)) !== null || (await F.fileExists(F.sourcePath(id, row.ext)));
+    let hasSource = (await F.findOutput(id)) !== null || (await F.fileExists(F.sourcePath(id, row.ext)));
+    if (!hasSource && row.sourceType === "local_import" && row.sourcePath) {
+      // 本地导入：复制副本可能已被失败清理掉，但只要导入根里的源文件还在就能重试
+      hasSource = await Local.importSourceExists(row.sourcePath);
+    }
     if (!hasSource) throw new BizException(ErrorCode.INVALID_AMOUNT, "原文件已经不在了，请重新上传");
     await updateUploadFields(id, { status: "processing", error: null });
+    await recordUploadEvent({
+      uploadId: id,
+      vodId: row.vodId,
+      title: row.title,
+      fileName: row.fileName,
+      action: "reprocess",
+      actorId: actor?.actorId ?? null,
+      ip: actor?.ip ?? null,
+      detail: { previousError: row.error, sourceType: row.sourceType },
+    });
     this.processor.enqueue(id);
     return { id, status: "processing" };
   }
@@ -695,6 +1121,16 @@ interface ListRow {
   status: UploadStatus | string;
   error: string | null;
   created_at: string | number;
+  updated_at?: string | number | null;
+  uploaded_by?: string | null;
+  source_type?: string | null;
+  source_path?: string | null;
+  ext?: string | null;
+  mime?: string | null;
+  vcodec?: string | null;
+  acodec?: string | null;
+  uploader_name?: string | null;
+  uploader_username?: string | null;
   vod_name: string | null;
   vod_category: string | null;
   vod_sort: string | number | null;

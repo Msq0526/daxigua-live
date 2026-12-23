@@ -166,7 +166,7 @@ export class VodController {
 async function assertLinkSource(id: string): Promise<void> {
   const row = await getVodSource(id);
   if (row?.url.startsWith(LOCAL_URL_PREFIX)) {
-    throw new BizException(ErrorCode.INVALID_AMOUNT, "本地上传的视频请在「内容源管理 → 视频库」里编辑或删除");
+    throw new BizException(ErrorCode.INVALID_AMOUNT, "本地上传的视频请在「视频库」里编辑或删除");
   }
 }
 

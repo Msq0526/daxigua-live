@@ -7,7 +7,9 @@ import { getBizConfig } from "../common/config-store";
 import { exec, q, q1 } from "../common/mysql";
 import { createVodSource, updateVodSource } from "../vod/vod-store";
 import type { ProbeInfo } from "./vod-upload.util";
+import { recordUploadEvent } from "./vod-upload-audit";
 import * as F from "./vod-upload-files";
+import * as Local from "./vod-upload-local";
 import * as U from "./vod-upload.util";
 import { getUpload, updateUploadFields, type VodUploadRow } from "./vod-upload-store";
 
@@ -169,34 +171,96 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
         finalPath: (await F.findOutput(id)) ?? "",
         transcoded: false,
       };
-      // 2. 合并分片（上次合并完的，原片已在，跳过）
+      // 2. 准备原片：网页上传合并分片；本地导入把只读导入根里的源文件复制到 files/<id>/source.<ext>
+      //    （上次复制 / 合并完的源片已在则跳过；本地导入复制到一半被打断会重来）
       if (!produced.finalPath) {
         const src = F.sourcePath(id, row.ext);
+        const isLocal = row.sourceType === "local_import";
         let sha256 = row.sha256;
         if (!(await F.fileExists(src))) {
-          if (row.status === "processing") throw new Error("原文件不存在，无法继续处理，请重新上传");
-          const received = await F.listParts(id, row.size, row.chunkSize);
-          const total = U.chunkCount(row.size, row.chunkSize);
-          if (received.length !== total) throw new Error(`分片不齐全（${received.length}/${total}），请重新上传`);
-          sha256 = await this.merge(id, row);
+          if (isLocal) {
+            if (!row.sourcePath) throw new Error("本地导入源文件路径缺失，无法继续处理");
+            const copied = await Local.copyImportSourceTo(row.sourcePath, src, {
+              shouldAbort: () => this.cancelled(id),
+              onProgress: (pct) => this.progress.set(id, pct),
+            });
+            sha256 = copied.sha256;
+          } else {
+            if (row.status === "processing") throw new Error("原文件不存在，无法继续处理，请重新上传");
+            const received = await F.listParts(id, row.size, row.chunkSize);
+            const total = U.chunkCount(row.size, row.chunkSize);
+            if (received.length !== total) throw new Error(`分片不齐全（${received.length}/${total}），请重新上传`);
+            sha256 = await this.merge(id, row);
+          }
         }
         if (this.cancelled(id)) return;
-        // 升级前合并好的老任务没有哈希：补算。然后核对客户端声明的哈希并兜底查重。
+        // 升级前合并好的老任务没有哈希：补算。然后核对客户端声明 / 导入时记录的哈希并兜底查重。
         if (!sha256) sha256 = await F.hashFileSha256(src, () => this.cancelled(id));
         await this.verifyAndRecordHash(id, row, sha256);
         if (this.cancelled(id)) return;
         await updateUploadFields(id, { status: "processing" });
         row = (await getUpload(id)) ?? row;
+        await recordUploadEvent({
+          uploadId: id,
+          vodId: row.vodId,
+          title: row.title,
+          fileName: row.fileName,
+          action: "processing_start",
+          detail: { sourceType: row.sourceType },
+        });
         if (this.cancelled(id)) return;
         produced = await this.produce(id, row, src);
       }
       if (this.cancelled(id)) return;
-      await this.finalize(id, row, produced.finalPath, produced.transcoded);
+      const ready = await this.finalize(id, row, produced.finalPath, produced.transcoded);
+      row.vodId = ready.vodId;
+      await recordUploadEvent({
+        uploadId: id,
+        vodId: ready.vodId,
+        title: row.title,
+        fileName: row.fileName,
+        action: "processing_ready",
+        detail: {
+          filePath: ready.filePath,
+          fileSize: ready.fileSize,
+          durationMs: ready.durationMs,
+          width: ready.width,
+          height: ready.height,
+          vcodec: ready.vcodec,
+          acodec: ready.acodec,
+          transcoded: produced.transcoded,
+        },
+      });
+      // 本地导入：仅处理成功 ready 且导入时勾选了删除源文件，才通过删除根删除导入源文件
+      if (row.sourceType === "local_import" && row.deleteSource && row.sourcePath) {
+        try {
+          await Local.deleteImportSource(row.sourcePath);
+          await recordUploadEvent({
+            uploadId: id,
+            vodId: ready.vodId,
+            title: row.title,
+            fileName: row.fileName,
+            action: "local_source_deleted",
+            detail: { path: row.sourcePath },
+          });
+        } catch (e) {
+          const err = errMsg(e).slice(0, 255);
+          await recordUploadEvent({
+            uploadId: id,
+            vodId: ready.vodId,
+            title: row.title,
+            fileName: row.fileName,
+            action: "local_source_delete_failed",
+            detail: { path: row.sourcePath, error: err },
+          });
+          this.log(`${id} 删除导入源文件失败：${err}`);
+        }
+      }
       this.log(`${id} 处理完成：${row.title}`);
     } catch (e) {
       const msg = errMsg(e).slice(0, 255);
-      // 兜底查重拒绝 / 哈希不一致：这次传上来的分片、合并文件、临时成品全部删掉（只保留失败提示），
-      // 绝不能去删已有的那条已入库视频文件。
+      // 兜底查重拒绝 / 哈希不一致：这次传上来的分片、合并文件 / 复制副本、临时成品全部删掉（只保留失败提示），
+      // 绝不能去删已有的那条已入库视频文件，也绝不删除本地导入的原始源文件。
       const rejectDuplicate =
         msg.includes("该视频已经上传过") || msg.includes("文件校验失败");
       if (rejectDuplicate) {
@@ -209,6 +273,24 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
       }
       if (this.cancelled(id)) return;
       await updateUploadFields(id, { status: "failed", error: msg }).catch(() => undefined);
+      if (rejectDuplicate) {
+        await recordUploadEvent({
+          uploadId: id,
+          vodId: row.vodId,
+          title: row.title,
+          fileName: row.fileName,
+          action: "dedup_rejected",
+          detail: { reason: msg },
+        });
+      }
+      await recordUploadEvent({
+        uploadId: id,
+        vodId: row.vodId,
+        title: row.title,
+        fileName: row.fileName,
+        action: "processing_failed",
+        detail: { error: msg },
+      });
       this.log(`${id} 处理失败：${msg}`);
     } finally {
       this.progress.delete(id);
@@ -296,7 +378,21 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
   }
 
   /** 截封面 + 写入影视库（幂等：同一个上传只会有一条影视条目） */
-  private async finalize(id: string, row: VodUploadRow, finalPath: string, transcoded: boolean): Promise<void> {
+  private async finalize(
+    id: string,
+    row: VodUploadRow,
+    finalPath: string,
+    transcoded: boolean,
+  ): Promise<{
+    vodId: string;
+    filePath: string;
+    fileSize: number;
+    durationMs: number | null;
+    width: number | null;
+    height: number | null;
+    vcodec: string | null;
+    acodec: string | null;
+  }> {
     const coverOk = await this.cover(id, finalPath);
     const info = await this.probe(id, finalPath);
     const url = `${U.LOCAL_URL_PREFIX}${id}`;
@@ -318,19 +414,26 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
       vodId = (await createVodSource({ ...fields, url, tagIds: row.tagIds })).id;
     }
     const st = await fs.promises.stat(finalPath);
+    const filePath = path.relative(F.vodRoot(), finalPath);
+    const durationMs = info?.durationMs ?? null;
+    const width = info?.width ?? null;
+    const height = info?.height ?? null;
+    const vcodec = info?.vcodec ?? null;
+    const acodec = info?.acodec ?? null;
     await updateUploadFields(id, {
       vod_id: vodId,
       status: "ready",
       error: null,
-      file_path: path.relative(F.vodRoot(), finalPath),
+      file_path: filePath,
       file_size: st.size,
-      duration_ms: info?.durationMs ?? null,
-      width: info?.width ?? null,
-      height: info?.height ?? null,
-      vcodec: info?.vcodec ?? null,
-      acodec: info?.acodec ?? null,
+      duration_ms: durationMs,
+      width,
+      height,
+      vcodec,
+      acodec,
       transcoded: transcoded ? 1 : 0,
     });
+    return { vodId, filePath, fileSize: st.size, durationMs, width, height, vcodec, acodec };
   }
 
   /**

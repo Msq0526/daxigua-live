@@ -42,6 +42,7 @@ describe("audit-labels", () => {
       "vod.upload_delete",
       "vod.upload_delete_batch",
       "vod.upload_reprocess",
+      "vod.local_import",
     ]) {
       expect(auditActionLabel(a)).not.toBe(a);
     }
@@ -134,6 +135,7 @@ describe("permission-labels", () => {
     expect(permissionLabel("moderation.*")).toBe("内容治理（封禁/禁言）");
     expect(permissionLabel("rooms.ban")).toBe("直播间管理");
     expect(permissionLabel("content.upload")).toBe("内容管理 › 上传视频 / 视频库");
+    expect(permissionLabel("content.audit")).toBe("内容管理 › 查看视频库上传历史 / 审计");
     expect(permissionLabel("users.invite")).toBe("用户管理 › 邀请码（新建 / 改备注 / 停用）");
     // 「禁言用户」从「封禁用户」里分出来了；「房管」是只在直播间里有效的权限点
     expect(permissionLabel("users.ban")).toBe("用户管理 › 封禁用户（同时可以禁言）");

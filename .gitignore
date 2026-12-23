@@ -44,6 +44,11 @@ apps/server/uploads/
 sources/*
 !sources/README.md
 
+# 视频库服务器本地导入：import/ 里除说明外的视频文件（体积大 / 可能是私有内容），不入库
+import/*
+!import/README.md
+!import/.gitkeep
+
 # App 安装包（体积大，不进 git；由 mobile/android 构建产物复制到 web/public/downloads/）
 apps/web/public/downloads/
 mobile/app-release-perm-preview.apk

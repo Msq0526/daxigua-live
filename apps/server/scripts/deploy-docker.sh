@@ -530,6 +530,15 @@ echo "   首次要构建应用镜像（装依赖 + 编译），约 3~8 分钟…
 mkdir -p logs
 # 源目录自动同步：这个目录要在（compose 把它只读挂进 app 容器）；旧版本升级上来时还没有它
 mkdir -p sources
+# 视频库服务器本地导入：这个目录要在（compose 把它只读挂到 /app/import、可写挂到 /app/import-rm）；旧版本升级上来时还没有它
+mkdir -p import
+# 容器里应用以 node（uid 1000）运行：import/ 至少要被它读取；勾选「导入后删除源文件」时还要能在可写挂载里删除，
+# 所以 root 部署时把目录属主交给 1000:1000（文件之后以 root 放进来的只要可读即可，删除看目录写权限）
+if [ "$(id -u)" = "0" ]; then
+  chown -R 1000:1000 import 2>/dev/null || true
+elif [ "$(id -u)" != "1000" ]; then
+  echo "   ⚠️ 当前用户 UID 不是 1000：容器可能读不到或删不掉 import/ 里的文件；需要时执行 sudo chown -R 1000:1000 $PROJECT_DIR/import"
+fi
 BUILD_LOG="$PROJECT_DIR/logs/docker-build.log"
 build_and_up() {
   # 拉 / 校验基础镜像时的瞬时网络错误（Docker Hub 令牌接口 EOF、超时）很常见：这种自动重试，最多 3 次；
@@ -697,6 +706,7 @@ cat <<EOF
 ✅ 部署完成
   平台：   ${SITE_URL}   （浏览器打开 → 创建管理员）${NAV_LINE}${JUMP_LINE}${DATA_LINE}${REG_HINT}
   源目录： ${PROJECT_DIR}/sources   （把源文件放进去，平台自动识别、拉取、探活并定时同步；说明见 sources/README.md）
+  导入目录： ${PROJECT_DIR}/import   （把视频文件放进去，后台「视频库 → 从服务器导入」浏览并导入；说明见 import/README.md）
   状态：   docker compose ps
   日志：   docker compose logs -f app
   升级：   git pull && bash deploy.sh docker      （${DATA_NOTE}）

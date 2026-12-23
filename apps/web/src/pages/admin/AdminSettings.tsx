@@ -1127,7 +1127,7 @@ export default function AdminSettings() {
         <div className="card" style={{ gridColumn: "1 / -1" }}>
           <h3>影视 · 视频上传</h3>
           <p className="muted small" style={{ margin: "0 0 12px" }}>
-            管理员在「内容源管理 → 🎬 视频库」上传本地视频的限制。视频文件存在服务器的 videos 目录（独立数据卷，体量大，
+            管理员在「🎬 视频库」上传/导入本地视频的限制。视频文件存在服务器的 videos 目录（独立数据卷，体量大，
             不在每日备份里，要备份请单独打包）；需要转码的视频要预留约 2 倍原文件大小的临时空间。保存后立即生效。
           </p>
           <div className="grid grid-3">

@@ -3,8 +3,28 @@ import type { Response } from "express";
 import { ErrorCode } from "@starlive/shared";
 import { writeAdminAuditLog } from "../common/audit";
 import { BizException } from "../common/errors";
-import { AdminPerm, AdminPermGuard, RequireAdminGuard, type AuthedRequest } from "../common/guards";
-import { VodUploadService, type InitUploadInput } from "./vod-upload.service";
+import {
+  AdminPerm,
+  AdminPermAny,
+  AdminPermGuard,
+  RequireAdminGuard,
+  type AuthedRequest,
+} from "../common/guards";
+import { clientIp } from "../common/rate-limit";
+import type { UploadActorContext } from "./vod-upload-audit";
+import { VodUploadService, type InitUploadInput, type LocalImportInput } from "./vod-upload.service";
+
+/** 管理操作人 + 请求 IP（best-effort；拿不到 IP 时为 null） */
+function actorOf(req: AuthedRequest): UploadActorContext {
+  let ip: string | null = null;
+  try {
+    ip = clientIp(req) || null;
+    if (ip === "unknown") ip = null;
+  } catch {
+    ip = null;
+  }
+  return { actorId: req.user?.sub ? String(req.user.sub) : null, ip };
+}
 
 /**
  * 后台「视频库」：本地上传视频的分片上传与管理（权限 content.upload）。
@@ -26,7 +46,7 @@ export class AdminVodUploadController {
   @Post("init")
   @AdminPerm("content.upload")
   init(@Req() req: AuthedRequest, @Body() body: InitUploadInput) {
-    return this.uploads.init(body ?? {}, String(req.user!.sub));
+    return this.uploads.init(body ?? {}, String(req.user!.sub), actorOf(req).ip);
   }
 
   /** 传一片：请求体就是这一片的二进制内容（application/octet-stream），服务端直接流式写盘 */
@@ -46,7 +66,7 @@ export class AdminVodUploadController {
   @Post("complete")
   @AdminPerm("content.upload")
   async complete(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
-    const r = await this.uploads.complete(body?.id ?? "");
+    const r = await this.uploads.complete(body?.id ?? "", actorOf(req));
     await writeAdminAuditLog("vod.upload_complete", req.user!.sub, { id: r.id });
     return r;
   }
@@ -54,7 +74,7 @@ export class AdminVodUploadController {
   @Post("abort")
   @AdminPerm("content.upload")
   async abort(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
-    const r = await this.uploads.abort(body?.id ?? "");
+    const r = await this.uploads.abort(body?.id ?? "", actorOf(req));
     await writeAdminAuditLog("vod.upload_abort", req.user!.sub, { id: body?.id ?? "" });
     return r;
   }
@@ -66,10 +86,65 @@ export class AdminVodUploadController {
     @Query("tag") tag?: string,
     @Query("category") category?: string,
     @Query("kw") kw?: string,
+    @Query("uploader") uploader?: string,
+    @Query("source") source?: string,
     @Query("page") page?: string,
     @Query("pageSize") pageSize?: string,
   ) {
-    return this.uploads.list({ status, tag, category, kw, page: Number(page), pageSize: Number(pageSize) });
+    return this.uploads.list({
+      status,
+      tag,
+      category,
+      kw,
+      uploader,
+      source,
+      page: Number(page),
+      pageSize: Number(pageSize),
+    });
+  }
+
+  /** 全局上传历史 / 审计事件（也用于单条视频时间线：传 uploadId）；有上传或审计权限都能看 */
+  @Get("audit")
+  @AdminPermAny("content.upload", "content.audit")
+  audit(
+    @Query("action") action?: string,
+    @Query("actorId") actorId?: string,
+    @Query("uploadId") uploadId?: string,
+    @Query("kw") kw?: string,
+    @Query("from") from?: string,
+    @Query("to") to?: string,
+    @Query("page") page?: string,
+    @Query("pageSize") pageSize?: string,
+  ) {
+    return this.uploads.listAudit({
+      action,
+      actorId,
+      uploadId,
+      kw,
+      from,
+      to,
+      page: Number(page),
+      pageSize: Number(pageSize),
+    });
+  }
+
+  /** 服务器本地导入目录浏览（只读根；相对路径） */
+  @Get("local/list")
+  @AdminPerm("content.upload")
+  localList(@Query("path") path?: string) {
+    return this.uploads.listLocal(path ?? "");
+  }
+
+  /** 服务器本地路径导入：勾选文件 / 整个子目录，异步复制 → 转码 → 入库 */
+  @Post("local/import")
+  @AdminPerm("content.upload")
+  async localImport(@Req() req: AuthedRequest, @Body() body: LocalImportInput) {
+    const r = await this.uploads.importLocal(body ?? {}, actorOf(req));
+    await writeAdminAuditLog("vod.local_import", req.user!.sub, {
+      queued: r.queued.length,
+      skipped: r.skipped.length,
+    });
+    return r;
   }
 
   /** 扫描已入库视频的重复项（按本地文件 SHA-256 分组） */
@@ -83,7 +158,7 @@ export class AdminVodUploadController {
   @Post("dedup-cleanup")
   @AdminPerm("content.upload")
   async dedupCleanup(@Req() req: AuthedRequest, @Body() body: { deleteIds?: string[] }) {
-    const r = await this.uploads.deleteDuplicates(body?.deleteIds);
+    const r = await this.uploads.deleteDuplicates(body?.deleteIds, actorOf(req));
     await writeAdminAuditLog("vod.upload_dedup_cleanup", req.user!.sub, {
       removed: r.removed,
       skipped: r.skipped.length,
@@ -98,7 +173,7 @@ export class AdminVodUploadController {
     @Body() body: { id?: string; title?: string; category?: string; sort?: number; tagIds?: string[] },
   ) {
     if (!body?.id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
-    const item = await this.uploads.update(body.id, body);
+    const item = await this.uploads.update(body.id, body, actorOf(req));
     await writeAdminAuditLog("vod.upload_update", req.user!.sub, { id: item.id, name: item.title });
     return item;
   }
@@ -107,7 +182,7 @@ export class AdminVodUploadController {
   @AdminPerm("content.upload")
   async remove(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
     if (!body?.id) throw new BizException(ErrorCode.INVALID_AMOUNT, "缺少 id");
-    const r = await this.uploads.remove([body.id]);
+    const r = await this.uploads.remove([body.id], actorOf(req), { batch: false });
     await writeAdminAuditLog("vod.upload_delete", req.user!.sub, { id: body.id });
     return r;
   }
@@ -115,7 +190,7 @@ export class AdminVodUploadController {
   @Post("batch-delete")
   @AdminPerm("content.upload")
   async removeMany(@Req() req: AuthedRequest, @Body() body: { ids?: string[] }) {
-    const r = await this.uploads.remove(body?.ids);
+    const r = await this.uploads.remove(body?.ids, actorOf(req), { batch: true });
     await writeAdminAuditLog("vod.upload_delete_batch", req.user!.sub, { ids: body?.ids ?? [], removed: r.removed });
     return r;
   }
@@ -124,7 +199,7 @@ export class AdminVodUploadController {
   @Post("reprocess")
   @AdminPerm("content.upload")
   async reprocess(@Req() req: AuthedRequest, @Body() body: { id?: string }) {
-    const r = await this.uploads.reprocess(body?.id ?? "");
+    const r = await this.uploads.reprocess(body?.id ?? "", actorOf(req));
     await writeAdminAuditLog("vod.upload_reprocess", req.user!.sub, { id: r.id });
     return r;
   }

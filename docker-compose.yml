@@ -33,6 +33,7 @@
 #
 # 不在数据卷里、但同样要跟着走的本机文件：
 #   .env（密钥与配置）  sources/（你放进去的源文件：平台定时读取并同步，目录本身随项目目录走）
+#   import/（视频库服务器本地路径导入：把视频放进去，后台「视频库 → 从服务器导入」浏览并导入；目录本身随项目目录走）
 # ============================================================
 name: daxigua-live
 
@@ -65,6 +66,9 @@ x-app-env: &app-env
   RECORDING_DIR: /app/recordings
   # 后台上传的视频：独立数据卷（不和收款码的 uploads 混在一起，备份时才不会把几个 GB 的视频一起打包）
   VOD_DIR: /app/videos
+  # 服务器本地路径导入：只读浏览 / 复制根目录；勾选「导入后删除源文件」时通过可写挂载删同一相对路径源文件
+  VOD_IMPORT_DIR: /app/import
+  VOD_IMPORT_DELETE_DIR: /app/import-rm
   WEB_DIST: ""
   RTMP_BASE_URL: rtmp://127.0.0.1:1935
   # 站点在 Caddy 后面：取访客真实 IP 要读 X-Forwarded-For，否则全站共用一个限流桶
@@ -122,6 +126,10 @@ services:
       - ${VOL_DOWNLOADS:-downloads}:/app/apps/web/dist/downloads
       # 源目录自动同步：把源文件放进项目的 sources/ 目录，平台自己识别、拉取、探活并定时同步（只读挂载）
       - ./sources:/app/sources:ro
+      # 服务器本地路径导入：同一宿主目录 ./import 挂两次——只读用于浏览 / 复制（/app/import），
+      # 可写仅用于处理成功 ready 且勾选「导入后删除源文件」时删源（/app/import-rm）
+      - ${VOD_IMPORT_HOST_DIR:-./import}:/app/import:ro
+      - ${VOD_IMPORT_HOST_DIR:-./import}:/app/import-rm:rw
     ports:
       # OBS / FFmpeg / App 用 RTMP 推流
       - "${RTMP_PORT:-1935}:1935"

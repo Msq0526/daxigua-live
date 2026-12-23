@@ -6,6 +6,7 @@ import { exec, q, q1 } from "../common/mysql";
  */
 
 export type UploadStatus = "uploading" | "merging" | "processing" | "ready" | "failed";
+export type UploadSourceType = "web" | "local_import";
 
 export interface VodUploadRow {
   id: string;
@@ -36,6 +37,12 @@ export interface VodUploadRow {
   acodec: string | null;
   transcoded: boolean;
   uploadedBy: string | null;
+  /** 来源：web 网页分片上传 / local_import 服务器本地目录导入 */
+  sourceType: UploadSourceType;
+  /** 本地导入的源文件相对路径（相对导入根目录） */
+  sourcePath: string | null;
+  /** 本地导入成功后是否删除服务器上的源文件 */
+  deleteSource: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -64,6 +71,9 @@ interface RawUpload {
   acodec: string | null;
   transcoded: string | number | null;
   uploaded_by: string | null;
+  source_type?: string | null;
+  source_path?: string | null;
+  delete_source?: string | number | null;
   created_at: string | number;
   updated_at: string | number;
 }
@@ -98,6 +108,9 @@ export function mapUploadRow(r: RawUpload): VodUploadRow {
     acodec: r.acodec ?? null,
     transcoded: Number(r.transcoded ?? 0) === 1,
     uploadedBy: r.uploaded_by ?? null,
+    sourceType: r.source_type === "local_import" ? "local_import" : "web",
+    sourcePath: r.source_path ?? null,
+    deleteSource: Number(r.delete_source ?? 0) === 1,
     createdAt: Number(r.created_at ?? 0),
     updatedAt: Number(r.updated_at ?? 0),
   };
@@ -105,7 +118,8 @@ export function mapUploadRow(r: RawUpload): VodUploadRow {
 
 const COLS =
   "id, vod_id, file_name, title, category, sort, tag_ids, ext, mime, size, chunk_size, sha256, status, error, " +
-  "file_path, file_size, duration_ms, width, height, vcodec, acodec, transcoded, uploaded_by, created_at, updated_at";
+  "file_path, file_size, duration_ms, width, height, vcodec, acodec, transcoded, uploaded_by, " +
+  "source_type, source_path, delete_source, created_at, updated_at";
 
 export async function getUpload(id: string): Promise<VodUploadRow | null> {
   const row = await q1<RawUpload>(`SELECT ${COLS} FROM vod_uploads WHERE id = ? LIMIT 1`, [id]);
@@ -135,6 +149,8 @@ const UPDATABLE = new Set([
   "vcodec",
   "acodec",
   "transcoded",
+  "source_path",
+  "delete_source",
   "updated_at",
 ]);
 

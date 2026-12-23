@@ -144,6 +144,11 @@ export const config = {
 
   // 后台上传的视频：分片临时文件、原片、成品、封面都放在这个目录（Docker 部署挂在数据卷 videos 上）
   vodDir: env("VOD_DIR", "./videos"),
+  // 服务器本地路径导入视频库的根目录（Docker 部署只读挂载到 /app/import）；本地开发默认项目下的 import/
+  vodImportDir: env("VOD_IMPORT_DIR", "./import"),
+  // 本地导入勾选「导入后删除源文件」时实际删除的目录（Docker 部署为可写挂载到同一宿主目录的 /app/import-rm）；
+  // 未配置时退回 vodImportDir（本地开发 / 裸机部署）
+  vodImportDeleteDir: env("VOD_IMPORT_DELETE_DIR", ""),
 
   // ── 导入频道健康检查（room-health）─────────────────────
   // 「在播」的判据是服务器自己转推出来的流有没有新画面；源断了房间下架，源恢复后自动重新上架

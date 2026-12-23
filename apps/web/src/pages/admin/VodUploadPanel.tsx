@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../../components/Modal";
 import TagPicker, { tagNamesOf, type TagRow } from "../../components/TagPicker";
 import { ApiError, get, post } from "../../lib/api";
+import VodAuditEventView from "./VodAuditEventView";
 import VodDedupModal from "./VodDedupModal";
+import VodLocalImportModal from "./VodLocalImportModal";
+import type { VodAuditItem } from "./vod-audit-labels";
 import {
   abortUpload,
   fetchVodUploadSettings,
@@ -14,7 +17,7 @@ import {
 } from "../../lib/vod-uploader";
 
 /**
- * 🎬 视频库（内容源管理的标签页）：把本地视频传到本站，后台处理完成后进影视库（会员专享，按标签筛选）。
+ * 视频库（独立页面 /admin/videos 的视频列表）：把本地视频传到本站，后台处理完成后进影视库（会员专享，按标签筛选）。
  *   - 上传：点选 / 拖拽，选多个就是批量；文件排队逐个传，每个文件内部分片并发，中断后重选同一文件能续传
  *   - 列表：传过的所有视频和状态（上传中 / 合并中 / 处理中 / 可播放 / 失败），有任务在跑时自动刷新
  */
@@ -42,6 +45,17 @@ interface UploadItem {
   playCount: number;
   progress: number | null;
   createdAt: number;
+  updatedAt: number;
+  uploadedBy: string | null;
+  uploaderName: string;
+  uploaderUsername: string;
+  sourceType: "web" | "local_import";
+  sourcePath: string | null;
+  sha256: string | null;
+  ext: string;
+  mime: string | null;
+  vcodec: string | null;
+  acodec: string | null;
 }
 
 /** 上传队列里的一行（刷新后 file 会变成 null，等用户重新选择同一个文件继续） */
@@ -194,6 +208,12 @@ function ProgressBar({ pct, color }: { pct: number; color?: string }) {
 
 /** 文件名去掉扩展名当默认标题 */
 const titleOfFile = (name: string) => name.replace(/\.[^.]+$/, "").slice(0, 128);
+
+const fmtTime = (ts: number) => (ts ? new Date(ts).toLocaleString("zh-CN", { hour12: false }) : "—");
+const sourceText = (t: UploadItem["sourceType"]) => (t === "local_import" ? "服务器导入" : "网页上传");
+const uploaderText = (it: UploadItem) =>
+  it.uploaderName || it.uploaderUsername || it.uploadedBy || "—";
+const statusLabel = (s: UploadStatus) => STATUS_OPTIONS.find((o) => o.value === s)?.label ?? s;
 
 export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]; onTagsChanged?: (tags: TagRow[]) => void }) {
   /* ---------------- 上传配置 ---------------- */
@@ -502,8 +522,16 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
   const [statusFilter, setStatusFilter] = useState<UploadStatus | "">("");
   const [tagFilter, setTagFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
+  const [uploaderFilter, setUploaderFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<"" | "web" | "local_import">("");
   const [categories, setCategories] = useState<string[]>([]);
+  const [uploaderOptions, setUploaderOptions] = useState<Array<{ id: string; name: string; username: string }>>([]);
   const [dedupOpen, setDedupOpen] = useState(false);
+  const [localImportOpen, setLocalImportOpen] = useState(false);
+  const [detailItem, setDetailItem] = useState<UploadItem | null>(null);
+  const [detailEvents, setDetailEvents] = useState<VodAuditItem[]>([]);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailErr, setDetailErr] = useState("");
   const [kwDraft, setKwDraft] = useState("");
   const [kw, setKw] = useState("");
   const [loading, setLoading] = useState(true);
@@ -527,16 +555,22 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
       if (statusFilter) qs.set("status", statusFilter);
       if (tagFilter) qs.set("tag", tagFilter);
       if (categoryFilter) qs.set("category", categoryFilter);
+      if (uploaderFilter) qs.set("uploader", uploaderFilter);
+      if (sourceFilter) qs.set("source", sourceFilter);
       if (kw) qs.set("kw", kw);
       qs.set("page", String(page));
       qs.set("pageSize", String(PAGE_SIZE));
       try {
-        const r = await get<{ total: number; items: UploadItem[]; categories?: string[] }>(
-          `/admin/vod-upload/list?${qs.toString()}`,
-        );
+        const r = await get<{
+          total: number;
+          items: UploadItem[];
+          categories?: string[];
+          uploaders?: Array<{ id: string; name: string; username: string }>;
+        }>(`/admin/vod-upload/list?${qs.toString()}`);
         setItems(r.items);
         setTotal(r.total);
         if (Array.isArray(r.categories)) setCategories(r.categories);
+        if (Array.isArray(r.uploaders)) setUploaderOptions(r.uploaders);
         setErr("");
         // 当前页被删空了就往前翻一页
         if (r.items.length === 0 && r.total > 0 && page > 1) setPage(Math.ceil(r.total / PAGE_SIZE));
@@ -546,7 +580,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
         setLoading(false);
       }
     },
-    [statusFilter, tagFilter, categoryFilter, kw, page],
+    [statusFilter, tagFilter, categoryFilter, uploaderFilter, sourceFilter, kw, page],
   );
   reloadRef.current = reload;
 
@@ -560,6 +594,23 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
     const t = window.setInterval(() => void reload({ silent: true }), POLL_MS);
     return () => window.clearInterval(t);
   }, [busy, reload]);
+
+  const openDetail = async (it: UploadItem) => {
+    setDetailItem(it);
+    setDetailEvents([]);
+    setDetailErr("");
+    setDetailLoading(true);
+    try {
+      const r = await get<{ items: VodAuditItem[] }>(
+        `/admin/vod-upload/audit?uploadId=${encodeURIComponent(it.id)}&pageSize=100`,
+      );
+      setDetailEvents(Array.isArray(r.items) ? r.items : []);
+    } catch (e) {
+      setDetailErr(friendlyError(e));
+    } finally {
+      setDetailLoading(false);
+    }
+  };
 
   /* ---------------- 编辑弹窗 ---------------- */
   const [editing, setEditing] = useState<UploadItem | null>(null);
@@ -673,7 +724,18 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
 
       {/* 上传区 */}
       <div className="card" data-testid="vod-upload-card">
-        <h3 style={{ marginTop: 0 }}>上传视频</h3>
+        <div className="flex wrap between" style={{ gap: 8, alignItems: "center", marginBottom: 10 }}>
+          <h3 style={{ margin: 0 }}>上传视频</h3>
+          <button
+            className="btn btn-sm"
+            disabled={!settings}
+            data-testid="vod-local-import-open"
+            title="从服务器项目目录 import/ 中选择文件或目录导入视频库"
+            onClick={() => setLocalImportOpen(true)}
+          >
+            从服务器导入
+          </button>
+        </div>
         {!settings ? (
           <div className="muted small">{settingsErr ? "读取上传配置失败" : "读取上传配置…"}</div>
         ) : (
@@ -878,7 +940,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
       {/* 视频库 */}
       <div className="card">
         <div className="flex wrap between" style={{ gap: 10, alignItems: "center", marginBottom: 12 }}>
-          <h3 style={{ margin: 0 }}>视频库</h3>
+          <h3 style={{ margin: 0 }}>视频列表</h3>
           <span className="flex wrap" style={{ gap: 8, alignItems: "center" }}>
             <select
               className="select"
@@ -933,6 +995,40 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                 </option>
               ))}
             </select>
+            <select
+              className="select"
+              style={{ width: 140 }}
+              value={uploaderFilter}
+              aria-label="按上传人筛选"
+              data-testid="vod-filter-uploader"
+              onChange={(e) => {
+                setUploaderFilter(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">全部上传人</option>
+              {uploaderOptions.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name || u.username || u.id}
+                  {u.username && u.name && u.name !== u.username ? `（@${u.username}）` : ""}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select"
+              style={{ width: 120 }}
+              value={sourceFilter}
+              aria-label="按上传来源筛选"
+              data-testid="vod-filter-source"
+              onChange={(e) => {
+                setSourceFilter(e.target.value as "" | "web" | "local_import");
+                setPage(1);
+              }}
+            >
+              <option value="">全部来源</option>
+              <option value="web">网页上传</option>
+              <option value="local_import">服务器导入</option>
+            </select>
             <input
               className="input"
               style={{ width: 190 }}
@@ -969,7 +1065,9 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
           <div className="empty">加载中…</div>
         ) : items.length === 0 ? (
           <div className="empty" style={{ padding: "36px 0" }}>
-            {statusFilter || tagFilter || categoryFilter || kw ? "没有符合条件的视频" : "还没有上传过视频：在上面选文件开始"}
+            {statusFilter || tagFilter || categoryFilter || uploaderFilter || sourceFilter || kw
+              ? "没有符合条件的视频"
+              : "还没有上传过视频：在上面选文件开始，或点「从服务器导入」"}
           </div>
         ) : (
           <>
@@ -981,7 +1079,6 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                   it.width && it.height ? `${it.width}×${it.height}` : "",
                   it.transcoded ? "已转码" : "",
                   it.category,
-                  it.createdAt ? new Date(it.createdAt).toLocaleString("zh-CN", { hour12: false }) : "",
                   it.playCount > 0 ? `▶ ${it.playCount}` : "",
                 ].filter(Boolean);
                 const tagText = tagNamesOf(tags, it.tagIds);
@@ -1026,6 +1123,20 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                           {it.fileName}
                           {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
                         </div>
+                        <div className="small muted" style={{ marginTop: 2, wordBreak: "break-all" }}>
+                          上传者：{uploaderText(it)}
+                          {it.uploaderName && it.uploaderUsername && it.uploaderName !== it.uploaderUsername
+                            ? `（@${it.uploaderUsername}）`
+                            : ""}
+                          {" · "}来源：{sourceText(it.sourceType)}
+                          {" · "}上传于 {fmtTime(it.createdAt)}
+                          {it.updatedAt && it.updatedAt !== it.createdAt
+                            ? ` · 更新于 ${fmtTime(it.updatedAt)}`
+                            : ""}
+                          {it.sourceType === "local_import" && it.sourcePath
+                            ? ` · 路径：${it.sourcePath}`
+                            : ""}
+                        </div>
                       </div>
                       <div style={{ width: 220, flexShrink: 0 }}>
                         <span
@@ -1057,6 +1168,9 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                             重试
                           </button>
                         )}
+                        <button className="btn btn-sm" onClick={() => void openDetail(it)} data-testid="vod-detail-open">
+                          详情
+                        </button>
                         <button className="btn btn-sm" onClick={() => openEdit(it)}>
                           编辑
                         </button>
@@ -1095,6 +1209,106 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
           onClose={() => setDedupOpen(false)}
           onDone={() => void reload({ silent: true })}
         />
+      )}
+
+      {localImportOpen && settings && (
+        <VodLocalImportModal
+          settings={settings}
+          category={category.trim() || "电影"}
+          tagIds={tagIds}
+          onClose={() => setLocalImportOpen(false)}
+          onDone={() => {
+            flash("已提交服务器导入任务，后台处理中");
+            if (page !== 1) setPage(1);
+            else void reload({ silent: true });
+          }}
+        />
+      )}
+
+      {detailItem && (
+        <Modal title="视频详情" onClose={() => setDetailItem(null)} width={760}>
+          <div
+            className="small"
+            style={{ display: "grid", gridTemplateColumns: "110px minmax(0, 1fr)", gap: "7px 12px" }}
+            data-testid="vod-detail-info"
+          >
+            {(
+              [
+                ["标题", detailItem.title],
+                [
+                  "状态",
+                  statusLabel(detailItem.status) + (detailItem.error ? `（${detailItem.error}）` : ""),
+                ],
+                ["分类", detailItem.category || "—"],
+                ["标签", tagNamesOf(tags, detailItem.tagIds) || "未设置"],
+                [
+                  "上传者",
+                  `${uploaderText(detailItem)}${
+                    detailItem.uploaderName &&
+                    detailItem.uploaderUsername &&
+                    detailItem.uploaderName !== detailItem.uploaderUsername
+                      ? `（@${detailItem.uploaderUsername}）`
+                      : ""
+                  }${detailItem.uploadedBy ? ` · ID：${detailItem.uploadedBy}` : ""}`,
+                ],
+                [
+                  "来源",
+                  sourceText(detailItem.sourceType) +
+                    (detailItem.sourceType === "local_import" && detailItem.sourcePath
+                      ? ` · ${detailItem.sourcePath}`
+                      : ""),
+                ],
+                ["上传时间", fmtTime(detailItem.createdAt)],
+                ["最近更新", fmtTime(detailItem.updatedAt)],
+                ["原文件", `${detailItem.fileName} · ${formatSize(detailItem.size)}`],
+                ["成品", detailItem.fileSize ? formatSize(detailItem.fileSize) : "—"],
+                ["时长", formatDuration(detailItem.durationMs) || "—"],
+                [
+                  "分辨率",
+                  detailItem.width && detailItem.height
+                    ? `${detailItem.width}×${detailItem.height}`
+                    : "—",
+                ],
+                [
+                  "编码",
+                  [detailItem.vcodec, detailItem.acodec].filter(Boolean).join(" / ") || "—",
+                ],
+                ["是否转码", detailItem.transcoded ? "是" : "否"],
+                ["播放次数", String(detailItem.playCount ?? 0)],
+                ["SHA-256", detailItem.sha256 || "—"],
+                ["上传 ID", detailItem.id],
+                ["影视 ID", detailItem.vodId || "—"],
+              ] as Array<[string, string]>
+            ).map(([label, value]) => (
+              <div key={label} style={{ display: "contents" }}>
+                <div className="muted">{label}</div>
+                <div style={{ wordBreak: "break-all" }}>{value}</div>
+              </div>
+            ))}
+          </div>
+
+          <h4 style={{ margin: "16px 0 8px" }}>审计时间线</h4>
+          {detailLoading ? (
+            <div className="empty" style={{ padding: "16px 0" }}>
+              正在读取审计记录…
+            </div>
+          ) : detailErr ? (
+            <div className="alert alert-error">{detailErr}</div>
+          ) : detailEvents.length === 0 ? (
+            <div className="muted small">暂无审计记录</div>
+          ) : (
+            <div style={{ display: "grid", gap: 8 }} data-testid="vod-detail-timeline">
+              {detailEvents.map((ev) => (
+                <VodAuditEventView key={ev.id} event={ev} compact />
+              ))}
+            </div>
+          )}
+          <div className="flex" style={{ gap: 8, marginTop: 14 }}>
+            <button className="btn btn-primary" style={{ marginLeft: "auto" }} onClick={() => setDetailItem(null)}>
+              关闭
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* 编辑弹窗：标题 / 分类 / 排序 / 标签（入库前改上传记录，入库后改影视条目） */}

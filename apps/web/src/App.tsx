@@ -48,6 +48,7 @@ const AdminModeration = lazy(
 );
 const AdminSettings = lazy(() => import("./pages/admin/AdminSettings"));
 const AdminContentSources = lazy(() => import("./pages/admin/AdminContentSources"));
+const AdminVideos = lazy(() => import("./pages/admin/AdminVideos"));
 
 function Loading() {
   return <div className="empty container">加载中…</div>;
@@ -182,7 +183,7 @@ function Shell() {
             <Route path="audit" element={<AdminAudit />} />
             <Route path="settings" element={<AdminSettings />} />
             <Route path="content" element={<AdminContentSources />} />
-            <Route path="videos" element={<Navigate to="/admin/content?tab=videos" replace />} />
+            <Route path="videos" element={<AdminVideos />} />
             {/* 旧链接兼容：/admin/vod 并入内容源管理页（重定向避免死链） */}
             <Route path="vod" element={<Navigate to="/admin/content" replace />} />
           </Route>

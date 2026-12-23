@@ -38,6 +38,9 @@ vi.mock("../config/config", async (importOriginal) => {
     config: {
       ...actual.config,
       vodDir: p.join(tmp.dir, "root"),
+      // 本地路径导入测试：导入根 / 删源根都指向同一个临时目录（对应 Docker 里同一宿主目录的双挂载）
+      vodImportDir: p.join(tmp.dir, "import"),
+      vodImportDeleteDir: p.join(tmp.dir, "import"),
       ffmpegPath: "ffmpeg",
       // 用 getter：个别用例要把 ffprobe 临时指到别处（见「ffprobe 真的没装」），平时都是空串
       get ffprobePath(): string {
@@ -571,5 +574,32 @@ describe.skipIf(!hasFfmpeg)("后台处理：真实 ffmpeg 跑完整链路", { ti
     await new Promise((r) => setTimeout(r, 200));
     expect(mockedCreate).not.toHaveBeenCalled();
     expect(fs.existsSync(F.partPath(id, 0))).toBe(true);
+  });
+
+  it("本地导入（local_import）：从只读导入目录复制源片处理入库；仅成功后按 delete_source 删除源文件", async () => {
+    const buf = fs.readFileSync(S("fast.mp4"));
+    const sha = createHash("sha256").update(buf).digest("hex");
+    const { id } = stage("fast.mp4", {
+      sha256: sha,
+      source_type: "local_import",
+      source_path: "sub/local-fast.mp4",
+      delete_source: 1,
+    });
+    // 本地导入没有分片目录：只把源文件放进导入根
+    fs.rmSync(F.partDir(id), { recursive: true, force: true });
+    const importFile = path.join(tmp.dir, "import", "sub", "local-fast.mp4");
+    fs.mkdirSync(path.dirname(importFile), { recursive: true });
+    fs.writeFileSync(importFile, buf);
+
+    const row = await run(new VodUploadProcessor(), id);
+    expect(row.status).toBe("ready");
+    expect(row.sha256).toBe(sha);
+    const out = outPath(id, row);
+    expect(fs.readFileSync(out).equals(buf)).toBe(true);
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+    // 处理成功 ready 且 delete_source=1：复制到视频库后删除导入源文件
+    expect(fs.existsSync(importFile)).toBe(false);
+    // 成品已改名成 video.mp4，files/<id> 里不留临时副本
+    expect(fs.readdirSync(F.fileDir(id))).toEqual(["video.mp4"]);
   });
 });

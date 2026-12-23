@@ -19,9 +19,9 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
   {
     to: "/admin/content",
     label: "📦 内容源管理",
-    perms: ["content.read", "content.import", "content.upload", "rooms.health"],
+    perms: ["content.read", "content.import", "rooms.health"],
   },
-  { to: "/admin/videos", label: "🎬 视频库", perms: ["content.upload"] },
+  { to: "/admin/videos", label: "🎬 视频库", perms: ["content.upload", "content.audit"] },
   { to: "/admin/rbac", label: "🔐 权限管理", perms: ["*"] },
   { to: "/admin/broadcast-apps", label: "📋 开播申请", perms: ["users.perms"] },
   {
@@ -75,8 +75,15 @@ export default function AdminLayout() {
     isSuperAdmin || perms.some((p) => hasAdminPerm(user?.permissions, p));
   const links = LINKS.filter((l) => visible(l.perms));
   // 直达一个自己没权限的页面：不渲染页面内容（接口会 403），给出明确提示
+  // 旧链接兼容：/admin/content?tab=videos 会由内容源管理页重定向到 /admin/videos；
+  // 只有 content.upload / content.audit 的账号也要先放行这个地址，不能卡在「没有权限」
+  const legacyVideosRedirect =
+    location.pathname === "/admin/content" &&
+    new URLSearchParams(location.search).get("tab") === "videos" &&
+    visible(["content.upload", "content.audit"]);
   const pageAllowed =
     isSuperAdmin ||
+    legacyVideosRedirect ||
     LINKS.some(
       (l) =>
         visible(l.perms) &&

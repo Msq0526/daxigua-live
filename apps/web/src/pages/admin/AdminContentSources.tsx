@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import Modal from "../../components/Modal";
 import BiliImportPanel from "../../components/BiliImportPanel";
 import DouyinManualPanel from "../../components/DouyinManualPanel";
@@ -18,15 +18,13 @@ import {
   type SubSyncFields,
   type SubSyncSummary,
 } from "./source-sync-label";
-import VodUploadPanel from "./VodUploadPanel";
-
 /**
- * 内容源管理（合并页）：🔗 直链内容（影视点播 + 外部直播源 合并）/ 🛠 平台遍历与标签 / 🎬 视频库 三 tab。
+ * 内容源管理（合并页）：直链内容（影视点播 + 外部直播源 合并）/ 平台遍历与标签 两个 tab。
+ * 视频库已独立为左侧「🎬 视频库」页面（/admin/videos）；旧地址 ?tab=videos 会重定向过去。
  * 直链内容 = 管理员填「名称+直链地址」的内容源，类型二选一：
  *   - 🎬 点播（mp4/m3u8 影片）：走 vod_sources，用户「影视」页观看，会员门禁不变
  *   - 🔴 直播（实时流）：走 external 自动建 redirect 房 + ffmpeg 拉流，弹幕/礼物封锁不变
  * 列表统一展示两类内容，类型 badge 区分；删除/编辑分别路由到 vod/external 既有接口。
- * 🎬 视频库 = 管理员把本地视频传到本站（权限 content.upload），不在这个直链列表里（它们的地址是 local:// 占位）。
  */
 
 /** 接口错误 → 友好中文（修复 not_authenticated 等英文码裸露在表单里的问题） */
@@ -1317,37 +1315,40 @@ function TagManagePanel({ tags, onChanged }: { tags: TagRow[]; onChanged: () => 
 
 /* ---------------- 合并页主体 ---------------- */
 
-type TabKey = "direct" | "tools" | "videos";
+type TabKey = "direct" | "tools";
 
-/** 主视图分区：内容管理默认展示，工具（平台遍历/标签）作为折叠入口；视频库只对有上传权限的管理员显示 */
+/** 主视图分区：内容源默认展示，平台遍历与标签作为第二个 tab */
 const TABS: { key: TabKey; label: string; perms: string[] }[] = [
   { key: "direct", label: "🔗 内容源", perms: ["content.read", "content.import", "rooms.health"] },
   { key: "tools", label: "🛠 平台遍历与标签", perms: ["rooms.tags", "content.import"] },
-  { key: "videos", label: "🎬 视频库", perms: ["content.upload"] },
 ];
 
+/** 兼容旧链接：内容源管理里原来的视频库 tab 已拆成独立页面 */
 export default function AdminContentSources() {
+  const [params] = useSearchParams();
+  if (params.get("tab") === "videos") return <Navigate to="/admin/videos" replace />;
+  return <AdminContentSourcesInner />;
+}
+
+function AdminContentSourcesInner() {
   const { isSuperAdmin, user } = useAuth();
   const [params, setParams] = useSearchParams();
-  // 三个标签页各有各的权限：只显示这个管理员用得了的（受限管理员可能只有「视频库」）
+  // 标签页各有各的权限：只显示这个管理员用得了的
   const visibleTabs = useMemo(
     () =>
       TABS.filter((t) => isSuperAdmin || t.perms.some((p) => hasAdminPerm(user?.permissions, p))),
     [isSuperAdmin, user],
   );
-  const firstTab = visibleTabs[0]?.key ?? "videos";
-  // ?tab=videos 直达（视频库的「预览」会带回来）；地址里的标签页看不了时落到第一个能看的
+  const firstTab = visibleTabs[0]?.key ?? "direct";
+  // 地址里的标签页看不了时落到第一个能看的
   const [tabRaw, setTabRaw] = useState<TabKey>(() => {
     const wanted = params.get("tab");
     return visibleTabs.some((t) => t.key === wanted) ? (wanted as TabKey) : firstTab;
   });
-  // 视频库里可能有上传任务在跑：切到别的标签页时只是隐藏、不卸载，回来还在
-  const [videosVisited, setVideosVisited] = useState(tabRaw === "videos");
   const tab: TabKey = visibleTabs.some((t) => t.key === tabRaw) ? tabRaw : firstTab;
   const [tags, setTags] = useState<TagRow[]>([]);
 
   const setTab = (key: TabKey) => {
-    if (key === "videos") setVideosVisited(true);
     setTabRaw(key);
     setParams(key === "direct" ? {} : { tab: key }, { replace: true });
   };
@@ -1368,7 +1369,6 @@ export default function AdminContentSources() {
       <div className="card" style={{ marginBottom: 18, padding: "14px 18px" }}>
         <p className="small" style={{ margin: 0, lineHeight: 1.9 }}>
           <strong>🔗 直链内容</strong>：管理员直接填名称+直链地址（<strong>🎬 点播</strong> mp4/m3u8 影片在「影视」页观看、会员专享；<strong>🔴 直播</strong> 实时流自动建直播间拉流、出现在直播广场），保存前服务端先探测可达性；<strong>🏷 标签</strong>：添加时可多选，用户在影视页/精彩直播按标签筛选；
-          <strong>🎬 视频库</strong>：把本地视频传到本站，后台自动处理成通用格式后进影视页（同样是会员专享、按标签筛选）；
           <strong>🤖 TVBox 订阅</strong>：填订阅地址自动解析导入频道直播间（逐条预检，不可达跳过），删除订阅时直播间一并删除；<strong>📺 哔哩哔哩 / 🦌 虎牙 / 🐟 斗鱼</strong>：一键遍历平台公开直播列表，自动建源/建直播间并推流（自动归入对应平台标签）；<strong>🎵 抖音</strong>：无公开列表接口，支持批量粘贴直播间直链逐个接入。
         </p>
       </div>
@@ -1387,31 +1387,23 @@ export default function AdminContentSources() {
         ))}
       </div>
 
-      {tab !== "videos" && (
-        <div style={{ display: "grid", gap: 18 }}>
-          {tab === "direct" && (
-            <>
-              <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />
-              <TvboxPanel />
-            </>
-          )}
-          {tab === "tools" && (
-            <>
-              <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={reloadTags} />
-              <BiliImportPanel platform="huya" label="虎牙" emoji="🦌" onChanged={reloadTags} />
-              <BiliImportPanel platform="douyu" label="斗鱼" emoji="🐟" onChanged={reloadTags} />
-              <DouyinManualPanel onChanged={reloadTags} />
-              <TagManagePanel tags={tags} onChanged={reloadTags} />
-            </>
-          )}
-        </div>
-      )}
-      {/* 视频库：打开过一次就常驻（隐藏而非卸载），上传任务不会因为切标签页而中断 */}
-      {videosVisited && (
-        <div style={{ display: tab === "videos" ? "block" : "none" }}>
-          <VodUploadPanel tags={tags} onTagsChanged={reloadTags} />
-        </div>
-      )}
+      <div style={{ display: "grid", gap: 18 }}>
+        {tab === "direct" && (
+          <>
+            <DirectLinksPanel tags={tags} onTagsChanged={reloadTags} />
+            <TvboxPanel />
+          </>
+        )}
+        {tab === "tools" && (
+          <>
+            <BiliImportPanel platform="bili" label="哔哩哔哩" emoji="📺" onChanged={reloadTags} />
+            <BiliImportPanel platform="huya" label="虎牙" emoji="🦌" onChanged={reloadTags} />
+            <BiliImportPanel platform="douyu" label="斗鱼" emoji="🐟" onChanged={reloadTags} />
+            <DouyinManualPanel onChanged={reloadTags} />
+            <TagManagePanel tags={tags} onChanged={reloadTags} />
+          </>
+        )}
+      </div>
     </div>
   );
 }

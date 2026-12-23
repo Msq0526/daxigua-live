@@ -52,6 +52,7 @@ export const PERMISSION_OPTIONS = [
   "content.write",
   "content.import",
   "content.upload",
+  "content.audit",
   "audit.read",
 ] as const;
 
@@ -103,6 +104,7 @@ export const PERMISSION_LABELS: Record<string, string> = {
   "content.write": "内容管理 › 编辑影视库",
   "content.import": "内容管理 › 导入直播源 / 订阅",
   "content.upload": "内容管理 › 上传视频 / 视频库",
+  "content.audit": "内容管理 › 查看视频库上传历史 / 审计",
   "audit.read": "审计日志",
 };
 
