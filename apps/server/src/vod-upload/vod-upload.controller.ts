@@ -111,23 +111,33 @@ export class AdminVodUploadController {
 }
 
 /**
- * 播放：地址形如 /api/vod-media/<影视id>/<令牌>/video，每次请求都校验令牌（12 小时有效、绑定这一条视频）。
+ * 播放：地址形如 /api/vod-media/<影视id>/<令牌>/video.mp4（兼容旧版 /video），
+ * 令牌 6~12 小时有效、绑定这一条视频；同一时间窗口内所有观众拿到同一个 URL，
+ * 配合 public 缓存头让 CDN 跨用户缓存（扩展名方便 CDN 按静态视频规则识别）。
  * 不走登录态：网页播放器和 App 都不带请求头，凭据在地址里。sendFile 自带断点续传（Range），可以拖进度条。
  */
 @Controller("vod-media")
 export class VodMediaController {
   constructor(private readonly uploads: VodUploadService) {}
 
-  @Get(":id/:token/video")
-  async video(@Param("id") id: string, @Param("token") token: string, @Res() res: Response) {
+  @Get(":id/:token/:file")
+  async video(
+    @Param("id") id: string,
+    @Param("token") token: string,
+    @Param("file") file: string,
+    @Res() res: Response,
+  ) {
+    if (!/^video(?:\.(?:mp4|webm))?$/.test(file)) {
+      throw new BizException(ErrorCode.NOT_FOUND, "视频文件不存在", 404);
+    }
     if (!(await this.uploads.verifyMediaToken(token, id))) {
       throw new BizException(ErrorCode.FORBIDDEN, "播放地址无效或已过期，请重新打开影片", 403);
     }
-    const file = await this.uploads.resolveMediaFile(id);
-    if (!file) throw new BizException(ErrorCode.NOT_FOUND, "视频文件不存在", 404);
-    // no-transform：不让 gzip 中间件碰视频流；私有缓存一小时，拖回去看不用重新下
-    res.setHeader("Cache-Control", "private, max-age=3600, no-transform");
-    sendMediaFile(res, file, "视频文件不存在");
+    const media = await this.uploads.resolveMediaFile(id);
+    if (!media) throw new BizException(ErrorCode.NOT_FOUND, "视频文件不存在", 404);
+    // no-transform：不让 gzip 中间件碰视频流；同一 URL 允许 CDN / 浏览器共享缓存一小时
+    res.setHeader("Cache-Control", "public, max-age=3600, no-transform");
+    sendMediaFile(res, media, "视频文件不存在");
   }
 }
 

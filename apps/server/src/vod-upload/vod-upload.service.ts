@@ -6,7 +6,7 @@ import { ErrorCode } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { getBizConfig } from "../common/config-store";
 import { BizException } from "../common/errors";
-import { signJwt, verifyJwt } from "../common/jwt";
+import { signSharedJwt, verifyJwt } from "../common/jwt";
 import { exec, q, q1 } from "../common/mysql";
 import { getAppBaseUrl } from "../common/runtime-config";
 import { listContentTagsBatch } from "../tags/tag-store";
@@ -20,6 +20,9 @@ import * as U from "./vod-upload.util";
  * 后台上传视频：上传会话（分片 → 合并 → 后台处理）+ 视频库管理 + 播放地址签发。
  * 文件读写在 vod-upload-files.ts，后台处理在 vod-upload-process.ts。
  */
+
+/** 播放地址 token 的时间窗口（秒）：同一窗口内所有观众拿到同一个 URL，CDN 才能跨用户缓存 */
+export const VOD_SHARED_TOKEN_WINDOW_S = 6 * 3600;
 
 export interface InitUploadInput {
   fileName?: string;
@@ -480,11 +483,13 @@ export class VodUploadService {
   }
 
   /**
-   * 给会员签发播放地址（调用方已做过会员校验）：地址里带 12 小时有效的签名令牌，
-   * 网页播放器和 App 都不带请求头，凭据只能放在地址里。
+   * 给会员签发播放地址（调用方已做过会员校验）：网页播放器和 App 都不带请求头，凭据放在地址里。
+   * 地址做成「按 6 小时窗口共享」的稳定 URL（同一视频所有观众拿到同一个 token）+ 带 .mp4/.webm 扩展名，
+   * 这样 CDN 可以跨观众缓存整段视频，而不是每个观众一个 URL、全部回源 Node。
    * base 是站点地址，按「这次请求访问的主机」给（见 site-base.ts）：不传用配置的站点对外地址。
    */
   async signPlayUrl(vodId: string, userId: string, base?: string): Promise<string> {
+    void userId; // 会员资格由调用方在签发前校验；媒体地址本身不再绑定具体用户（与原先的校验口径一致）
     const row = await getUploadByVodId(vodId);
     if (!row) throw new BizException(ErrorCode.NOT_FOUND, "影片不存在", 404);
     if (row.status !== "ready" || !row.filePath) {
@@ -493,8 +498,12 @@ export class VodUploadService {
         row.status === "failed" ? "这个视频处理失败，暂时无法观看" : "这个视频还在处理中，请稍后再看",
       );
     }
-    const token = await signJwt({ sub: userId, scope: "vod", vod: vodId }, U.MEDIA_TOKEN_TTL_S);
-    return `${(base ?? (await getAppBaseUrl())).replace(/\/+$/, "")}/api/vod-media/${vodId}/${token}/video`;
+    const token = await signSharedJwt(
+      { sub: "shared", scope: "vod", vod: vodId },
+      VOD_SHARED_TOKEN_WINDOW_S,
+    );
+    const ext = /\.webm$/i.test(row.filePath) ? "webm" : "mp4";
+    return `${(base ?? (await getAppBaseUrl())).replace(/\/+$/, "")}/api/vod-media/${vodId}/${token}/video.${ext}`;
   }
 
   /** 播放地址里的令牌是否有效且指向这一条视频 */

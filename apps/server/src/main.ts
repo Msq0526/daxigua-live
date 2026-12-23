@@ -16,6 +16,11 @@ import { WEB_DIST_DIR } from "./common/web-dist";
 import { config } from "./config/config";
 import { buildCorsOptions } from "./config/cors";
 import { authorizeStreamPath, streamPathOf } from "./common/play-session";
+import {
+  HLS_SEGMENT_CACHE_SECONDS,
+  injectHlsAuth,
+  verifyHlsSharedToken,
+} from "./common/hls-cdn";
 import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
 import { Logger } from "@nestjs/common";
 
@@ -63,29 +68,6 @@ process.on("uncaughtException", (e: NodeJS.ErrnoException) => {
 // setGlobalDispatcher(new EnvHttpProxyAgent());
 
 /**
- * 给播放列表里的每个地址续上凭据：主列表 → 子列表 → 分片，全是相对地址，
- * 相对地址不会继承父请求的查询串，所以必须在列表正文里把 tok 带下去。
- * 绝对地址（指向第三方域名的源）不带——凭据不能泄露给外部服务器。
- */
-function appendTok(uri: string, tok: string): string {
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(uri)) return uri;
-  return `${uri}${uri.includes("?") ? "&" : "?"}tok=${encodeURIComponent(tok)}`;
-}
-
-function injectTok(manifest: string, tok: string): string {
-  return manifest
-    .split(/\r?\n/)
-    .map((line) => {
-      const t = line.trim();
-      if (!t) return line;
-      // 标签行：#EXT-X-MEDIA / #EXT-X-MAP / #EXT-X-KEY / #EXT-X-PART / #EXT-X-PRELOAD-HINT 里的 URI="…"
-      if (t.startsWith("#")) return line.replace(/\bURI="([^"]*)"/g, (_m, uri: string) => `URI="${appendTok(uri, tok)}"`);
-      return appendTok(t, tok);
-    })
-    .join("\n");
-}
-
-/**
  * /hls 反向代理到 MediaMTX（fetch 实现 + 服务端 cookie jar）——同时是 HLS 的播放鉴权关口。
  * MediaMTX v1.21+ 的 HLS 有两级 cookie：
  *   1) 首次请求 302 + Set-Cookie: cookieCheck=…（证明客户端能存 cookie）；
@@ -95,8 +77,9 @@ function injectTok(manifest: string, tok: string): string {
  * 媒体流无个性化），对浏览器/hls.js/生产 HTTP 部署完全透明。
  * 会话失效（MediaMTX 超时回收）时自动重走 302 流程刷新。
  *
- * 鉴权：每个请求都必须带 ?tok=<播放会话>，且这路流在该会话的授权范围内
- * （此前流地址对任何人开放：拿到地址就能用任意播放器一直看，试看 / 付费房 / 私密房形同虚设）。
+ * 鉴权：播放列表（.m3u8）必须带个人 ?tok=<播放会话>，且这路流在该会话的授权范围内；
+ * 分片 / 初始化段接受播放列表注入的流级共享短时凭据 ?st=&sb=（同一路流所有观众 URL 相同，
+ * 才能让 CDN 跨观众缓存分片；细节见 common/hls-cdn.ts）或旧的个人 tok。
  */
 let hlsJar = ""; // cookie jar（服务端统一会话；进程级缓存）
 let hlsJarAt = 0;
@@ -189,9 +172,23 @@ function hlsProxy(target: string) {
       const full = new URL(req.originalUrl, "http://local");
       const url = new URL(req.url, "http://local");
       const tok = full.searchParams.get("tok");
-      url.searchParams.delete("tok"); // 凭据不往上游带（上游是本机 MediaMTX，不需要）
+      const st = full.searchParams.get("st");
+      const sb = full.searchParams.get("sb");
+      // 凭据不往上游带（上游是本机 MediaMTX，不需要）
+      url.searchParams.delete("tok");
+      url.searchParams.delete("st");
+      url.searchParams.delete("sb");
       const streamPath = streamPathOf(full.pathname);
-      if (!streamPath || !tok || !(await authorizeStreamPath(streamPath, tok))) {
+      const isPlaylistReq = /\.m3u8$/i.test(full.pathname) || /\.m3u8$/i.test(url.pathname);
+      let allowed = false;
+      if (streamPath && isPlaylistReq) {
+        // 播放列表必须用个人播放会话鉴权（CDN 不缓存，试看 / 付费拦截实时生效）
+        allowed = !!tok && (await authorizeStreamPath(streamPath, tok));
+      } else if (streamPath) {
+        if (tok && (await authorizeStreamPath(streamPath, tok))) allowed = true;
+        else if (verifyHlsSharedToken(streamPath, st, sb)) allowed = true;
+      }
+      if (!streamPath || !allowed) {
         if (!res.headersSent) {
           res.writeHead(403, { "content-type": "text/plain", "cache-control": "no-store" });
         }
@@ -210,16 +207,25 @@ function hlsProxy(target: string) {
         if (["content-length", "content-encoding", "transfer-encoding", "connection", "set-cookie"].includes(k)) return;
         out[k] = v;
       });
-      // 带凭据的响应只允许浏览器私有缓存，不进共享缓存
-      out["cache-control"] = "private, max-age=30";
       const contentType = resp.headers.get("content-type") ?? "";
-      if (contentType.includes("mpegurl")) {
-        // 播放列表：把凭据续到里面的每个子地址上
+      const isPlaylist =
+        contentType.includes("mpegurl") || /\.m3u8$/i.test(url.pathname);
+      if (isPlaylist) {
+        // 播放列表：个人 tok 鉴权、不缓存；子播放列表继续带 tok，分片换成流级共享短时凭据
+        out["cache-control"] = "no-store";
         const manifest = await resp.text();
-        res.writeHead(resp.status, { ...out, "cache-control": "no-store" });
-        res.end(resp.ok ? injectTok(manifest, tok) : manifest);
+        res.writeHead(resp.status, out);
+        res.end(
+          resp.ok && tok && streamPath
+            ? injectHlsAuth(manifest, tok, streamPath)
+            : manifest,
+        );
         return;
       }
+      // 分片 / 初始化段：URL 对同一路流的所有观众一致，允许 CDN 共享缓存（短 TTL）
+      out["cache-control"] = resp.ok
+        ? `public, max-age=${HLS_SEGMENT_CACHE_SECONDS}`
+        : "no-store";
       res.writeHead(resp.status, out);
       await pipeBody(resp, res);
     } catch {

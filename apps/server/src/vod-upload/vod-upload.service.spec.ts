@@ -500,7 +500,7 @@ describe("播放地址", () => {
   it("会员拿到带签名令牌的本站地址；令牌只对这一条视频、且校验得出签发人", async () => {
     const { id } = await makeReady();
     const url = await svc.signPlayUrl("vod_1", "u_member");
-    expect(url).toMatch(/^https:\/\/live\.example\.com\/api\/vod-media\/vod_1\/[\w-]+\.[\w-]+\.[\w-]+\/video$/);
+    expect(url).toMatch(/^https:\/\/live\.example\.com\/api\/vod-media\/vod_1\/[\w-]+\.[\w-]+\.[\w-]+\/video\.mp4$/);
     const token = url.split("/")[6]!;
     expect(await svc.verifyMediaToken(token, "vod_1")).toBe(true);
     expect(await svc.verifyMediaToken(token, "vod_other")).toBe(false);
@@ -511,10 +511,18 @@ describe("播放地址", () => {
     expect(await svc.verifyMediaToken(await signJwt({ sub: "u", scope: "session" }), "vod_1")).toBe(false);
   });
 
+  it("同一时间窗口内不同用户拿到的播放地址完全一致（CDN 可跨用户缓存）", async () => {
+    await makeReady();
+    const a = await svc.signPlayUrl("vod_1", "u_a");
+    const b = await svc.signPlayUrl("vod_1", "u_b");
+    expect(a).toBe(b);
+    expect(a).toMatch(/\/video\.mp4$/);
+  });
+
   it("调用方给了站点地址（用户这次访问的主机）：地址按它拼，令牌照常有效", async () => {
     await makeReady();
     const url = await svc.signPlayUrl("vod_1", "u_member", "https://backup.example.com:8443/");
-    expect(url).toMatch(/^https:\/\/backup\.example\.com:8443\/api\/vod-media\/vod_1\/[\w-]+\.[\w-]+\.[\w-]+\/video$/);
+    expect(url).toMatch(/^https:\/\/backup\.example\.com:8443\/api\/vod-media\/vod_1\/[\w-]+\.[\w-]+\.[\w-]+\/video\.mp4$/);
     expect(await svc.verifyMediaToken(url.split("/")[6]!, "vod_1")).toBe(true);
   });
 

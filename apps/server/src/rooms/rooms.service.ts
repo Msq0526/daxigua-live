@@ -45,7 +45,7 @@ import { VipService } from "../vip/vip.service";
 
 /** 生成 WHEP 播放地址（WebRTC 低延迟）；未配置前缀则返回 undefined（自动回落 HLS） */
 function buildWhepUrl(path: string | undefined): string | undefined {
-  if (!path) return undefined;
+  if (!path || config.webrtcPlaybackEnabled === false) return undefined;
   const base = (config.webrtcBaseUrl ?? "").replace(/\/+$/, "");
   return base ? `${base}/${path}/whep` : undefined;
 }

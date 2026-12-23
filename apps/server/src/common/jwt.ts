@@ -27,6 +27,27 @@ export async function signJwt(
     .sign(secret());
 }
 
+/**
+ * 按时间窗口生成确定性的 JWT：同一个窗口内所有人签出来的 token 完全一致，
+ * 用于需要 CDN 跨用户共享缓存的媒体地址（如上传视频的播放地址）。
+ * 过期时间对齐到窗口边界后的下一窗口（有效期 1~2 个窗口），窗口默认 6 小时。
+ */
+export async function signSharedJwt(
+  payload: JwtPayload,
+  windowSeconds = 6 * 3600,
+): Promise<string> {
+  const w = Math.max(1, Math.floor(windowSeconds));
+  const now = Math.floor(Date.now() / 1000);
+  const bucket = Math.floor(now / w);
+  const iat = bucket * w;
+  const exp = (bucket + 2) * w;
+  return new SignJWT(payload as Record<string, unknown>)
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt(iat)
+    .setExpirationTime(exp)
+    .sign(secret());
+}
+
 export async function verifyJwt(token: string): Promise<JwtPayload | null> {
   try {
     const { payload } = await jwtVerify(token, secret());

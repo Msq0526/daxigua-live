@@ -72,6 +72,9 @@ export default function Player({
   const hlsRef = useRef<Hls | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const mpegtsRef = useRef<MpegtsPlayer | null>(null);
+  /** 这次会话已经判定 WebRTC 走不通 / 卡住：后续重试直接走 HLS（更稳，也能吃 CDN） */
+  const forceHlsRef = useRef(false);
+  const srcKeyRef = useRef("");
 
   /** 销毁 mpegts 播放器实例（换源/重试/卸载共用） */
   const destroyMpegts = useCallback(() => {
@@ -114,18 +117,32 @@ export default function Player({
     const pc = new RTCPeerConnection({ iceServers: [] });
     pcRef.current = pc;
     let deadTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimers = () => {
+      if (deadTimer) clearTimeout(deadTimer);
+      deadTimer = undefined;
+      if (connectTimer) clearTimeout(connectTimer);
+      connectTimer = undefined;
+    };
+    const fail = () => {
+      clearTimers();
+      if (sessionRef.current === sid) onDead();
+    };
+    // ICE 连不上时 connectionState 可能长时间停在 connecting：给个硬超时，别让观众一直对着转圈等
+    connectTimer = setTimeout(() => {
+      if (sessionRef.current === sid && pc.connectionState !== "connected") fail();
+    }, 5000);
     // 看的过程中连接断了要有人管：之前只管「建连失败」，连上以后再断就是一直黑屏
     pc.onconnectionstatechange = () => {
       if (sessionRef.current !== sid) return;
       const st = pc.connectionState;
       if (st === "connected") {
-        if (deadTimer) clearTimeout(deadTimer);
-        deadTimer = undefined;
+        clearTimers();
       } else if (st === "failed" || st === "closed") {
-        onDead();
+        fail();
       } else if (st === "disconnected" && !deadTimer) {
         // disconnected 多数是网络抖动，几秒内会自己恢复；恢复不了再回落
-        deadTimer = setTimeout(onDead, 3000);
+        deadTimer = setTimeout(fail, 3000);
       }
     };
     pc.addTransceiver("video", { direction: "recvonly" });
@@ -168,10 +185,17 @@ export default function Player({
     // 被拦停：什么都不拉。HLS 每个请求服务端都会拒；WebRTC 连接一旦建立服务端没法主动掐断，
     // 所以这里必须由客户端主动断开（不能只盖一层付费墙让声音继续播）
     if (!video || !src || blocked) return;
+    // 换了播放地址 / WHEP 地址：重新允许尝试 WebRTC；同一地址的卡顿重试则沿用已经选定的稳定链路
+    const srcKey = `${src}|${whepUrl ?? ""}`;
+    if (srcKeyRef.current !== srcKey) {
+      srcKeyRef.current = srcKey;
+      forceHlsRef.current = false;
+    }
     const sid = ++sessionRef.current;
     clearTimeout(retryRef.current);
     setStatus("connecting");
     setQualityMenu(false);
+    if (forceHlsRef.current && whepUrl) setTransport("hls");
     hlsRef.current?.destroy();
     hlsRef.current = null;
     pcRef.current?.close();
@@ -282,6 +306,7 @@ export default function Player({
     const fallBackToHls = () => {
       if (sessionRef.current !== sid || fellBack) return;
       fellBack = true;
+      forceHlsRef.current = true;
       pcRef.current?.close();
       pcRef.current = null;
       video.srcObject = null;
@@ -289,7 +314,7 @@ export default function Player({
       setStatus("connecting"); // 切换期间先转圈，HLS 出画面后 playing 事件会改回来
       useHls();
     };
-    if (whepUrl && typeof RTCPeerConnection !== "undefined") {
+    if (!forceHlsRef.current && whepUrl && typeof RTCPeerConnection !== "undefined") {
       startWhep(sid, fallBackToHls)
         .then(() => {
           if (sessionRef.current === sid) {
@@ -375,6 +400,8 @@ export default function Player({
       }
       if (Date.now() - lastMoveAt >= STALL_MS) {
         lastMoveAt = Date.now();
+        // WebRTC 连着但画面一直不动：下次重试直接回落 HLS（CDN 可缓存、更稳），别一直在 WHEP 上打转
+        if (pcRef.current) forceHlsRef.current = true;
         startRef.current();
       }
     }, 2000);

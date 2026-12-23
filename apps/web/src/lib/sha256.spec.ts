@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { Sha256, sha256File } from "./sha256";
+import { Sha256, sha256File, sha256FileInWorker } from "./sha256";
 
 const nodeHash = (buf: Uint8Array): string => createHash("sha256").update(buf).digest("hex");
 
@@ -44,5 +44,22 @@ describe("增量 SHA-256", () => {
     const ctrl = new AbortController();
     ctrl.abort();
     await expect(sha256File(file, { chunkSize: 128, signal: ctrl.signal })).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("sha256FileInWorker：无 Worker 环境回落主线程，结果和进度一致", async () => {
+    const data = Uint8Array.from({ length: 500 }, (_, i) => (i * 7 + 3) & 0xff);
+    const file = {
+      size: data.length,
+      slice: (start: number, end: number) => ({
+        arrayBuffer: async () => data.slice(start, end).buffer,
+      }),
+    } as unknown as Blob;
+    const progress: number[] = [];
+    const got = await sha256FileInWorker(file, {
+      chunkSize: 100,
+      onProgress: (done) => progress.push(done),
+    });
+    expect(got).toBe(nodeHash(data));
+    expect(progress).toEqual([100, 200, 300, 400, 500]);
   });
 });

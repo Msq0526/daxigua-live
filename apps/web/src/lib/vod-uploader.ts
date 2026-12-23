@@ -1,5 +1,5 @@
 import { API_BASE, ApiError, get, post } from "./api";
-import { sha256File } from "./sha256";
+import { sha256FileInWorker } from "./sha256";
 
 /**
  * 后台上传视频（视频库）的浏览器端：把本地文件切片逐个传给服务端。
@@ -207,7 +207,7 @@ export class VodUploader {
     try {
       this.setStage("preparing");
       // 上传前先算哈希：服务端按哈希查重，重复的直接拒绝（还没有传任何分片）
-      const sha256 = await sha256File(this.file, {
+      const sha256 = await sha256FileInWorker(this.file, {
         onProgress: (done, total) => this.cb.onHashProgress?.(done, total),
         signal: ctrl.signal,
       });
@@ -233,7 +233,7 @@ export class VodUploader {
       this.inflight.clear();
 
       this.setStage("uploading");
-      const workers = Math.max(1, Math.min(this.opts.concurrency ?? 2, todo.length));
+      const workers = Math.max(1, Math.min(this.opts.concurrency ?? 4, todo.length));
       let next = 0;
       const runWorker = async () => {
         while (next < todo.length && !ctrl.signal.aborted) {

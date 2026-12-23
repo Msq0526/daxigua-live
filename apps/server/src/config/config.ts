@@ -127,6 +127,9 @@ export const config = {
   streamProvider: env("STREAM_PROVIDER", "selfhosted"),
   // WebRTC(WHEP) 播放地址前缀：本地默认直连 MediaMTX:8889；生产可设为 nginx 反代的 /whep
   webrtcBaseUrl: env("WEBRTC_BASE_URL", "http://localhost:8889"),
+  // 是否下发 WHEP 地址（默认开）。WebRTC 媒体走 UDP 直连源站、不能走 CDN；
+  // 设 WEBRTC_PLAYBACK_ENABLED=false 可强制客户端走 HLS（可被 CDN 缓存）
+  webrtcPlaybackEnabled: env("WEBRTC_PLAYBACK_ENABLED", "true") !== "false",
   mediamtxApi: env("MEDIAMTX_API", "http://localhost:9997"),
   mediamtxAuthHook: env("MEDIAMTX_AUTH_HOOK", "http://localhost:3000/api/stream/hook"),
   muxTokenId: env("MUX_TOKEN_ID", ""),
