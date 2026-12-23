@@ -21,6 +21,7 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
     label: "📦 内容源管理",
     perms: ["content.read", "content.import", "content.upload", "rooms.health"],
   },
+  { to: "/admin/videos", label: "🎬 视频库", perms: ["content.upload"] },
   { to: "/admin/rbac", label: "🔐 权限管理", perms: ["*"] },
   { to: "/admin/broadcast-apps", label: "📋 开播申请", perms: ["users.perms"] },
   {

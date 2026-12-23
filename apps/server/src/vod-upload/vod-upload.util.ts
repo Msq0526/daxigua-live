@@ -349,3 +349,53 @@ export function parseOutTimeSeconds(text: string): number | null {
 }
 
 export { MB };
+
+/** 视频查重清理的候选条目 */
+export interface UploadDedupCandidate {
+  id: string;
+  title: string;
+  fileName: string;
+  category: string;
+  size: number;
+  fileSize: number | null;
+  durationMs: number | null;
+  status: string;
+  vodId: string | null;
+  cover: string | null;
+  playCount: number;
+  createdAt: number;
+  sha256: string;
+}
+
+export interface UploadDedupGroup {
+  sha256: string;
+  /** 建议保留的条目：优先已入库（ready）、最早创建的那条 */
+  keepId: string;
+  items: UploadDedupCandidate[];
+}
+
+/**
+ * 按 SHA-256 给视频分组，只返回至少 2 条的重组；
+ * 每组内 ready 优先、创建时间早的优先，第一条作为建议保留项。
+ */
+export function groupDuplicateUploads(rows: UploadDedupCandidate[]): UploadDedupGroup[] {
+  const bySha = new Map<string, UploadDedupCandidate[]>();
+  for (const r of rows) {
+    const sha = String(r.sha256 ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha)) continue;
+    const list = bySha.get(sha) ?? [];
+    list.push(r);
+    bySha.set(sha, list);
+  }
+  const groups: UploadDedupGroup[] = [];
+  for (const [sha256, list] of bySha) {
+    if (list.length < 2) continue;
+    const items = [...list].sort((a, b) => {
+      const sa = a.status === 'ready' ? 0 : 1;
+      const sb = b.status === 'ready' ? 0 : 1;
+      return sa - sb || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+    });
+    groups.push({ sha256, keepId: items[0]!.id, items });
+  }
+  return groups.sort((a, b) => b.items.length - a.items.length || a.sha256.localeCompare(b.sha256));
+}

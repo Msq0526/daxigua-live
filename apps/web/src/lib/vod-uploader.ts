@@ -226,42 +226,97 @@ export class VodUploader {
       );
       this.uploadId = init.id;
       this.cb.onInit?.({ uploadId: init.id, resumed: !!init.resumed });
-      const plan = planChunks(this.file.size, init.chunkSize || settings.chunkSize);
-      const todo = missingIndexes(init.received, plan.length);
-      this.ackBytes = this.file.size;
-      for (const i of todo) this.ackBytes -= plan[i]!.end - plan[i]!.start;
-      this.inflight.clear();
-
-      this.setStage("uploading");
-      const workers = Math.max(1, Math.min(this.opts.concurrency ?? 4, todo.length));
-      let next = 0;
-      const runWorker = async () => {
-        while (next < todo.length && !ctrl.signal.aborted) {
-          const index = todo[next++]!;
-          await this.sendWithRetry(plan[index]!, ctrl.signal);
-        }
-      };
-      try {
-        await Promise.all(Array.from({ length: workers }, () => runWorker()));
-      } catch (e) {
-        // 任一个出错就整体停：掐掉其它的片，再把原因抛出去
-        ctrl.abort();
-        throw e;
-      }
-      if (ctrl.signal.aborted) throw new UploadPaused();
-
-      this.setStage("completing");
-      await post("/admin/vod-upload/complete", { id: init.id });
-      this.setStage("done");
+      await this.uploadRemaining(init.id, init.received, init.chunkSize || settings.chunkSize, ctrl);
       return { uploadId: init.id };
     } catch (e) {
-      // 暂停不是失败（算哈希中途被 pause() 掐断抛 AbortError，统一转成 UploadPaused）；
-      // 注意不能看 ctrl.signal.aborted：分片出错时也会 abort 其它分片，那种是失败
-      const paused = e instanceof UploadPaused || (e instanceof Error && e.name === "AbortError");
-      this.setStage(paused ? "paused" : "failed");
-      if (paused && !(e instanceof UploadPaused)) throw new UploadPaused();
+      throw this.failStage(e);
+    }
+  }
+
+  /**
+   * 刷新页面后重新选中同一个文件时续传：直接复用服务端已有的上传会话（uploadId），
+   * 跳过重新算 SHA-256 和 init 查重，只补传服务端还缺的分片。找不到会话时抛 404，由调用方回落到 start()。
+   */
+  async resume(uploadId: string, settings: VodUploadSettings): Promise<{ uploadId: string }> {
+    const ctrl = new AbortController();
+    this.ctrl = ctrl;
+    try {
+      this.setStage("preparing");
+      this.uploadId = uploadId;
+      const st = await get<{
+        id: string;
+        status: string;
+        received: number[];
+        chunkSize?: number;
+        total?: number;
+      }>(`/admin/vod-upload/status?uploadId=${encodeURIComponent(uploadId)}`);
+      if (st.status !== "uploading") {
+        throw new ApiError(
+          409,
+          st.status === "ready" || st.status === "processing"
+            ? "该视频已经在后台处理或已完成，请在下方视频库查看"
+            : "这个上传任务已结束，请重新选择文件上传",
+        );
+      }
+      if (st.total && st.total > 0 && st.total !== this.file.size) {
+        throw new ApiError(409, "重新选择的文件大小与原上传不一致，请选择原文件");
+      }
+      const received = Array.isArray(st.received) ? st.received : [];
+      this.cb.onInit?.({ uploadId, resumed: received.length > 0 });
+      await this.uploadRemaining(
+        uploadId,
+        received,
+        Number(st.chunkSize) || settings.chunkSize,
+        ctrl,
+      );
+      return { uploadId };
+    } catch (e) {
+      throw this.failStage(e);
+    }
+  }
+
+  /** 统一处理暂停 / 失败状态（分片出错会 abort 其它分片，只有 UploadPaused / AbortError 算暂停） */
+  private failStage(e: unknown): never {
+    const paused = e instanceof UploadPaused || (e instanceof Error && e.name === "AbortError");
+    this.setStage(paused ? "paused" : "failed");
+    if (paused && !(e instanceof UploadPaused)) throw new UploadPaused();
+    throw e;
+  }
+
+  /** 只补传缺的分片，然后调 complete 交给后台处理 */
+  private async uploadRemaining(
+    uploadId: string,
+    received: number[],
+    chunkSize: number,
+    ctrl: AbortController,
+  ): Promise<void> {
+    const plan = planChunks(this.file.size, chunkSize);
+    const todo = missingIndexes(received, plan.length);
+    this.ackBytes = this.file.size;
+    for (const i of todo) this.ackBytes -= plan[i]!.end - plan[i]!.start;
+    this.inflight.clear();
+
+    this.setStage("uploading");
+    const workers = Math.max(1, Math.min(this.opts.concurrency ?? 4, todo.length));
+    let next = 0;
+    const runWorker = async () => {
+      while (next < todo.length && !ctrl.signal.aborted) {
+        const index = todo[next++]!;
+        await this.sendWithRetry(plan[index]!, ctrl.signal);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    } catch (e) {
+      // 任一个出错就整体停：掐掉其它的片，再把原因抛出去
+      ctrl.abort();
       throw e;
     }
+    if (ctrl.signal.aborted) throw new UploadPaused();
+
+    this.setStage("completing");
+    await post("/admin/vod-upload/complete", { id: uploadId });
+    this.setStage("done");
   }
 
   /** 一片：失败按「值得重试」的规则重来几次；在传的进度累加给回调 */

@@ -64,11 +64,31 @@ export class AdminVodUploadController {
   list(
     @Query("status") status?: string,
     @Query("tag") tag?: string,
+    @Query("category") category?: string,
     @Query("kw") kw?: string,
     @Query("page") page?: string,
     @Query("pageSize") pageSize?: string,
   ) {
-    return this.uploads.list({ status, tag, kw, page: Number(page), pageSize: Number(pageSize) });
+    return this.uploads.list({ status, tag, category, kw, page: Number(page), pageSize: Number(pageSize) });
+  }
+
+  /** 扫描已入库视频的重复项（按本地文件 SHA-256 分组） */
+  @Get("duplicates")
+  @AdminPerm("content.upload")
+  duplicates() {
+    return this.uploads.scanDuplicates();
+  }
+
+  /** 清理重复视频：只删被选中的重复项，每组至少保留一条 */
+  @Post("dedup-cleanup")
+  @AdminPerm("content.upload")
+  async dedupCleanup(@Req() req: AuthedRequest, @Body() body: { deleteIds?: string[] }) {
+    const r = await this.uploads.deleteDuplicates(body?.deleteIds);
+    await writeAdminAuditLog("vod.upload_dedup_cleanup", req.user!.sub, {
+      removed: r.removed,
+      skipped: r.skipped.length,
+    });
+    return r;
   }
 
   @Post("update")

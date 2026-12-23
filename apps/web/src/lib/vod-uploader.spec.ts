@@ -174,6 +174,7 @@ beforeEach(() => {
   FakeXHR.respond = (xhr) => xhr.reply(200, { code: 0, data: {} });
   vi.stubGlobal("XMLHttpRequest", FakeXHR);
   api.post.mockReset();
+  api.get.mockReset();
 });
 
 afterEach(() => {
@@ -226,6 +227,26 @@ describe("VodUploader", () => {
       [16, 20],
       [20, 20],
     ]);
+  });
+
+  it("刷新后按 uploadId 续传：只查 status 补缺片，不重新算哈希也不调 init", async () => {
+    api.get.mockResolvedValueOnce({ id: "vu_abc", status: "uploading", received: [0], chunkSize: 8, total: 20 });
+    api.post.mockResolvedValue({ id: "vu_abc", status: "merging" });
+    const hashProgress = vi.fn();
+    const stages: string[] = [];
+    const up = new VodUploader(
+      fakeFile(20),
+      { title: "标题", category: "电影", tagIds: [] },
+      { onHashProgress: hashProgress, onStage: (s) => stages.push(s) },
+      { concurrency: 1 },
+    );
+    const r = await up.resume("vu_abc", SETTINGS);
+    expect(r).toEqual({ uploadId: "vu_abc" });
+    expect(api.get).toHaveBeenCalledWith("/admin/vod-upload/status?uploadId=vu_abc");
+    expect(sentIndexes()).toEqual([1, 2]);
+    expect(api.post.mock.calls).toEqual([["/admin/vod-upload/complete", { id: "vu_abc" }]]);
+    expect(hashProgress).not.toHaveBeenCalled();
+    expect(stages).toEqual(["preparing", "uploading", "completing", "done"]);
   });
 
   it("续传：服务端说第 0、2 片已收到，就只补第 1 片，进度从已收到的算起", async () => {

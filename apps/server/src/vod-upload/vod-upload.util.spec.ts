@@ -27,6 +27,7 @@ import {
   ffprobeBin,
   formatDuration,
   formatSize,
+  groupDuplicateUploads,
   isAllowedExt,
   isFaststart,
   normalizeTranscodePolicy,
@@ -39,6 +40,7 @@ import {
   titleOf,
   transcodeArgs,
   type ProbeInfo,
+  type UploadDedupCandidate,
 } from "./vod-upload.util";
 
 describe("文件名 / 扩展名 / 分片", () => {
@@ -343,5 +345,45 @@ describe("ffmpeg 参数", () => {
     expect(parseOutTimeSeconds(text)).toBe(62.25);
     expect(parseOutTimeSeconds("frame=1\n")).toBeNull();
     expect(parseOutTimeSeconds("")).toBeNull();
+  });
+});
+
+describe("视频查重分组", () => {
+  const item = (id: string, sha: string, over: Partial<UploadDedupCandidate> = {}): UploadDedupCandidate => ({
+    id,
+    title: `视频 ${id}`,
+    fileName: `${id}.mp4`,
+    category: "电影",
+    size: 100,
+    fileSize: 100,
+    durationMs: 1000,
+    status: "ready",
+    vodId: `vod_${id}`,
+    cover: null,
+    playCount: 0,
+    createdAt: 1000,
+    sha256: sha,
+    ...over,
+  });
+
+  it("只返回有 2 条以上同哈希的组；忽略空/非法哈希；保留项优先 ready、最早创建", () => {
+    const h = "a".repeat(64);
+    const h2 = "b".repeat(64);
+    const groups = groupDuplicateUploads([
+      item("p", h, { status: "processing", vodId: null, createdAt: 100 }),
+      item("r1", h, { createdAt: 500 }),
+      item("r2", h, { createdAt: 300 }),
+      item("solo", h2),
+      item("bad", "not-a-hash"),
+      item("bad2", "not-a-hash"),
+    ]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.sha256).toBe(h);
+    expect(groups[0]!.items.map((x) => x.id)).toEqual(["r2", "r1", "p"]);
+    expect(groups[0]!.keepId).toBe("r2");
+  });
+
+  it("没有重复时返回空数组", () => {
+    expect(groupDuplicateUploads([item("a", "c".repeat(64)), item("b", "d".repeat(64))])).toEqual([]);
   });
 });

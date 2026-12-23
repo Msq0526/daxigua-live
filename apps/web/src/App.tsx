@@ -182,6 +182,7 @@ function Shell() {
             <Route path="audit" element={<AdminAudit />} />
             <Route path="settings" element={<AdminSettings />} />
             <Route path="content" element={<AdminContentSources />} />
+            <Route path="videos" element={<Navigate to="/admin/content?tab=videos" replace />} />
             {/* 旧链接兼容：/admin/vod 并入内容源管理页（重定向避免死链） */}
             <Route path="vod" element={<Navigate to="/admin/content" replace />} />
           </Route>

@@ -257,6 +257,9 @@ export class VodUploadService {
     progress: number | null;
     vodId: string | null;
     error: string | null;
+    /** 这个上传会话的分片大小（刷新后续传用） */
+    chunkSize: number;
+    size: number;
   }> {
     const id = F.assertUploadId(idRaw);
     const row = await getUpload(id);
@@ -280,6 +283,8 @@ export class VodUploadService {
       progress,
       vodId: row.vodId,
       error: row.error,
+      chunkSize: row.chunkSize,
+      size: row.size,
     };
   }
 
@@ -310,27 +315,35 @@ export class VodUploadService {
     return { ok: true };
   }
 
-  /** 视频库列表 */
+  /** 视频库列表：按状态 / 标签 / 分类 / 关键词筛选，附带当前所有分类供下拉框用 */
   async list(params: {
     status?: string;
     tag?: string;
+    category?: string;
     kw?: string;
     page?: number;
     pageSize?: number;
-  }): Promise<{ total: number; items: VodUploadItem[] }> {
+  }): Promise<{ total: number; items: VodUploadItem[]; categories: string[] }> {
     const status = String(params.status ?? "").trim();
     if (status && !STATUSES.has(status as UploadStatus)) throw new BizException(ErrorCode.INVALID_AMOUNT, "状态参数不对");
     const kw = String(params.kw ?? "").trim().slice(0, 64);
     const tag = String(params.tag ?? "").trim();
+    const category = String(params.category ?? "").trim().slice(0, 32);
     const where: string[] = [];
     const args: unknown[] = [];
     if (status) {
       where.push("vu.status = ?");
       args.push(status);
     }
+    if (category) {
+      where.push("COALESCE(v.category, vu.category) = ?");
+      args.push(category);
+    }
     if (kw) {
-      where.push("(vu.title LIKE ? OR vu.file_name LIKE ?)");
-      args.push(`%${kw}%`, `%${kw}%`);
+      where.push(
+        "(vu.title LIKE ? OR vu.file_name LIKE ? OR COALESCE(v.name, '') LIKE ? OR COALESCE(v.category, vu.category) LIKE ?)",
+      );
+      args.push(`%${kw}%`, `%${kw}%`, `%${kw}%`, `%${kw}%`);
     }
     if (tag) {
       // 入库前的标签存在 tag_ids 里，入库后在 content_tags 里
@@ -340,7 +353,14 @@ export class VodUploadService {
       args.push(tag, tag);
     }
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const total = Number((await q1<{ n: number }>(`SELECT COUNT(*) AS n FROM vod_uploads vu ${whereSql}`, args))?.n ?? 0);
+    const total = Number(
+      (
+        await q1<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id ${whereSql}`,
+          args,
+        )
+      )?.n ?? 0,
+    );
     const pageSize = Math.max(1, Math.min(100, Math.floor(Number(params.pageSize) || 20)));
     const page = Math.max(1, Math.floor(Number(params.page) || 1));
     const rows = await q<ListRow>(
@@ -352,7 +372,129 @@ export class VodUploadService {
        ORDER BY vu.created_at DESC LIMIT ? OFFSET ?`,
       [...args, pageSize, (page - 1) * pageSize],
     );
-    return { total, items: await this.toItems(rows) };
+    const catRows = await q<{ category: string | null }>(
+      `SELECT DISTINCT COALESCE(v.category, vu.category) AS category
+       FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id
+       WHERE COALESCE(v.category, vu.category) IS NOT NULL AND COALESCE(v.category, vu.category) <> ''
+       ORDER BY category`,
+    );
+    const categories = [...new Set(catRows.map((r) => String(r.category ?? "").trim()).filter(Boolean))];
+    return { total, items: await this.toItems(rows), categories };
+  }
+
+  /**
+   * 扫描已有视频里的重复项：按本地成品文件的 SHA-256 分组。
+   * 库里 hash 缺失的老视频先读本地文件补算（只补缺的；正常上传的视频在入库时已有 hash）。
+   */
+  async scanDuplicates(): Promise<{
+    scanned: number;
+    groups: ReturnType<typeof U.groupDuplicateUploads>;
+  }> {
+    const missing = await q<{ id: string; file_path: string }>(
+      "SELECT id, file_path FROM vod_uploads WHERE status = 'ready' AND file_path IS NOT NULL AND (sha256 IS NULL OR sha256 = '')",
+    );
+    const root = F.vodRoot();
+    for (const r of missing) {
+      if (!F.UPLOAD_ID_RE.test(r.id) || !r.file_path) continue;
+      const abs = path.resolve(root, r.file_path);
+      if (abs !== root && !abs.startsWith(root + path.sep)) continue;
+      if (!(await F.fileExists(abs))) continue;
+      try {
+        const sha = await F.hashFileSha256(abs);
+        await exec("UPDATE vod_uploads SET sha256 = ?, updated_at = ? WHERE id = ?", [sha, Date.now(), r.id]);
+      } catch {
+        /* 读不了的文件跳过，不影响其它视频扫描 */
+      }
+    }
+    const rows = await q<ListRow>(
+      `SELECT vu.id, vu.vod_id, vu.title, vu.category, vu.sort, vu.tag_ids, vu.file_name, vu.size, vu.file_size, vu.chunk_size,
+              vu.duration_ms, vu.width, vu.height, vu.transcoded, vu.status, vu.error, vu.created_at, vu.sha256,
+              v.name AS vod_name, v.category AS vod_category, v.sort AS vod_sort, v.cover, v.play_count
+       FROM vod_uploads vu LEFT JOIN vod_sources v ON v.id = vu.vod_id
+       WHERE vu.status IN ('ready', 'processing') AND vu.sha256 IS NOT NULL AND vu.sha256 <> ''
+       ORDER BY vu.created_at ASC`,
+    );
+    const candidates: U.UploadDedupCandidate[] = rows.map((r) => {
+      const ready = !!r.vod_id;
+      return {
+        id: r.id,
+        title: ready ? String(r.vod_name ?? r.title) : r.title,
+        fileName: r.file_name,
+        category: ready ? String(r.vod_category ?? r.category) : r.category,
+        size: Number(r.size ?? 0),
+        fileSize: r.file_size == null ? null : Number(r.file_size),
+        durationMs: r.duration_ms == null ? null : Number(r.duration_ms),
+        status: r.status,
+        vodId: r.vod_id ?? null,
+        cover: ready ? (r.cover ?? null) : null,
+        playCount: Number(r.play_count ?? 0),
+        createdAt: Number(r.created_at ?? 0),
+        sha256: String(r.sha256 ?? ""),
+      };
+    });
+    return { scanned: candidates.length, groups: U.groupDuplicateUploads(candidates) };
+  }
+
+  /**
+   * 清理重复视频：只允许删除「删掉之后同哈希还有别的 ready 视频留着」的那些条目；
+   * 绝不允许把某一组同哈希视频全删光（每组至少保留一条）。删除会连文件、影视条目一起移除。
+   */
+  async deleteDuplicates(deleteIdsRaw: unknown): Promise<{
+    removed: number;
+    skipped: Array<{ id: string; reason: string }>;
+  }> {
+    const ids = Array.isArray(deleteIdsRaw)
+      ? [...new Set(deleteIdsRaw.map((x) => String(x ?? "").trim()).filter(Boolean))]
+      : [];
+    if (ids.length === 0 || ids.length > 200) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "请选择要清理的重复视频（1~200 个）");
+    }
+    const rows = await q<{ id: string; sha256: string | null; status: string }>(
+      "SELECT id, sha256, status FROM vod_uploads WHERE id IN (?)",
+      [ids],
+    );
+    const byId = new Map(rows.map((r) => [String(r.id), r]));
+    const skipped: Array<{ id: string; reason: string }> = [];
+    const removable: string[] = [];
+    for (const id of ids) {
+      const r = byId.get(id);
+      if (!r) {
+        skipped.push({ id, reason: "视频不存在" });
+        continue;
+      }
+      if (!F.UPLOAD_ID_RE.test(id)) {
+        skipped.push({ id, reason: "视频 ID 不合法" });
+        continue;
+      }
+      const sha = String(r.sha256 ?? "").trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(sha)) {
+        skipped.push({ id, reason: "缺少内容哈希，无法确认重复" });
+        continue;
+      }
+      if (r.status !== "ready" && r.status !== "processing") {
+        skipped.push({ id, reason: "当前状态不能按重复清理" });
+        continue;
+      }
+      const keep = await q1<{ id: string }>(
+        "SELECT id FROM vod_uploads WHERE sha256 = ? AND id NOT IN (?) AND status = 'ready' LIMIT 1",
+        [sha, ids],
+      );
+      if (!keep) {
+        skipped.push({ id, reason: "删除后这一组就没有保留的视频了（每组至少保留一条）" });
+        continue;
+      }
+      removable.push(id);
+    }
+    let removed = 0;
+    for (const id of removable) {
+      try {
+        await this.remove([id]);
+        removed += 1;
+      } catch (e) {
+        skipped.push({ id, reason: e instanceof Error ? e.message : "删除失败" });
+      }
+    }
+    return { removed, skipped };
   }
 
   /** 把列表行变成给后台页面的条目（附上标签、上传 / 转码进度） */
@@ -536,6 +678,7 @@ export class VodUploadService {
 
 interface ListRow {
   id: string;
+  sha256?: string | null;
   vod_id: string | null;
   title: string;
   category: string;

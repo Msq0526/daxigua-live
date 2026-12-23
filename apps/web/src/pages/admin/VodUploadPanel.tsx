@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../../components/Modal";
 import TagPicker, { tagNamesOf, type TagRow } from "../../components/TagPicker";
 import { ApiError, get, post } from "../../lib/api";
+import VodDedupModal from "./VodDedupModal";
 import {
   abortUpload,
   fetchVodUploadSettings,
@@ -43,12 +44,24 @@ interface UploadItem {
   createdAt: number;
 }
 
-/** 上传队列里的一行 */
+/** 上传队列里的一行（刷新后 file 会变成 null，等用户重新选择同一个文件继续） */
 interface QueueItem {
   key: string;
-  file: File;
+  file: File | null;
+  fileName: string;
+  fileSize: number;
+  lastModified: number;
   title: string;
-  state: "queued" | "preparing" | "uploading" | "completing" | "paused" | "failed" | "done";
+  state:
+    | "queued"
+    | "preparing"
+    | "uploading"
+    | "completing"
+    | "paused"
+    | "failed"
+    | "done"
+    /** 页面刷新后恢复的未完成任务：等待重新选择本地文件继续 */
+    | "needs_file";
   /** 0-100 */
   progress: number;
   error: string;
@@ -57,10 +70,61 @@ interface QueueItem {
   resumed: boolean;
   /** 校验没过（格式 / 大小）的不给重试：再试也是一样的结果 */
   retryable: boolean;
+  /** 刷新后恢复、且服务端已有 uploadId：重新选文件后直接按会话续传，不重新算哈希 */
+  pendingResume: boolean;
 }
 
 /** 正在传的状态：按钮显示「暂停」 */
 const ACTIVE = new Set<QueueItem["state"]>(["queued", "preparing", "uploading", "completing"]);
+
+const QUEUE_KEY = "dxg.vodUploadQueue.v1";
+const BATCH_KEY = "dxg.vodUploadBatch.v1";
+
+function loadSavedQueue(): QueueItem[] {
+  try {
+    const raw = localStorage.getItem(QUEUE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as Array<Record<string, unknown>>;
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((x) => x && typeof x === "object")
+      .map((x, i) => {
+        const uploadId = String(x.uploadId ?? "");
+        return {
+          key: String(x.key ?? `restored_${i}`),
+          file: null,
+          fileName: String(x.fileName ?? ""),
+          fileSize: Number(x.fileSize ?? 0) || 0,
+          lastModified: Number(x.lastModified ?? 0) || 0,
+          title: String(x.title ?? ""),
+          state: "needs_file" as const,
+          progress: Number(x.progress ?? 0) || 0,
+          error: "",
+          uploadId,
+          resumed: !!x.resumed,
+          retryable: true,
+          pendingResume: !!uploadId,
+        };
+      })
+      .filter((x) => x.fileName && x.fileSize > 0);
+  } catch {
+    return [];
+  }
+}
+
+function loadSavedBatch(): { category: string; tagIds: string[] } {
+  try {
+    const raw = localStorage.getItem(BATCH_KEY);
+    if (!raw) return { category: "电影", tagIds: [] };
+    const b = JSON.parse(raw) as { category?: unknown; tagIds?: unknown };
+    return {
+      category: typeof b.category === "string" && b.category.trim() ? b.category : "电影",
+      tagIds: Array.isArray(b.tagIds) ? b.tagIds.map(String).filter(Boolean) : [],
+    };
+  } catch {
+    return { category: "电影", tagIds: [] };
+  }
+}
 
 const PAGE_SIZE = 20;
 /** 有任务在跑时列表自动刷新的间隔 */
@@ -148,8 +212,10 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
   }, []);
 
   /* ---------------- 上传队列 ---------------- */
-  const queueRef = useRef<QueueItem[]>([]);
-  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const initialQueueRef = useRef<QueueItem[] | null>(null);
+  if (initialQueueRef.current === null) initialQueueRef.current = loadSavedQueue();
+  const queueRef = useRef<QueueItem[]>(initialQueueRef.current);
+  const [queue, setQueue] = useState<QueueItem[]>(initialQueueRef.current);
   const uploaders = useRef(new Map<string, VodUploader>());
   const runningRef = useRef(false);
   const [running, setRunning] = useState(false);
@@ -161,34 +227,116 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
     window.setTimeout(() => setFlashMsg(""), 2500);
   }, []);
 
-  // 本批次的分类 / 标签：每个文件开始传的时候取当时的值
-  const [category, setCategory] = useState("电影");
-  const [tagIds, setTagIds] = useState<string[]>([]);
+  // 本批次的分类 / 标签：每个文件开始传的时候取当时的值（刷新后从本地存储恢复）
+  const savedBatchRef = useRef<{ category: string; tagIds: string[] } | null>(null);
+  if (savedBatchRef.current === null) savedBatchRef.current = loadSavedBatch();
+  const [category, setCategory] = useState(savedBatchRef.current.category);
+  const [tagIds, setTagIds] = useState<string[]>(savedBatchRef.current.tagIds);
   const batchRef = useRef({ category, tagIds });
   batchRef.current = { category: category.trim() || "电影", tagIds };
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        BATCH_KEY,
+        JSON.stringify({ category: category.trim() || "电影", tagIds }),
+      );
+    } catch {
+      /* 本地存储不可用时忽略 */
+    }
+  }, [category, tagIds]);
 
-  const commit = useCallback((next: QueueItem[]) => {
-    queueRef.current = next;
-    setQueue(next);
+  const persistQueue = useCallback((list: QueueItem[]) => {
+    try {
+      const saved = list
+        .filter((it) => it.state !== "done" && it.state !== "failed")
+        .map((it) => ({
+          key: it.key,
+          title: it.title,
+          fileName: it.fileName,
+          fileSize: it.fileSize,
+          lastModified: it.lastModified,
+          state: it.state,
+          progress: it.progress,
+          uploadId: it.uploadId,
+          resumed: it.resumed,
+        }));
+      if (saved.length > 0) localStorage.setItem(QUEUE_KEY, JSON.stringify(saved));
+      else localStorage.removeItem(QUEUE_KEY);
+    } catch {
+      /* 本地存储不可用时忽略 */
+    }
   }, []);
+
+  const commit = useCallback(
+    (next: QueueItem[], persist = true) => {
+      queueRef.current = next;
+      setQueue(next);
+      if (persist) persistQueue(next);
+    },
+    [persistQueue],
+  );
   const patch = useCallback(
-    (key: string, p: Partial<QueueItem>) => {
-      commit(queueRef.current.map((it) => (it.key === key ? { ...it, ...p } : it)));
+    (key: string, p: Partial<QueueItem>, persist = true) => {
+      commit(
+        queueRef.current.map((it) => (it.key === key ? { ...it, ...p } : it)),
+        persist,
+      );
     },
     [commit],
   );
   // 列表的刷新函数（下面才定义）：上传完一个就刷一次列表
   const reloadRef = useRef<(opts?: { silent?: boolean }) => Promise<void>>(async () => undefined);
 
+  const startAllRef = useRef<() => Promise<void>>(async () => undefined);
+
   const addFiles = (files: FileList | File[]) => {
     if (!settings) return;
     const picked = Array.from(files);
     if (picked.length === 0) return;
-    const added: QueueItem[] = picked.map((file) => {
+    const next = [...queueRef.current];
+    const added: QueueItem[] = [];
+    let matched = 0;
+    for (const file of picked) {
+      // 先尝试匹配「刷新后等待重新选择」的条目：同名同大小（lastModified 相同优先）
+      let idx = next.findIndex(
+        (it) =>
+          it.state === "needs_file" &&
+          it.fileName === file.name &&
+          it.fileSize === file.size &&
+          (it.lastModified === file.lastModified || it.lastModified === 0),
+      );
+      if (idx < 0) {
+        const sameNameSize = next
+          .map((it, i) => ({ it, i }))
+          .filter(
+            (x) =>
+              x.it.state === "needs_file" &&
+              x.it.fileName === file.name &&
+              x.it.fileSize === file.size,
+          );
+        // 同名同大小只有一个待续传条目时才按它续传，避免选错
+        if (sameNameSize.length === 1) idx = sameNameSize[0]!.i;
+      }
+      if (idx >= 0) {
+        const old = next[idx]!;
+        next[idx] = {
+          ...old,
+          file,
+          state: "queued",
+          error: "",
+          retryable: true,
+          progress: old.uploadId ? old.progress : 0,
+        };
+        matched += 1;
+        continue;
+      }
       const problem = validatePick(file, settings);
-      return {
+      added.push({
         key: `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         file,
+        fileName: file.name,
+        fileSize: file.size,
+        lastModified: file.lastModified,
         title: titleOfFile(file.name),
         state: problem ? "failed" : "queued",
         progress: 0,
@@ -196,9 +344,14 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
         uploadId: "",
         resumed: false,
         retryable: !problem,
-      };
-    });
-    commit([...queueRef.current, ...added]);
+        pendingResume: false,
+      });
+    }
+    commit([...next, ...added]);
+    if (matched > 0) {
+      flash(`已重新选中 ${matched} 个未完成文件，接着上次进度继续`);
+      window.setTimeout(() => void startAllRef.current(), 50);
+    }
     const bad = added.filter((it) => it.error).length;
     if (bad > 0) flash(`已添加 ${added.length} 个文件，其中 ${bad} 个不能上传（见列表里的原因）`);
   };
@@ -207,31 +360,58 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
     async (it: QueueItem) => {
       const settings = settingsRef.current;
       if (!settings) return;
+      const file = it.file;
+      const displayName = it.title.trim() || titleOfFile(it.fileName || file?.name || "视频");
+      if (!file) {
+        patch(it.key, { state: "failed", error: "刷新后需要重新选择原来的本地文件才能继续" });
+        return;
+      }
       const batch = batchRef.current;
       const uploader = new VodUploader(
-        it.file,
-        { title: it.title.trim() || titleOfFile(it.file.name), category: batch.category, tagIds: batch.tagIds },
+        file,
+        { title: displayName, category: batch.category, tagIds: batch.tagIds },
         {
           onStage: (s) =>
             patch(it.key, { state: s, error: "", ...(s === "uploading" ? { progress: 0 } : {}) }),
           onHashProgress: (done, total) => {
             const pct = total > 0 ? Math.floor((done / total) * 100) : 100;
             const cur = queueRef.current.find((x) => x.key === it.key);
-            if (cur && cur.progress !== pct) patch(it.key, { progress: pct });
+            if (cur && cur.progress !== pct) patch(it.key, { progress: pct }, false);
           },
           onProgress: (sent, total) => {
             const pct = total > 0 ? Math.floor((sent / total) * 100) : 100;
             const cur = queueRef.current.find((x) => x.key === it.key);
-            if (cur && cur.progress !== pct) patch(it.key, { progress: pct });
+            if (cur && cur.progress !== pct) patch(it.key, { progress: pct }, false);
           },
-          onInit: (info) => patch(it.key, { uploadId: info.uploadId, resumed: info.resumed }),
+          onInit: (info) =>
+            patch(it.key, { uploadId: info.uploadId, resumed: info.resumed, progress: 0 }),
         },
       );
       uploaders.current.set(it.key, uploader);
       try {
-        await uploader.start(settings);
+        if (it.pendingResume && it.uploadId) {
+          try {
+            await uploader.resume(it.uploadId, settings);
+          } catch (e) {
+            if (e instanceof UploadPaused) throw e;
+            if (e instanceof ApiError && e.code === 404) {
+              // 服务端会话已不在（过期清理 / 被删除）：按新上传走一遍（会重新算哈希查重）
+              await uploader.start(settings);
+            } else if (e instanceof ApiError && e.code === 409 && e.message.includes("视频库")) {
+              // 其实已经在后台处理或完成了，不需要再传
+              patch(it.key, { state: "done", progress: 100 });
+              flash(`「${displayName}」已在后台处理或完成，可在下方视频库查看`);
+              void reloadRef.current({ silent: true });
+              return;
+            } else {
+              throw e;
+            }
+          }
+        } else {
+          await uploader.start(settings);
+        }
         patch(it.key, { state: "done", progress: 100 });
-        flash(`「${it.title.trim() || it.file.name}」已上传，后台开始处理`);
+        flash(`「${displayName}」已上传，后台开始处理`);
         void reloadRef.current({ silent: true });
       } catch (e) {
         if (e instanceof UploadPaused) patch(it.key, { state: "paused" });
@@ -265,6 +445,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
       setRunning(false);
     }
   }, [uploadOne]);
+  startAllRef.current = startAll;
 
   const pauseOne = (key: string) => {
     uploaders.current.get(key)?.pause();
@@ -320,6 +501,9 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<UploadStatus | "">("");
   const [tagFilter, setTagFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [categories, setCategories] = useState<string[]>([]);
+  const [dedupOpen, setDedupOpen] = useState(false);
   const [kwDraft, setKwDraft] = useState("");
   const [kw, setKw] = useState("");
   const [loading, setLoading] = useState(true);
@@ -342,13 +526,17 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
       const qs = new URLSearchParams();
       if (statusFilter) qs.set("status", statusFilter);
       if (tagFilter) qs.set("tag", tagFilter);
+      if (categoryFilter) qs.set("category", categoryFilter);
       if (kw) qs.set("kw", kw);
       qs.set("page", String(page));
       qs.set("pageSize", String(PAGE_SIZE));
       try {
-        const r = await get<{ total: number; items: UploadItem[] }>(`/admin/vod-upload/list?${qs.toString()}`);
+        const r = await get<{ total: number; items: UploadItem[]; categories?: string[] }>(
+          `/admin/vod-upload/list?${qs.toString()}`,
+        );
         setItems(r.items);
         setTotal(r.total);
+        if (Array.isArray(r.categories)) setCategories(r.categories);
         setErr("");
         // 当前页被删空了就往前翻一页
         if (r.items.length === 0 && r.total > 0 && page > 1) setPage(Math.ceil(r.total / PAGE_SIZE));
@@ -358,7 +546,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
         setLoading(false);
       }
     },
-    [statusFilter, tagFilter, kw, page],
+    [statusFilter, tagFilter, categoryFilter, kw, page],
   );
   reloadRef.current = reload;
 
@@ -451,6 +639,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
 
   /* ---------------- 渲染 ---------------- */
   const queuedCount = queue.filter((it) => it.state === "queued").length;
+  const needsFileCount = queue.filter((it) => it.state === "needs_file").length;
   const selectedValid = selected.filter((id) => items.some((i) => i.id === id));
   const maxBytes = settings?.maxBytes ?? 0;
   const freeText =
@@ -563,11 +752,29 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
               </div>
             </div>
 
+            {needsFileCount > 0 && (
+              <div
+                className="alert"
+                style={{ marginTop: 14, display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", justifyContent: "space-between" }}
+                data-testid="vod-restore-banner"
+              >
+                <span className="small">
+                  🔄 页面刷新后，浏览器不能直接读取上次选中的本地文件：点右侧按钮
+                  <b>重新选择原来的文件</b>即可接着传（服务器已收到的分片不会重传，也不用重新校验整个文件；已完成的上传仍在下方视频库）。
+                </span>
+                <button className="btn btn-sm btn-primary" onClick={() => fileRef.current?.click()}>
+                  重新选择文件继续（{needsFileCount}）
+                </button>
+              </div>
+            )}
+
             {queue.length > 0 && (
               <>
                 <div className="flex wrap between" style={{ gap: 8, marginTop: 16, alignItems: "center" }}>
                   <span className="badge">
-                    {queue.length} 个文件 · 待传 {queuedCount} · 已提交 {queue.filter((it) => it.state === "done").length}
+                    {queue.length} 个文件 · 待传 {queuedCount}
+                    {needsFileCount > 0 ? ` · 待续传 ${needsFileCount}` : ""} · 已提交{" "}
+                    {queue.filter((it) => it.state === "done").length}
                   </span>
                   <span className="flex" style={{ gap: 8 }}>
                     {running ? (
@@ -609,7 +816,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                               onChange={(e) => patch(it.key, { title: e.target.value })}
                             />
                             <div className="small muted" style={{ marginTop: 4, wordBreak: "break-all" }}>
-                              {it.file.name} · {formatSize(it.file.size)}
+                              {it.file?.name ?? it.fileName} · {formatSize(it.fileSize || it.file?.size || 0)}
                               {it.resumed ? " · 接着上次续传" : ""}
                             </div>
                           </div>
@@ -621,10 +828,16 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                               {it.state === "uploading" && `上传中 ${it.progress}%`}
                               {it.state === "completing" && "正在提交…"}
                               {it.state === "paused" && `已暂停 ${it.progress}%`}
+                              {it.state === "needs_file" &&
+                                (it.uploadId
+                                  ? `刷新后待继续${it.progress > 0 ? `（已传 ${it.progress}%）` : ""}`
+                                  : "刷新后待重新选择文件")}
                               {it.state === "done" && "✓ 已提交，后台处理中（见下方视频库）"}
                               {it.state === "failed" && "✕ 上传失败"}
                             </div>
-                            {(active || it.state === "paused") && <ProgressBar pct={it.progress} />}
+                            {(active || it.state === "paused" || (it.state === "needs_file" && it.progress > 0)) && (
+                              <ProgressBar pct={it.progress} />
+                            )}
                             {it.state === "failed" && (
                               <div className="small" style={{ color: "var(--danger, #e5484d)", wordBreak: "break-all" }}>
                                 {it.error}
@@ -702,15 +915,42 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
                 </option>
               ))}
             </select>
+            <select
+              className="select"
+              style={{ width: 130 }}
+              value={categoryFilter}
+              aria-label="按分类筛选"
+              data-testid="vod-filter-category"
+              onChange={(e) => {
+                setCategoryFilter(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">全部分类</option>
+              {categories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
             <input
               className="input"
-              style={{ width: 180 }}
+              style={{ width: 190 }}
               value={kwDraft}
               maxLength={64}
-              placeholder="搜索标题 / 文件名"
+              placeholder="搜索标题 / 文件名 / 分类"
               aria-label="搜索"
+              data-testid="vod-search"
               onChange={(e) => setKwDraft(e.target.value)}
             />
+            <button
+              className="btn btn-sm"
+              onClick={() => setDedupOpen(true)}
+              data-testid="vod-dedup-open"
+              title="按本地文件 SHA-256 扫描并清理重复视频"
+            >
+              🔍 查重清理
+            </button>
             {busy && <span className="muted small">自动刷新中…</span>}
             <button className="btn btn-sm" onClick={() => void reload()}>
               刷新
@@ -729,7 +969,7 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
           <div className="empty">加载中…</div>
         ) : items.length === 0 ? (
           <div className="empty" style={{ padding: "36px 0" }}>
-            {statusFilter || tagFilter || kw ? "没有符合条件的视频" : "还没有上传过视频：在上面选文件开始"}
+            {statusFilter || tagFilter || categoryFilter || kw ? "没有符合条件的视频" : "还没有上传过视频：在上面选文件开始"}
           </div>
         ) : (
           <>
@@ -849,6 +1089,13 @@ export default function VodUploadPanel({ tags, onTagsChanged }: { tags: TagRow[]
           </>
         )}
       </div>
+
+      {dedupOpen && (
+        <VodDedupModal
+          onClose={() => setDedupOpen(false)}
+          onDone={() => void reload({ silent: true })}
+        />
+      )}
 
       {/* 编辑弹窗：标题 / 分类 / 排序 / 标签（入库前改上传记录，入库后改影视条目） */}
       {editing && (
