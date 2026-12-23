@@ -36,6 +36,7 @@ export const MOMENTS_DIR = path.resolve(process.cwd(), "apps/server/uploads/mome
 export const MOMENTS_IMAGE_PREFIX = "/uploads-moments/";
 export const MAX_POST_IMAGES = 9;
 export const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
+export const MAX_POST_TITLE_LENGTH = 100;
 export const MAX_POST_LENGTH = 2000;
 export const MAX_COMMENT_LENGTH = 300;
 
@@ -98,6 +99,7 @@ export function momentPostView(
 ) {
   return {
     id: row.id,
+    title: row.title || "",
     content: row.content,
     images: imagesOf(row.images_json).map((u) => imageUrl(base, u)),
     status: row.status,
@@ -212,17 +214,19 @@ export class MomentsService {
 
   async createPost(
     userId: string,
-    input: { content?: unknown; images?: unknown },
+    input: { title?: unknown; content?: unknown; images?: unknown },
     base: string,
   ) {
-    const content = this.cleanContent(input.content, MAX_POST_LENGTH, "动态内容");
+    const title = this.cleanContent(input.title, MAX_POST_TITLE_LENGTH, "标题").replace(/\s+/g, " ");
+    if (!title) throw new BizException(ErrorCode.INVALID_AMOUNT, "请填写标题");
+    const content = this.cleanContent(input.content, MAX_POST_LENGTH, "正文");
     const images = this.cleanImages(input.images);
     if (!content && images.length === 0) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "写点文字或上传图片再发布吧");
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "写点正文或上传图片再发布吧");
     }
-    await this.assertNoSensitiveWords(content, "动态内容");
+    await this.assertNoSensitiveWords(`${title}\n${content}`, "标题或正文");
     await this.hitLimit("post", userId, 20, 3600);
-    const row = await createMomentPost({ userId, content, images });
+    const row = await createMomentPost({ userId, title, content, images });
     return momentPostView(row, base);
   }
 
@@ -436,6 +440,7 @@ export class MomentsService {
         const post = postMap.get(r.post_id);
         return {
           ...momentCommentView({ ...r, post_content: post?.content ?? "" }, { admin: true }),
+          postTitle: post?.title ?? "",
           postImages: post ? imagesOf(post.images_json) : [],
         };
       }),
@@ -518,6 +523,7 @@ export class MomentsService {
     const out: Array<Record<string, unknown>> = [];
     for (const r of reports) {
       let targetKind: "post" | "comment" | "unknown" = "unknown";
+      let targetTitle = "";
       let targetContent = "";
       let targetImages: string[] = [];
       let targetAuthor = "";
@@ -529,6 +535,7 @@ export class MomentsService {
         const post = await getMomentPost(r.post_id).catch(() => null);
         if (post) {
           targetKind = "post";
+          targetTitle = post.title || "";
           targetContent = post.content;
           targetImages = imagesOf(post.images_json).map((u) => imageUrl(base, u));
           targetAuthor = post.user_name || post.user_username || "用户";
@@ -544,6 +551,7 @@ export class MomentsService {
           postId = cmt.post_id;
           const post = await getMomentPost(cmt.post_id).catch(() => null);
           postContent = post?.content ?? "";
+          targetTitle = post?.title ?? "";
         }
       }
       out.push({
@@ -561,6 +569,7 @@ export class MomentsService {
         postId,
         commentId,
         targetKind,
+        targetTitle,
         targetContent,
         targetImages,
         targetAuthor,

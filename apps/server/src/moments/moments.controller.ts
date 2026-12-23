@@ -12,6 +12,10 @@ import {
   UseInterceptors,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
+import type { CanActivate } from "@nestjs/common";
+import { Injectable } from "@nestjs/common";
+import { ErrorCode, Keys } from "@starlive/shared";
+import { BizException } from "../common/errors";
 import {
   AdminPerm,
   AdminPermGuard,
@@ -19,14 +23,31 @@ import {
   RequireAdminGuard,
   type AuthedRequest,
 } from "../common/guards";
+import { redis } from "../common/redis";
 import { siteBaseForRequest } from "../common/site-base";
 import { MAX_IMAGE_SIZE, MomentsService } from "./moments.service";
 
 type UploadFile = { mimetype?: string; size?: number; buffer?: Buffer };
 
-/** 用户端瓜友圈（全部要求登录） */
+/** 后台「功能开关 → 瓜友圈」关掉时，用户端所有瓜友圈接口直接拒绝（管理员审核接口不受影响） */
+@Injectable()
+export class MomentsEnabledGuard implements CanActivate {
+  async canActivate(): Promise<boolean> {
+    try {
+      const v = await redis().hget(Keys.systemFeatures, "momentsEnabled");
+      if (v === "false" || v === "0") {
+        throw new BizException(ErrorCode.FORBIDDEN, "瓜友圈暂未开放", 403);
+      }
+    } catch (e) {
+      if (e instanceof BizException) throw e;
+    }
+    return true;
+  }
+}
+
+/** 用户端瓜友圈（全部要求登录；瓜友圈开放开关见 MomentsEnabledGuard） */
 @Controller("moments")
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, MomentsEnabledGuard)
 export class MomentsController {
   constructor(private readonly moments: MomentsService) {}
 
@@ -63,7 +84,7 @@ export class MomentsController {
   @Post("posts")
   async createPost(
     @Req() req: AuthedRequest,
-    @Body() body: { content?: unknown; images?: unknown },
+    @Body() body: { title?: unknown; content?: unknown; images?: unknown },
   ) {
     const base = await siteBaseForRequest(req);
     return this.moments.createPost(req.user!.sub, body ?? {}, base);

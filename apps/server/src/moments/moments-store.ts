@@ -6,6 +6,7 @@ export type MomentsStatus = "pending" | "approved" | "rejected";
 export interface MomentPostRow {
   id: string;
   user_id: string;
+  title: string;
   content: string;
   images_json: string;
   status: string;
@@ -75,15 +76,16 @@ export function imagesOf(raw: string | null | undefined): string[] {
 
 export async function createMomentPost(input: {
   userId: string;
+  title: string;
   content: string;
   images: string[];
 }): Promise<MomentPostRow> {
   const now = Date.now();
   const id = genId("mom_");
   await exec(
-    `INSERT INTO moments_posts (id, user_id, content, images_json, status, reject_reason, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'pending', '', ?, ?)`,
-    [id, input.userId, input.content, JSON.stringify(input.images), now, now],
+    `INSERT INTO moments_posts (id, user_id, title, content, images_json, status, reject_reason, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?)`,
+    [id, input.userId, input.title, input.content, JSON.stringify(input.images), now, now],
   );
   return (await getMomentPost(id))!;
 }

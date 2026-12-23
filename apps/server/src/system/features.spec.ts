@@ -62,3 +62,20 @@ describe("/system/features 的 vodEnabled（影视库开关）", () => {
     expect((await new SystemService().getFeatures()).vodEnabled).toBe(false);
   });
 });
+
+describe("/system/features 的 momentsEnabled（瓜友圈开关）", () => {
+  afterEach(() => {
+    mocks.hgetall.mockReset();
+    mocks.hgetall.mockImplementation(async () => ({}));
+  });
+
+  it("默认开放；后台明确关掉（false / 0）才关闭", async () => {
+    expect((await new SystemService().getFeatures()).momentsEnabled).toBe(true);
+    mocks.hgetall.mockImplementation(async () => ({ momentsEnabled: "false" }));
+    expect((await new SystemService().getFeatures()).momentsEnabled).toBe(false);
+    mocks.hgetall.mockImplementation(async () => ({ momentsEnabled: "0" }));
+    expect((await new SystemService().getFeatures()).momentsEnabled).toBe(false);
+    mocks.hgetall.mockImplementation(async () => ({ momentsEnabled: "true" }));
+    expect((await new SystemService().getFeatures()).momentsEnabled).toBe(true);
+  });
+});

@@ -10,6 +10,7 @@ interface AdminAuthor {
 
 interface AdminPost {
   id: string;
+  title: string;
   content: string;
   images: string[];
   status: string;
@@ -182,7 +183,7 @@ export default function AdminMoments() {
   return (
     <div className="card" style={{ gridColumn: "1 / -1", marginTop: 16 }} data-testid="admin-moments">
       <div className="flex between wrap" style={{ marginBottom: 10 }}>
-        <h3 style={{ margin: 0 }}>🍉 瓜友圈审核</h3>
+        <h3 style={{ margin: 0 }}>瓜友圈审核</h3>
         <div className="flex">
           <button
             className={`btn btn-sm ${tab === "posts" ? "btn-primary" : ""}`}
@@ -294,8 +295,9 @@ export default function AdminMoments() {
                   </button>
                 </div>
               </div>
+              {p.title && <div style={{ fontWeight: 600, marginTop: 8 }}>{p.title}</div>}
               {p.content && (
-                <div className="small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "8px 0" }}>
+                <div className="small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "4px 0 8px" }}>
                   {p.content}
                 </div>
               )}

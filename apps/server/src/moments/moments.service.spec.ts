@@ -26,6 +26,7 @@ describe("瓜友圈图片校验与展示投影", () => {
     const row = {
       id: "mom_1",
       user_id: "u_1",
+      title: "测试标题",
       content: "hello",
       images_json: JSON.stringify(["/uploads-moments/a.png"]),
       status: "pending",
@@ -43,6 +44,7 @@ describe("瓜友圈图片校验与展示投影", () => {
     const publicView = momentPostView(row, "https://vip.example.com/", { liked: true });
     expect(publicView.images).toEqual(["https://vip.example.com/uploads-moments/a.png"]);
     expect(publicView.author).toEqual({ id: "u_1", name: "小明", avatarUrl: "" });
+    expect(publicView.title).toBe("测试标题");
     expect(publicView.liked).toBe(true);
     expect(publicView.likeCount).toBe(2);
     expect(publicView.commentCount).toBe(3);

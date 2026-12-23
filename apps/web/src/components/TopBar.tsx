@@ -38,12 +38,16 @@ export default function TopBar() {
   const [menuOpen, setMenuOpen] = useState(false);
   // 影视库开没开（后台功能开关，默认关）：关着时导航里不出「影视」
   const [vodEnabled, setVodEnabled] = useState(false);
+  const [momentsEnabled, setMomentsEnabled] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    get<{ vodEnabled?: boolean }>("/system/features")
+    get<{ vodEnabled?: boolean; momentsEnabled?: boolean }>("/system/features")
       .then((r) => {
-        if (!cancelled) setVodEnabled(r?.vodEnabled === true);
+        if (!cancelled) {
+          setVodEnabled(r?.vodEnabled === true);
+          setMomentsEnabled(r?.momentsEnabled !== false);
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -88,7 +92,7 @@ export default function TopBar() {
         </Link>
         <nav className="nav-links">
           <NavLink to="/live-list">直播广场</NavLink>
-          {user && <NavLink to="/moments">🍉 瓜友圈</NavLink>}
+          {user && momentsEnabled && <NavLink to="/moments">瓜友圈</NavLink>}
           {vodEnabled && <NavLink to="/vod">影视</NavLink>}
           {/* 下载 App：公开入口，未登录游客同样可见 */}
           <NavLink to="/app">下载 App</NavLink>

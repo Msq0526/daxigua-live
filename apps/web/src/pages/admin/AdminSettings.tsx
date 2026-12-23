@@ -14,6 +14,7 @@ interface Features {
   publicListEnabled: boolean;
   vodEnabled?: boolean;
   userSocialEnabled?: boolean;
+  momentsEnabled?: boolean;
 }
 
 const PAY_PROVIDERS = [
@@ -951,6 +952,7 @@ export default function AdminSettings() {
                 ["publicListEnabled", "直播广场"],
                 ["vodEnabled", "影视库（对用户开放）"],
                 ["userSocialEnabled", "用户社交（关注 / 公开主页 / 在线观众）"],
+                ["momentsEnabled", "瓜友圈（对用户开放）"],
               ] as const
             ).map(([key, label]) => (
               <label className="flex between" key={key} style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>

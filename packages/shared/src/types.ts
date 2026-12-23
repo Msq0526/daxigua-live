@@ -206,6 +206,8 @@ export interface SystemFeatures {
   vodEnabled: boolean;
   /** 用户社交总开关（默认关）：关注、公开主页、在线观众头像；关着时弹幕昵称对普通观众打码（房主/管理员除外） */
   userSocialEnabled: boolean;
+  /** 瓜友圈是否对用户开放（后台功能开关，默认开；关掉后网页入口隐藏、用户端接口 403） */
+  momentsEnabled: boolean;
 }
 
 /** StreamProvider 抽象 */
