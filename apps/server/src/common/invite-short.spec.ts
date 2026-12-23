@@ -93,6 +93,19 @@ describe("邀请码推广短链", () => {
     expect(store.setInviteShortUrl).not.toHaveBeenCalled();
   });
 
+  it("指定 targetUrl 时短链目标用 targetUrl（导航页），失败回落仍是注册长链", async () => {
+    store.getInviteCode.mockResolvedValue({ code: "ABC", shortUrl: null, shortUrlId: null });
+    const fetchMock = vi.fn(async () =>
+      jsonRes(201, { id: 11, short_url: "https://entry.example.com/s/nav" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const nav = "https://nav.example.com/?next=%2Fregister%3Finvite%3DABC";
+    const r = await resolveInviteLink("ABC", long, { targetUrl: nav });
+    expect(r).toEqual({ url: "https://entry.example.com/s/nav", kind: "short" });
+    const body = JSON.parse(String((fetchMock.mock.calls[0]![1] as RequestInit).body));
+    expect(body.link).toBe(nav);
+  });
+
   it("refresh=true 时忽略已有短链强制重建", async () => {
     store.getInviteCode.mockResolvedValue({
       code: "ABC",

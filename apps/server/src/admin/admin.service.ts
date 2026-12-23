@@ -22,6 +22,7 @@ import {
   type InviteCodeRecord,
 } from "../common/invite-store";
 import { resolveInviteLink } from "../common/invite-short";
+import { config } from "../config/config";
 import { getPaymentOrder, getWithdrawal, orderDisplayNo } from "../common/payment-store";
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
@@ -478,7 +479,32 @@ export class AdminService {
       throw new BizException(ErrorCode.FORBIDDEN, "只能管理自己创建的邀请码", 403);
     }
     const longUrl = `${baseUrl.replace(/\/+$/, "")}/register?invite=${encodeURIComponent(code)}`;
-    const r = await resolveInviteLink(code, longUrl, { refresh: opts.refresh });
+    // 短链目标优先指向域名导航页（首用/备用/收藏域名），把注册路径放在 next 里：
+    // 访客每次点推广短链都会先看到导航页，选一个可用域名后再带着 invite 进入注册页；
+    // 没有配置导航域名时退化为直接打开注册页。
+    const navRaw = String(config.navDomain ?? "")
+      .split(/[,，\s]+/)
+      .map((x) => x.trim())
+      .find(Boolean);
+    let targetUrl = longUrl;
+    if (navRaw) {
+      try {
+        const base = new URL(baseUrl);
+        const navHost = navRaw
+          .replace(/^https?:\/\//i, "")
+          .replace(/\/.*$/, "")
+          .replace(/:\d+$/, "")
+          .toLowerCase();
+        if (navHost) {
+          const u = new URL(`${base.protocol}//${navHost}${base.port ? `:${base.port}` : ""}/`);
+          u.searchParams.set("next", `/register?invite=${encodeURIComponent(code)}`);
+          targetUrl = u.toString();
+        }
+      } catch {
+        /* 地址不合法时退回注册长链 */
+      }
+    }
+    const r = await resolveInviteLink(code, longUrl, { refresh: opts.refresh, targetUrl });
     return { code, longUrl, ...r };
   }
 

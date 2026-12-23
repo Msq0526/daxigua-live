@@ -123,7 +123,7 @@ async function storedShortValid(
 export async function resolveInviteLink(
   code: string,
   longUrl: string,
-  opts: { refresh?: boolean } = {},
+  opts: { refresh?: boolean; targetUrl?: string } = {},
 ): Promise<{ url: string; kind: "short" | "long"; reason?: string }> {
   const record = await getInviteCode(code);
   if (!record) return { url: longUrl, kind: "long" };
@@ -139,7 +139,7 @@ export async function resolveInviteLink(
   }
 
   try {
-    const made = await createViaJump(cfg, code, longUrl);
+    const made = await createViaJump(cfg, code, opts.targetUrl || longUrl);
     await setInviteShortUrl(code, made.url, made.id);
     return { url: made.url, kind: "short" };
   } catch (e) {
