@@ -252,9 +252,10 @@ export const api = {
       auth,
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
-  /** multipart 上传（付款截图等）：Content-Type 由 RN 自动带 boundary */
+  /** multipart 上传（付款截图 / 瓜友圈配图等）：Content-Type 由 RN 自动带 boundary */
   postForm: <T>(path: string, form: FormData, auth = true) =>
     request<T>(path, { method: "POST", auth, body: form }),
+  del: <T>(path: string, auth = true) => request<T>(path, { method: "DELETE", auth }),
 };
 
 /* ---------------- 开播权限（对齐 Web：BroadcastPermCard + hasUserPerm("broadcast")） ---------------- */
@@ -755,6 +756,8 @@ export interface SystemFeatures {
   publicListEnabled?: boolean;
   /** 影视库对不对用户开放（默认关）：关着时 App 底部不显示「影视」页，公开的 /vod/* 接口一律 403 */
   vodEnabled?: boolean;
+  /** 瓜友圈是否对用户开放（默认开）：关掉后底部不显示入口，用户端接口 403 */
+  momentsEnabled?: boolean;
 }
 
 export const systemApi = {
@@ -1039,3 +1042,69 @@ export async function watchHeartbeat(roomId: string, sid?: string | null): Promi
     playSid: typeof d.playSid === "string" ? d.playSid : undefined,
   };
 }
+
+/* ---------------- 瓜友圈 ---------------- */
+
+export interface MomentAuthor {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+}
+
+export interface MomentPost {
+  id: string;
+  title: string;
+  content: string;
+  images: string[];
+  status: "pending" | "approved" | "rejected" | string;
+  rejectReason?: string;
+  createdAt: number;
+  author: MomentAuthor;
+  likeCount: number;
+  commentCount: number;
+  liked: boolean;
+}
+
+export interface MomentComment {
+  id: string;
+  postId: string;
+  content: string;
+  status: string;
+  pending?: boolean;
+  rejectReason?: string;
+  createdAt: number;
+  author: MomentAuthor;
+}
+
+export interface MomentPage {
+  items: MomentPost[];
+  page: number;
+  hasMore: boolean;
+  total?: number;
+}
+
+export const momentsApi = {
+  feed: (page = 1, pageSize = 20) =>
+    api.get<MomentPage>(`/moments/feed?page=${page}&pageSize=${pageSize}`),
+  mine: (page = 1, pageSize = 20) =>
+    api.get<MomentPage>(`/moments/mine?page=${page}&pageSize=${pageSize}`),
+  uploadImage: (uri: string, name: string, type: string) => {
+    const form = new FormData();
+    form.append("file", { uri, name, type } as unknown as Blob);
+    return api.postForm<{ url: string }>("/moments/images", form);
+  },
+  createPost: (input: { title: string; content: string; images: string[] }) =>
+    api.post<MomentPost>("/moments/posts", input),
+  deletePost: (id: string) => api.del<{ ok: true }>(`/moments/posts/${encodeURIComponent(id)}`),
+  toggleLike: (id: string) =>
+    api.post<{ liked: boolean; likes: number }>(`/moments/posts/${encodeURIComponent(id)}/like`, {}),
+  reportPost: (id: string, reason: string) =>
+    api.post<{ id: string }>(`/moments/posts/${encodeURIComponent(id)}/report`, { reason }),
+  comments: (postId: string) =>
+    api.get<{ items: MomentComment[] }>(`/moments/posts/${encodeURIComponent(postId)}/comments`),
+  addComment: (postId: string, content: string) =>
+    api.post<MomentComment>(`/moments/posts/${encodeURIComponent(postId)}/comments`, { content }),
+  deleteComment: (id: string) => api.del<{ ok: true }>(`/moments/comments/${encodeURIComponent(id)}`),
+  reportComment: (id: string, reason: string) =>
+    api.post<{ id: string }>(`/moments/comments/${encodeURIComponent(id)}/report`, { reason }),
+};

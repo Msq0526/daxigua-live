@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.6.3";
+const APP_VERSION = "1.7.0";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
 const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
 /** 更新日期（发版时同步修改） */
-const UPDATED_AT = "2026-12-07";
+const UPDATED_AT = "2026-12-23";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
 const FALLBACK_SIZE = 43016137;
 
@@ -20,6 +20,7 @@ function fmtSize(bytes: number): string {
 }
 
 const FEATURES = [
+  { icon: "🍉", title: "瓜友圈", desc: "发布标题 + 文字 + 图片动态，支持点赞、评论和举报" },
   { icon: "🛡️", title: "私密通话防录屏", desc: "通话页开启系统级防截屏防录屏；Web 端画面带溯源水印" },
   { icon: "🔁", title: "线路自动切换", desc: "主线路打不开时 App 自动换到备用线路，不用重新安装" },
   { icon: "📞", title: "私密通话", desc: "一对一视频通话，画面只有你们两人可见，可自选是否开麦 / 开摄像头" },

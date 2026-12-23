@@ -19,12 +19,13 @@ import BroadcastScreen from "./src/screens/BroadcastScreen";
 import ListScreen from "./src/screens/ListScreen";
 import LoginScreen from "./src/screens/LoginScreen";
 import MeScreen from "./src/screens/MeScreen";
+import MomentsScreen from "./src/screens/MomentsScreen";
 import ServerScreen from "./src/screens/ServerScreen";
 import RankScreen from "./src/screens/RankScreen";
 import RoomScreen from "./src/screens/RoomScreen";
 import VodScreen from "./src/screens/VodScreen";
 
-type Tab = "list" | "rank" | "vod" | "me";
+type Tab = "list" | "rank" | "vod" | "moments" | "me";
 
 function Shell() {
   const { ready, user, permReady, serverReady, recheckServer } = useAuth();
@@ -36,6 +37,8 @@ function Shell() {
   // 影视库开没开（后台功能开关，默认关）：问到 true 才显示底部「影视」页。
   // 没问到 / 接口失败 / 旧版服务器不下发 vodEnabled → 不显示（同 Web 端）
   const [vodEnabled, setVodEnabled] = useState(false);
+  // 瓜友圈开没开（后台功能开关，默认开）：旧版服务器不下发 momentsEnabled → 不显示
+  const [momentsEnabled, setMomentsEnabled] = useState(false);
 
   // 进主界面后问一次，从后台回到前台再问一次；换了服务器会先登出再登录，所以按「有没有登录」重问
   const signedIn = user !== null;
@@ -43,6 +46,7 @@ function Shell() {
     // 登出了就按关处理：换了台服务器再登录，不能沿用上一台的开关
     if (!serverReady || !signedIn) {
       setVodEnabled(false);
+      setMomentsEnabled(false);
       return;
     }
     let cancelled = false; // 登出 / 换服务器之后，之前发出去的请求回来也不算数
@@ -52,7 +56,10 @@ function Shell() {
       systemApi
         .features()
         .then((f) => {
-          if (!cancelled && my === seq) setVodEnabled(f?.vodEnabled === true);
+          if (!cancelled && my === seq) {
+            setVodEnabled(f?.vodEnabled === true);
+            setMomentsEnabled(f?.momentsEnabled === true);
+          }
         })
         .catch(() => {
           /* 问不到保持现状（登录后第一次问不到就是关） */
@@ -78,8 +85,9 @@ function Shell() {
     };
   }, [serverReady, signedIn]);
 
-  // 影视库关着时不能停在「影视」页上（开关刚被关掉 / 换了台服务器）：按广场算
-  const curTab: Tab = tab === "vod" && !vodEnabled ? "list" : tab;
+  // 功能开关关掉时不能停在对应页上（开关刚被关掉 / 换了台服务器）：按广场算
+  const curTab: Tab =
+    (tab === "vod" && !vodEnabled) || (tab === "moments" && !momentsEnabled) ? "list" : tab;
 
   const canBroadcast = hasUserPerm(user, "broadcast");
   /** admin（超管）App 端只读：不开播 */
@@ -141,6 +149,8 @@ function Shell() {
         <RankScreen onOpenRoom={setRoomId} />
       ) : curTab === "vod" ? (
         <VodScreen onGoMe={() => setTab("me")} />
+      ) : curTab === "moments" ? (
+        <MomentsScreen />
       ) : (
         <MeScreen />
       )}
@@ -168,6 +178,11 @@ function Shell() {
               <View style={styles.tabCenterBtn}>
                 <Text style={styles.tabCenterText}>开播</Text>
               </View>
+            </Pressable>
+          ) : null}
+          {momentsEnabled ? (
+            <Pressable style={styles.tab} onPress={() => setTab("moments")}>
+              <Text style={[styles.tabText, curTab === "moments" && styles.tabActive]}>瓜友圈</Text>
             </Pressable>
           ) : null}
           <Pressable style={styles.tab} onPress={() => setTab("me")}>
