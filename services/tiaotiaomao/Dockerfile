@@ -18,8 +18,12 @@ RUN if [ -n "$CARGO_MIRROR" ]; then \
       printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "$url" > .cargo/config.toml; \
     fi
 COPY Cargo.toml Cargo.lock ./
+# 后台模板里 include_bytes!("../../docs/images/tiaotiaomao-logo.png") 编译期需要这张图
+COPY docs/images/tiaotiaomao-logo.png docs/images/tiaotiaomao-logo.png
+# 先只用空 main.rs 编依赖：以后只改 src 时这一层能复用 Docker 缓存，不用每次重编 20 多分钟的 Rust 依赖
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --locked --release --bin tiaotiaomao
 COPY src ./src
-RUN cargo build --locked --release --bin tiaotiaomao
+RUN touch src/main.rs && cargo build --locked --release --bin tiaotiaomao
 
 # 运行阶段
 FROM debian:bookworm-slim
