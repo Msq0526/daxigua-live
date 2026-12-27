@@ -19,6 +19,11 @@ pnpm-debug.log*
 # 本地运行产物：日志、截图、临时脚本、Chrome 配置（体积大且含本机数据，绝不入库）
 logs/
 
+# 本机 Docker 调试用覆盖配置（如把 app 的 3000 端口暴露到本机）：只放本地，不进仓库。
+# docker compose 会自动加载它；配错（写成 0.0.0.0）会把 3000 直接暴露到公网，别带到服务器上。
+docker-compose.override.yml
+docker-compose.override.yaml
+
 # 本地下载缓存与 App 编译工具链（JDK / Android SDK，数 GB）
 downloads/
 .toolchain/
