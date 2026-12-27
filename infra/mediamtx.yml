@@ -26,6 +26,16 @@ hls: yes
 # 但没必要多开一个入口。（部署时 Node 与 MediaMTX 必须在同一台主机上。）
 hlsAddress: 127.0.0.1:8888
 hlsAllowOrigin: "*"
+# ── HLS 分片：面向 CDN 分发 ──────────────────────────────────────────────
+# 默认 lowLatency（1s 分片 + 200ms part）：观众端延迟最低，但每个流每秒产生 5+ 个
+# 请求/文件，CDN 命中率低、回源次数多，源站 Node 的 /hls 反代容易被请求数打满。
+# 改成 fmp4（2s 分片、无 part）：请求数降一个量级，CDN 跨观众缓存命中率明显提高，
+# 起播延迟约 2~6 秒（比 WebRTC 慢，但比「卡」好）。想回到低延迟把 hlsVariant 改回 lowLatency
+# （此时 hlsSegmentCount 必须 >= 7）。
+hlsVariant: fmp4
+hlsSegmentCount: 5
+hlsSegmentDuration: 2s
+hlsSegmentMaxSize: 50M
 
 webrtc: yes
 webrtcAddress: :8889

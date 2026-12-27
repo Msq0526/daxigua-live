@@ -315,6 +315,12 @@ export function transcodeArgs(input: string, output: string): string[] {
     "veryfast",
     "-crf",
     "23",
+    // 码率上限：移动端下行带宽有限，-crf 不设上限时高动态场景码率可能冲到很高，
+    // 播放器缓冲不过来就表现为「卡」。maxrate/bufsize 让高码率段落平稳一些。
+    // 可用环境变量 VOD_MAX_BITRATE（如 3000k）覆盖；留空 / 写 0 表示不限制。
+    ...(vodMaxBitrate()
+      ? ["-maxrate", vodMaxBitrate()!, "-bufsize", `${maxrateBufsize(vodMaxBitrate()!)}`]
+      : []),
     "-pix_fmt",
     "yuv420p",
     // 滤镜表达式里的逗号要转义，否则会被当成滤镜之间的分隔符
@@ -333,6 +339,22 @@ export function transcodeArgs(input: string, output: string): string[] {
     "-nostats",
     output,
   ];
+}
+
+/** 点播转码的码率上限（ffmpeg maxrate 格式，如 3000k）；未配置返回空串（不限制） */
+function vodMaxBitrate(): string {
+  const raw = String(process.env.VOD_MAX_BITRATE ?? "4000k").trim().toLowerCase();
+  if (!raw || raw === "0") return "";
+  // 只接受「数字 + 可选 k/m」形式，避免把脏值拼进 ffmpeg 参数列表
+  return /^\d+(?:\.\d+)?[km]?$/.test(raw) ? raw : "";
+}
+
+/** 根据 maxrate 算 bufsize（约 2 倍码率）；认不出单位返回原值 */
+function maxrateBufsize(rate: string): string {
+  const n = parseFloat(rate);
+  if (!Number.isFinite(n)) return rate;
+  const unit = rate.endsWith("m") ? "m" : rate.endsWith("k") ? "k" : "";
+  return `${n * 2}${unit}`;
 }
 
 /** 截一帧当封面（640 宽） */

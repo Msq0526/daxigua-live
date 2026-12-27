@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
-/** 与 APK 构建产物 output-metadata.json 保持一致 */
-const APP_VERSION = "1.7.0";
 /** 安装包命名规范：dxg_v{版本号}.apk（发版 = 版本号递增，文件名同步改） */
-const APK_PATH = `/downloads/dxg_v${APP_VERSION}.apk`;
-/** 更新日期（发版时同步修改） */
+const APK_NAME_PREFIX = "/downloads/dxg_v";
+/**
+ * 兜底版本号：只有在 /api/system/app-latest 拿不到数据时才用（比如接口异常、首次部署还没出包）。
+ * 页面加载后会向服务端问「当前最新安装包是哪个版本」——以服务器上实际存在的文件为准，
+ * 这样构建脚本换了版本号以后，下载页不需要跟着手动改，跳转地址也永远是真实文件。
+ */
+const FALLBACK_VERSION = "1.7.0";
+/** 更新日期（发版时同步修改，仅兜底展示用；优先用接口返回的文件修改时间） */
 const UPDATED_AT = "2026-12-23";
-/** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以 HEAD 实测值为准） */
+/** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以接口/HEAD 实测值为准） */
 const FALLBACK_SIZE = 43016137;
 
 const GRADIENT = "linear-gradient(135deg,#f97316 0%,#e6a23c 45%,#f43f5e 100%)";
@@ -37,27 +41,51 @@ const STEPS = [
 ];
 
 export default function AppDownload() {
-  const [qrDataUrl, setQrDataUrl] = useState("");
-  const [apkSize, setApkSize] = useState<number | null>(null);
+  /** 服务端 /api/system/app-latest 返回的当前最新安装包版本（拿不到时用兜底值） */
+  const [appVersion, setAppVersion] = useState(FALLBACK_VERSION);
+  /** 安装包路径：版本号变化时重新拼（下载按钮 / 二维码 / 安全提示都用它） */
+  const apkPath = `${APK_NAME_PREFIX}${appVersion}.apk`;
   /** 服务器上还没有这个版本的安装包（部署时跳过了编安装包，或者还在编）：不能拿旧包的大小冒充 */
   const [apkMissing, setApkMissing] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState("");
+  const [apkSize, setApkSize] = useState<number | null>(null);
+  /** 服务端给的更新时间（毫秒），格式化成 YYYY-MM-DD 展示；拿不到用兜底日期 */
+  const [updatedAt, setUpdatedAt] = useState(UPDATED_AT);
 
-  // 二维码内容 = 当前页绝对地址 + APK 路径，手机扫码直接下载
+  // 问服务端当前最新安装包是哪一个版本（不写死版本号：发版只改构建脚本，页面自动跟上）
   useEffect(() => {
-    const url = `${window.location.origin}${APK_PATH}`;
+    fetch("/api/system/app-latest")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        const info = body?.data;
+        if (!info || typeof info.version !== "string" || !/^\d+(\.\d+)*$/.test(info.version)) return;
+        setAppVersion(info.version);
+        if (typeof info.sizeBytes === "number" && info.sizeBytes > 0) setApkSize(info.sizeBytes);
+        if (typeof info.updatedAt === "number" && info.updatedAt > 0) {
+          setUpdatedAt(new Date(info.updatedAt).toISOString().slice(0, 10));
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // 二维码 / 实测大小：版本号确定后按真实路径重新生成（拿不到接口时退化为兜底版本）
+  useEffect(() => {
+    const url = `${window.location.origin}${apkPath}`;
     import("qrcode")
       .then((QR) => QR.toDataURL(url, { width: 220, margin: 1 }))
       .then((dataUrl) => setQrDataUrl(dataUrl))
       .catch(() => setQrDataUrl(""));
-    // 实测 APK 大小（失败回落构建期已知值）
-    fetch(APK_PATH, { method: "HEAD" })
+    // 实测 APK 大小（失败回落兜底值）
+    fetch(apkPath, { method: "HEAD" })
       .then((r) => {
         const len = Number(r.headers.get("content-length"));
-        if (r.ok && Number.isFinite(len) && len > 0) setApkSize(len);
-        else if (r.status === 404) setApkMissing(true);
+        if (r.ok && Number.isFinite(len) && len > 0) {
+          setApkSize(len);
+          setApkMissing(false);
+        } else if (r.status === 404) setApkMissing(true);
       })
       .catch(() => undefined);
-  }, []);
+  }, [apkPath]);
 
   const size = apkSize ?? FALLBACK_SIZE;
 
@@ -80,13 +108,13 @@ export default function AppDownload() {
         </p>
 
         {/* 下载大按钮 + 版本信息 */}
-        <a className="btn btn-primary btn-lg" href={APK_PATH} style={{ marginBottom: 12 }}>
+        <a className="btn btn-primary btn-lg" href={apkPath} style={{ marginBottom: 12 }}>
           ⬇️ 下载 Android APK
         </a>
         <div className="small muted" style={{ display: "flex", justifyContent: "center", gap: 14, flexWrap: "wrap" }}>
-          <span>版本 v{APP_VERSION}</span>
+          <span>版本 v{appVersion}</span>
           {apkMissing ? <span>安装包正在生成，稍后再来下载</span> : <span>{fmtSize(size)}</span>}
-          <span>更新于 {UPDATED_AT}</span>
+          <span>更新于 {updatedAt}</span>
           <span>Android 7.0+（arm64 真机）</span>
         </div>
       </div>
@@ -173,7 +201,7 @@ export default function AppDownload() {
         <h3 style={{ margin: "0 0 10px", fontSize: 16 }}>🛡️ 安全提示</h3>
         <ul className="muted small" style={{ margin: 0, paddingLeft: 18, lineHeight: 2 }}>
           <li>请<b>只从本官方页面</b>下载大西瓜直播 App，勿通过第三方网站或聊天群里的链接下载安装包。</li>
-          <li>请核对安装包名称、版本号与本页标注一致（如 <code>dxg_v{APP_VERSION}.apk</code>）后再安装。</li>
+          <li>请核对安装包名称、版本号与本页标注一致（如 <code>dxg_v{appVersion}.apk</code>）后再安装。</li>
           <li>安装时如被手机管家/杀毒软件拦截，属未知来源应用的常规提醒，核对来源后选择允许即可。</li>
           <li>App 只在本官网分发，<b>不会上架任何应用商店</b>；遇到「大西瓜直播」冒充应用请勿下载并向管理员举报。</li>
         </ul>

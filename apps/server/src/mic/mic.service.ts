@@ -22,6 +22,7 @@ import { getRoom } from "../common/room-store";
 import { micPublishToken, withPublishToken } from "../common/publish-token";
 import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
+import { isWebrtcPlaybackEnabled } from "../common/feature-flags";
 import {
   buildMicPlaybackUrl,
   buildMicWhipUrl,
@@ -85,11 +86,12 @@ export class MicService implements OnModuleInit, OnModuleDestroy {
     const active = apps.filter((a) => a.status === "active");
     const pending = apps.filter((a) => a.status === "pending");
     const isOwner = viewerId === room.ownerId;
+    const webrtcEnabled = await isWebrtcPlaybackEnabled();
     return {
       enabled: s.enabled,
       priceCoins: s.price,
       maxSeats: s.maxSeats,
-      activeSeats: active.map((a) => withMicStreamUrls(this.toMessage(a))),
+      activeSeats: active.map((a) => withMicStreamUrls(this.toMessage(a), webrtcEnabled)),
       // 排队名单只给房主看，避免暴露谁在申请
       pendingCount: isOwner ? pending.length : undefined,
       pending: isOwner ? pending.map((a) => this.toMessage(a)) : undefined,
@@ -97,7 +99,7 @@ export class MicService implements OnModuleInit, OnModuleDestroy {
         ? apps
             .filter((a) => a.userId === viewerId)
             .map((a) => this.toMessage(a))
-            .map(withMicStreamUrls)[0]
+            .map((a) => withMicStreamUrls(a, webrtcEnabled))[0]
         : undefined,
       isOwner,
     };
@@ -368,10 +370,11 @@ export class MicService implements OnModuleInit, OnModuleDestroy {
     const room = await this.requireRoom(roomId);
     await this.assertOwnerOrAdmin(room.ownerId, actorId);
     const [apps, s] = await Promise.all([listRoomMic(roomId), this.settings()]);
+    const webrtcEnabled = await isWebrtcPlaybackEnabled();
     return {
       priceCoins: s.price,
       maxSeats: s.maxSeats,
-      seats: apps.map((a) => withMicStreamUrls(this.toMessage(a))),
+      seats: apps.map((a) => withMicStreamUrls(this.toMessage(a), webrtcEnabled)),
     };
   }
 

@@ -113,7 +113,7 @@ bash mobile/scripts/build-apk.sh                                          # Linu
 powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windows PowerShell
 ```
 
-版本号取 `mobile/app.json` 的 `version`（当前 **1.6.3**）。1.6.0 起安装包只编 arm64（真机），x86_64 模拟器装不上。发版时同步改 `apps/web/src/pages/AppDownload.tsx` 里的 `APP_VERSION`。
+版本号取 `mobile/app.json` 的 `version`（当前 **1.7.0**）。1.6.0 起安装包只编 arm64（真机），x86_64 模拟器装不上。发版时改 `mobile/app.json` 的 `version` 和 `versionCode`；`/app` 下载页的版本号现在从 `/api/system/app-latest` 动态读取，自动跟服务器上实际存在的最高版本 APK 一致，不用再手工改页面里的常量。用 `app-autosync.sh` 自动出包时，源码变化后会自动递增版本号并刷新 CDN（配了 CDN 账号时）。
 
 ### 服务器一键部署 · Docker（推荐，换机器最省事）
 

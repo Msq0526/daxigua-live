@@ -42,10 +42,11 @@ import { isRestreamRoom, restreamPath } from "./on-demand-pull.service";
 import { PlazaPoolService } from "./plaza-pool.service";
 import { StreamService } from "../stream/stream.service";
 import { VipService } from "../vip/vip.service";
+import { isWebrtcPlaybackEnabled } from "../common/feature-flags";
 
-/** 生成 WHEP 播放地址（WebRTC 低延迟）；未配置前缀则返回 undefined（自动回落 HLS） */
-function buildWhepUrl(path: string | undefined): string | undefined {
-  if (!path || config.webrtcPlaybackEnabled === false) return undefined;
+/** 生成 WHEP 播放地址（WebRTC 低延迟）；未配置前缀或运行时开关关闭则返回 undefined（自动回落 HLS） */
+function buildWhepUrl(path: string | undefined, playbackEnabled = true): string | undefined {
+  if (!path || !playbackEnabled) return undefined;
   const base = (config.webrtcBaseUrl ?? "").replace(/\/+$/, "");
   return base ? `${base}/${path}/whep` : undefined;
 }
@@ -260,6 +261,10 @@ export class RoomsService {
     // 进房的人一开始就知道要等多久；之后的变化由 pv.busy 房间事件推送
     const hostBusy = busyView(roomId, await findActiveCallOfRoom(roomId).catch(() => undefined));
 
+    // 是否下发 WebRTC(WHEP) 播放地址：后台「功能开关」可运行时切换（默认 .env 的 WEBRTC_PLAYBACK_ENABLED）。
+    // 关掉后网页 / App 只走 HLS —— HLS 分片能被 CDN 跨观众缓存，WebRTC 媒体直连源站不能走 CDN。
+    const webrtcEnabled = await isWebrtcPlaybackEnabled();
+
     const result: Record<string, unknown> = {
       ...room,
       status,
@@ -273,7 +278,7 @@ export class RoomsService {
       // 前端先试 WHEP 失败再回落 HLS 白等 1.5s+ → 直接不给 whepUrl，前端走纯 HLS 起播更快。
       ...(room.roomType === "redirect"
         ? {}
-        : { whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey) }),
+        : { whepUrl: buildWhepUrl(room.playbackId ?? room.streamKey, webrtcEnabled) }),
     };
     // 导入频道（源是第三方直链）：观众看服务器转推出来的流（restream = true 让控制器顺手确保转推在跑），
     // 源站地址不再下发给观众
@@ -284,7 +289,7 @@ export class RoomsService {
     // 活跃混流：观众播放地址无缝切到 mix_<roomId>（MicTile 仍用原始 per-seat 流不受影响）
     if (status === "active" && this.mix.hasActiveMix(roomId)) {
       result.playbackUrl = mixPlaybackUrl(roomId);
-      result.whepUrl = buildWhepUrl(mixStreamKey(roomId));
+      result.whepUrl = buildWhepUrl(mixStreamKey(roomId), webrtcEnabled);
       result.mixActive = true;
     }
     if (isOwner || isAdmin) {
@@ -398,6 +403,9 @@ export class RoomsService {
             },
           );
 
+    // 是否下发 WebRTC(WHEP) 播放地址：后台「功能开关」可运行时切换（默认 .env 的 WEBRTC_PLAYBACK_ENABLED）。
+    const webrtcEnabled = await isWebrtcPlaybackEnabled();
+
     return visibleRooms.map((rm) => {
       const { _roomId, ...rest } = rm;
       // 活跃混流：列表播放地址也切到 mix_<roomId>（观众点击即看合成流）
@@ -422,7 +430,9 @@ export class RoomsService {
         pricePerMinCoins: rest.pricePerMinCoins,
         // 导入频道的标签名（没打标签的不带这个字段）
         ...(tagNames.get(_roomId)?.length ? { tags: tagNames.get(_roomId) } : {}),
-        whepUrl: mixOn ? buildWhepUrl(mixStreamKey(_roomId)) : buildWhepUrl(rm.playbackId as string),
+        whepUrl: mixOn
+          ? buildWhepUrl(mixStreamKey(_roomId), webrtcEnabled)
+          : buildWhepUrl(rm.playbackId as string, webrtcEnabled),
         ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
         ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
       };

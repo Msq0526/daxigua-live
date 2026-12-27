@@ -46,6 +46,11 @@ export class SystemService {
       vodEnabled: toBool(raw.vodEnabled, DEFAULT_FEATURES.vodEnabled),
       userSocialEnabled: toBool(raw.userSocialEnabled, DEFAULT_FEATURES.userSocialEnabled),
       momentsEnabled: toBool(raw.momentsEnabled, DEFAULT_FEATURES.momentsEnabled),
+      // 是否下发 WebRTC(WHEP) 播放地址：后台可运行时切换；没设置过就用 .env 的 WEBRTC_PLAYBACK_ENABLED
+      webrtcPlaybackEnabled:
+        raw.webrtcPlaybackEnabled === undefined
+          ? config.webrtcPlaybackEnabled !== false
+          : raw.webrtcPlaybackEnabled === "true" || raw.webrtcPlaybackEnabled === "1",
       maintenanceMessage: raw.maintenanceMessage ?? "",
     };
   }

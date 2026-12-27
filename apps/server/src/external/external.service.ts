@@ -871,6 +871,10 @@ export class ExternalService implements OnModuleInit {
       const preset = prof === "high" ? "veryfast" : "ultrafast";
       const height = prof === "high" ? 1080 : prof === "low" ? 720 : config.transcodeHeight;
       const fps = prof === "high" ? 30 : prof === "low" ? 25 : config.transcodeFps;
+      // 视频码率上限（导入源转推是源站出网的大头）：不加限制时 libx264 会把高动态画面
+      // 压到 4~8 Mbps，多个频道同时在播就把源站上行打满，观众端表现为卡顿。
+      // 默认 2.5 Mbps（720p/1080p 直播足够），可用 TRANSCODE_MAX_BITRATE 覆盖（单位 k，写 0 关闭限制）。
+      const maxKbps = config.transcodeMaxBitrateKbps;
       if (prof === "copy") {
         // copy 档：仅直拷（适用无 B 帧源；B站/抖音等带 B 帧源禁用此档，否则 DTS 报错）
         args.push("-c", "copy", "-fps_mode", "cfr", "-f", "flv", target);
@@ -886,6 +890,9 @@ export class ExternalService implements OnModuleInit {
           String(fps), // low=25fps / high=30fps（服务器可调更高）
           "-tune",
           "zerolatency",
+          ...(maxKbps > 0
+            ? ["-maxrate", `${maxKbps}k`, "-bufsize", `${maxKbps * 2}k`]
+            : []),
           "-c:a",
           "aac",
           "-fps_mode",

@@ -621,6 +621,44 @@ echo "── 5. App 安装包（APK）──────────────
 if [ "$DO_APK" = "1" ]; then
   echo "   首次要构建 APK 构建镜像并下载 Gradle 依赖，约 10~40 分钟；App 源码没变则几秒内跳过。"
   echo "   （不想现在构建：按 Ctrl+C 中断后执行  bash deploy.sh docker --no-apk）"
+  # ── 版本号：App 源码变化时先递增（宿主机执行，mobile/app.json 才会真正落盘）──
+  # 容器里的 mobile/ 是构建时 COPY 进镜像的副本，在容器里改版本号不会持久化。
+  # 不递增 → 同名文件覆盖，已安装的 App 检查更新时看不到新版本、CDN 可能继续给旧包。
+  # 用 md5 记上次的 App 源码快照（与 app-autosync.sh 同一套输入口径）；首次运行只记录、不递增。
+  mkdir -p logs/app-sync-state
+  APP_HASH_FILE="logs/app-sync-state/docker-mobile"
+  app_source_hash() {
+    { for __p in mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx; do
+        if [ -d "$__p" ]; then find "$__p" -type f -not -path '*/node_modules/*' 2>/dev/null | sort
+        elif [ -f "$__p" ]; then printf '%s\n' "$__p"; fi
+      done | while IFS= read -r __f; do
+        printf '%s  ' "$__f"
+        if [ "$__f" = "mobile/src/config.ts" ]; then
+          sed 's|^const MANUAL_HOST = .*|const MANUAL_HOST = "";|' "$__f"
+        else
+          cat "$__f"
+        fi
+      done; } | md5sum | cut -d' ' -f1
+  }
+  bump_app_version() {
+    local __ver __new __code __nc
+    __ver="$(grep -m1 -o '"version": *"[^"]*"' mobile/app.json | sed 's/.*"\([^"]*\)"$/\1/')"
+    [ -n "$__ver" ] || return 1
+    __new="$(printf '%s' "$__ver" | awk -F. '{ $NF=$NF+1; printf "%s", $1; for (i=2;i<=NF;i++) printf ".%s", $i }')"
+    __code="$(grep -m1 -o '"versionCode": *[0-9]*' mobile/app.json | grep -o '[0-9]*$')"
+    __nc=$(( ${__code:-0} + 1 ))
+    sed -i -E "0,/\"version\": *\"[0-9.]+\"/s//\"version\": \"${__new}\"/" mobile/app.json
+    sed -i -E "0,/\"versionCode\": *[0-9]+/s//\"versionCode\": ${__nc}/" mobile/app.json
+    echo "   递增 App 版本号：${__ver} -> ${__new}（versionCode ${__nc}）"
+  }
+  APP_HASH_BEFORE="$(app_source_hash)"
+  APP_HASH_LAST="$(cat "$APP_HASH_FILE" 2>/dev/null || true)"
+  APP_JSON_BACKUP=""
+  if [ -n "$APP_HASH_BEFORE" ] && [ -n "$APP_HASH_LAST" ] && [ "$APP_HASH_BEFORE" != "$APP_HASH_LAST" ]; then
+    APP_JSON_BACKUP="$(cat mobile/app.json 2>/dev/null || true)"
+    bump_app_version || echo "   ⚠️ 版本号递增失败（继续按当前 app.json 构建）"
+    APP_HASH_BEFORE="$(app_source_hash)"
+  fi
   # apk-build 属于 profile apk：平时不随 up 启动，只在需要出包时显式运行。
   # APK 出问题不该拖垮整个部署：这一步的失败只提示、不退出。
   mkdir -p logs
@@ -636,15 +674,34 @@ if [ "$DO_APK" = "1" ]; then
   # 下载类失败（国内网络访问 Gradle 官方源不稳定）→ 自动改用国内镜像再试一次
   elif apk_run; then
     echo "   APK 已发布到 /app 下载页"
+    APK_PUBLISHED=1
   elif [ "$(env_of APK_MIRROR)" != "1" ] && grep -qiE "Could not (GET|resolve|download|HEAD)|timed out|SSL peer shut down|Connection reset|Unexpected end of file|UnknownHostException|peer not authenticated" "$APK_LOG"; then
     echo "   下载 Gradle / 依赖失败（访问官方源不稳定）→ 自动改用国内镜像重试一次…"
     if APK_MIRROR=1 apk_run; then
       echo "   APK 已发布到 /app 下载页（这次用的是国内镜像）。之后想一直用镜像：在 .env 里加一行  APK_MIRROR=1"
+      APK_PUBLISHED=1
     else
       apk_fail_hint
     fi
   else
     apk_fail_hint
+  fi
+  # 发布后刷新 / 预热 CDN（可选：.env 配了 CDNFLY_ACCOUNT / CDNFLY_PASSWORD 才做，失败不影响部署）
+  if [ "${APK_PUBLISHED:-0}" = "1" ] && [ -n "$(env_of CDNFLY_ACCOUNT)" ]; then
+    APK_VER="$(grep -o '"version": *"[^"]*"' mobile/app.json 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/' | tr -d '\r')"
+    if [ -n "$APK_VER" ]; then
+      echo "   刷新 CDN（/downloads/dxg_v${APK_VER}.apk）…"
+      dc exec -T app node apps/server/scripts/cdn-flush.mjs apk "$APK_VER" 2>&1 | tail -4 || \
+        echo "   ⚠️ CDN 刷新失败（可在 CDN 面板手动刷新；安装包已发布，不影响使用）"
+    fi
+  fi
+  # 构建成功才记录这次 App 源码快照（失败的下一轮还会重试）
+  if [ "${APK_PUBLISHED:-0}" = "1" ] && [ -n "${APP_HASH_BEFORE:-}" ]; then
+    printf '%s\n' "$APP_HASH_BEFORE" > "$APP_HASH_FILE"
+  elif [ -n "${APP_JSON_BACKUP:-}" ]; then
+    # 构建失败：把版本号改回去，避免下一轮再跳一版（新包还没发出去）
+    printf '%s\n' "$APP_JSON_BACKUP" > mobile/app.json
+    echo "   ⚠️ APK 未生成，已回退版本号（下轮重试）"
   fi
 else
   echo "   跳过（--no-apk）"

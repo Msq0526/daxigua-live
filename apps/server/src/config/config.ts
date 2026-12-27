@@ -223,6 +223,9 @@ export const config = {
   transcodeFps: envInt("TRANSCODE_FPS", 25),
   // 目标高度（像素），low=720 / high=1080；档位未命中时用该值
   transcodeHeight: envInt("TRANSCODE_HEIGHT", 720),
+  // 导入源转码的视频码率上限（kbps）：不设时高动态画面会被压到很高码率，多路并发打满源站上行。
+  // 默认 2500（2.5 Mbps，满足 720p/1080p 直播）；写 0 关闭限制。
+  transcodeMaxBitrateKbps: envInt("TRANSCODE_MAX_BITRATE", 2500),
   // B站源批量导入并发上限（路）：8 核本机 6；服务器多核可调大（每路约 43%/43%/30% CPU 随档位）
   biliImportConcurrency: envInt("BILI_IMPORT_CONCURRENCY", 6),
   // 活跃拉流总量熔断（路）：8 核本机 12；服务器多核可调大（转码常驻进程会累积）

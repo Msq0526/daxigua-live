@@ -33,9 +33,9 @@ export function buildMicPlaybackUrl(streamKey: string): string {
 }
 
 /** 给麦位消息补齐推/拉流地址（仅 active 麦位有画面，其余状态不填） */
-export function withMicStreamUrls(a: MicSeatMessage): MicSeatMessage {
+export function withMicStreamUrls(a: MicSeatMessage, webrtcEnabled = true): MicSeatMessage {
   if (a.status !== "active") return a;
   const streamKey = micStreamKey(a.id);
-  const whepUrl = buildMicWhepUrl(streamKey);
+  const whepUrl = webrtcEnabled ? buildMicWhepUrl(streamKey) : undefined;
   return { ...a, streamKey, playbackUrl: buildMicPlaybackUrl(streamKey), whepUrl };
 }

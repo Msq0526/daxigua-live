@@ -109,13 +109,43 @@ else
   log "⚠️ .env 未配置 APP_BASE_URL，App 将不带默认站点地址（用户首次打开需手动填服务器地址）"
 fi
 
+# ── 5b. 递增版本号（源码变了才会走到这里）──
+# APK 文件名 = dxg_v<version>.apk，服务器按「/downloads 里版本号最高」判最新版，App 内更新靠版本号比较。
+# 不递增 → 同名覆盖：已安装的 App 检查更新时认为「没新版本」，CDN 也可能继续给旧包。
+# 版本号变了 → 文件名变了，CDN 自然当新对象处理；构建完再主动刷新 / 预热一次（见下）。
+APP_VERSION_OUT=""
+APP_VERSION_BACKUP=""
+if [ -f mobile/app.json ]; then
+  APP_VERSION_BACKUP="$(cat mobile/app.json)"
+  BUMB_OUT="$(node apps/server/scripts/bump-app-version.mjs 2>&1 | tee -a "$LOG")" || true
+  # 脚本最后一行是新版本号
+  APP_VERSION_OUT="$(printf '%s\n' "$BUMB_OUT" | tail -1 | tr -d '\r')"
+  case "$APP_VERSION_OUT" in
+    [0-9]*.[0-9]*) log "递增 App 版本号 → $APP_VERSION_OUT" ;;
+    *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 app.json 构建）" ;;
+  esac
+fi
+
 # ── 6. 构建并发布 ──
 APP_SITE_URL="$APP_SITE_URL" bash mobile/scripts/build-apk.sh 2>&1 | tail -3 | tee -a "$LOG"
 RC=${PIPESTATUS[0]:-0}
 
 if [ "$RC" = "0" ]; then
-  echo "$MOBILE_HASH" > "$STATE"
-  log "App 自动同步完成——/app 下载页已是最新版本"
+  # 版本号递增会改 app.json：快照要用递增后的哈希，否则下一轮又判定「源码变了」→ 再跳一版
+  echo "$(hash_inputs mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx)" > "$STATE"
+  # 构建成功后：如果 .env 配了 CDN 账号，主动刷新 + 预热新 APK（失败不影响发布）
+  if [ -n "$APP_VERSION_OUT" ] && [ -f apps/server/scripts/cdn-flush.mjs ]; then
+    log "刷新 CDN 缓存：/downloads/dxg_v${APP_VERSION_OUT}.apk"
+    node apps/server/scripts/cdn-flush.mjs apk "$APP_VERSION_OUT" 2>&1 | tee -a "$LOG" || \
+      log "⚠️ CDN 刷新失败（可在 CDN 面板手动刷新，不影响安装包已发布）"
+  fi
+  log "App 自动同步完成——/app 下载页已是最新版本 v${APP_VERSION_OUT:-$(grep -o '"version": *"[^"]*"' mobile/app.json | head -1 | sed 's/.*"\([^"]*\)"$/\1/')}"
 else
-  log "⚠️ 构建失败（RC=$RC），下轮重试；快照不更新以便重试"
+  # 构建失败：把版本号改回去，避免下一轮重试又跳一版（安装包还没发布）
+  if [ -n "$APP_VERSION_BACKUP" ] && [ -n "$APP_VERSION_OUT" ]; then
+    printf '%s\n' "$APP_VERSION_BACKUP" > mobile/app.json
+    log "⚠️ 构建失败（RC=$RC），已回退版本号；下轮重试"
+  else
+    log "⚠️ 构建失败（RC=$RC），下轮重试；快照不更新以便重试"
+  fi
 fi

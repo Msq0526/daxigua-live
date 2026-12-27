@@ -208,6 +208,12 @@ export interface SystemFeatures {
   userSocialEnabled: boolean;
   /** 瓜友圈是否对用户开放（后台功能开关，默认开；关掉后网页入口隐藏、用户端接口 403） */
   momentsEnabled: boolean;
+  /**
+   * 是否给客户端下发 WebRTC(WHEP) 低延迟播放地址（默认取 .env 的 WEBRTC_PLAYBACK_ENABLED，true）。
+   * 后台可运行时切换：关掉后网页 / App 都只走 HLS —— HLS 分片能被 CDN 跨观众缓存；
+   * WebRTC 媒体是 UDP/TCP 直连源站、不经过 CDN（人多了源站带宽扛不住）。
+   */
+  webrtcPlaybackEnabled?: boolean;
 }
 
 /** StreamProvider 抽象 */
