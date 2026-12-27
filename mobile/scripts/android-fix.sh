@@ -83,12 +83,14 @@ if os.path.exists(gp):
     else:
         add.append("reactNativeArchitectures=arm64-v8a")
         arch_note = "已加上只编 arm64-v8a"
-    # 关闭 R8 混淆：react-native-webrtc 引用了 Dav1dDecoder$Natives，R8 找不到该类会直接构建失败
-    # （app.json 的 expo-build-properties 里也关了一份，这里兜底 prebuild --clean 之后的旧模板）
+    # 开启 R8 混淆/资源压缩（app.json 的 expo-build-properties 里也开了一份，这里兜底 prebuild --clean 之后的旧模板）
+    # react-native-webrtc 155.0.1 的 consumer 规则缺 -dontwarn org.webrtc.**，Jitsi webrtc jar 里
+    # 缺失 Dav1dDecoder$Natives 会让 R8 失败；app.json 的 extraProguardRules 已补上
+    # -dontwarn org.webrtc.Dav1dDecoder$Natives（155.0.2 起官方规则自带）。
     if re.search(r"android\.enableMinifyInReleaseBuilds=", s):
-        s = re.sub(r"android\.enableMinifyInReleaseBuilds=.*", "android.enableMinifyInReleaseBuilds=false", s)
+        s = re.sub(r"android\.enableMinifyInReleaseBuilds=.*", "android.enableMinifyInReleaseBuilds=true", s)
     else:
-        add.append("android.enableMinifyInReleaseBuilds=false")
+        add.append("android.enableMinifyInReleaseBuilds=true")
     if add:
         s = s.rstrip() + "\n" + "\n".join(add) + "\n"
     open(gp, "w", encoding="utf-8").write(s)

@@ -40,7 +40,9 @@
         {
           "android": {
             "usesCleartextTraffic": true,
-            "enableMinifyInReleaseBuilds": false
+            "enableMinifyInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "extraProguardRules": "-dontwarn org.webrtc.**\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-keep class org.webrtc.** { *; }\n-keep class org.jni_zero.** { *; }\n-keep class J.N { *; }"
           }
         }
       ],
