@@ -48,6 +48,7 @@ Currency economy · Paid mic · VIP membership · Recharge levels · Email-verif
 |---|---|
 | Web | 28 页（React + Vite），暗色玻璃拟态主题，🍉 品牌 |
 | Android | RN 裸工程：WHIP 摄像头推流、**免费美颜**（原生 GL 着色器管线，无商业 SDK）、网关充值（跳转/扫码）、开播权限门禁、个人资料页 |
+| Android 原生重构 | `native-android/`：Kotlin + Compose 独立工程，已覆盖登录、开播、HLS 观看、弹幕、Bebebus 人脸美颜/妆效/滤镜；独立包名 `cn.starlive.nativeapp`，与旧 RN 客户端并行 |
 | App 下载页 | Web 端 `/app` 推广页：APK 直接下载 + 扫码安装引导 |
 
 ## 🏗 架构

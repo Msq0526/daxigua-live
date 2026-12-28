@@ -1,0 +1,44 @@
+# 原生 Android 客户端（Kotlin + Compose）
+
+这是 `daxigua-live` Android 端的原生重构版本，与旧 `mobile/` React Native 客户端并行开发，暂不替换旧工程。
+
+## 当前范围
+
+已完成：
+
+- 账号密码登录、服务器地址切换、本地 token 加密存储
+- 首页直播列表（8 秒轮询）
+- 主播 WHIP 推流、摄像头/麦克风采集、H.264 优先、结束推流
+- Bebebus 人脸美颜 / 妆效 / 滤镜（服务端：`io.bebebus:live-beauty`）
+  - 只启用人脸磨皮、美白、瘦脸、大眼、鼻型、V 脸、口红、腮红、眼影、眼线、眉毛、卧蚕和 10 款 LUT
+  - 关闭手势、姿态、背景虚化、头发、AR、贴纸等全部功能
+- 观众 HLS 直播播放、观看心跳、试看/付费拦截基础处理
+- 弹幕轮询和发送（REST；Socket.IO 实时通道后续迁移）
+- 左右镜像开关（预览与推流同时生效）
+
+尚未迁移（后续页面）：
+
+- 注册/邮箱验证、个人中心、余额/充值/订单
+- 礼物、付费直播、VIP、连麦、私密通话、红包、抽奖
+- 排行、影视、瓜友圈、管理后台
+- 观众 WHEP 低延迟播放（当前 HLS 兜底）
+- 原生 Socket.IO、礼物特效、通知与前后台推流
+
+## 构建
+
+需要 JDK 17、Android SDK Platform 37、NDK（本工程当前只编译 arm64-v8a）。
+
+```powershell
+cd native-android
+.\gradlew.bat :app:assembleRelease -PserverUrl=http://<你的服务器>:3000
+```
+
+`serverUrl` 会写入 BuildConfig，作为首次启动的默认服务器地址；用户仍可在登录页修改。正式发布前请替换 `signingConfigs` 中的 debug 签名。
+
+## Bebebus 说明
+
+- 当前使用 GitHub Release `v3.10.6` 的 AAR，位于 `app/libs/live-beauty-3.10.6.aar`。
+- 许可证是自定义 MITNC-1.0（包含 NO CLAUDE 条款），分发前请让法务确认，并在正式版本里保留 `BEBEBUS-LICENSE.txt`、`BEBEBUS-NOTICE.txt`。
+- 为控制体积，当前只打包了 Bebebus 人脸/妆效相关资源；手势、姿态、MODNet、头发分割模型被 `androidResources.ignoreAssetsPattern` 排除。
+- 当前 release APK 仍有 ONNX Runtime 约 34MB（妆效六分类解析器依赖）。后续如果确认 Bebebus 的人脸遮挡 C++ 回退可接受，可以改接源码版并裁掉 ONNX，使 APK 进一步降到约 40MB 以内。
+- Bebebus 的 AAR 版本与上游源码 tag 不同：源码 tag 到 3.10.11，GitHub Release 最新 AAR 是 3.10.6。
