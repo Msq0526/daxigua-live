@@ -42,7 +42,7 @@ export interface BeautyParams {
 export const DEFAULT_BEAUTY_PARAMS: BeautyParams = {
   enabled: true,
   smooth: 30,
-  white: 20,
+  white: 40,
   pink: 8,
   slim: 12,
   eye: 8,

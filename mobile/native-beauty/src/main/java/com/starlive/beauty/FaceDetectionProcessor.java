@@ -261,7 +261,47 @@ public class FaceDetectionProcessor implements com.oney.WebRTCModule.videoEffect
                 rotation, srcWidth, srcHeight);
         r.rightEyeContour = contourToSource(contourPoints(face, FaceContour.RIGHT_EYE),
                 rotation, srcWidth, srcHeight);
+        float[] lip = lipBounds(face, rotation, srcWidth, srcHeight);
+        if (lip != null) {
+            r.lipBoxX = lip[0];
+            r.lipBoxY = lip[1];
+            r.lipBoxW = lip[2];
+            r.lipBoxH = lip[3];
+        }
         return r;
+    }
+
+    /** 合并上下唇四个轮廓的包围框；用于贴合嘴唇的保护区域。 */
+    private float[] lipBounds(Face face, int rotation, int srcWidth, int srcHeight) {
+        int[] types = {
+                FaceContour.UPPER_LIP_TOP,
+                FaceContour.UPPER_LIP_BOTTOM,
+                FaceContour.LOWER_LIP_TOP,
+                FaceContour.LOWER_LIP_BOTTOM
+        };
+        float minX = Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE;
+        float maxY = -Float.MAX_VALUE;
+        boolean found = false;
+        for (int type : types) {
+            float[] pts = contourToSource(contourPoints(face, type),
+                    rotation, srcWidth, srcHeight);
+            if (pts == null) {
+                continue;
+            }
+            for (int i = 0; i + 1 < pts.length; i += 2) {
+                minX = Math.min(minX, pts[i]);
+                maxX = Math.max(maxX, pts[i]);
+                minY = Math.min(minY, pts[i + 1]);
+                maxY = Math.max(maxY, pts[i + 1]);
+                found = true;
+            }
+        }
+        if (!found || maxX <= minX || maxY <= minY) {
+            return null;
+        }
+        return new float[]{minX, minY, maxX - minX, maxY - minY};
     }
 
     /** ML Kit 17.x 的 Face.getContour 返回 FaceContour 对象，点列表在 getPoints()。 */

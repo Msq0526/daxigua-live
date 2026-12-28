@@ -84,21 +84,35 @@ public final class SkinMaskBuilder {
         float innerEdge = 0.75f;
         float outerEdge = 1.0f + featherNorm;
 
-        // Eye/mouth protection radii, scaled off the face width.
-        float eyeR = eyeProtect ? (face.faceWidth * 0.12f) : 0.0f;
-        float mouthR = mouthProtect ? (face.faceWidth * 0.14f) : 0.0f;
-        // Inner core radius that is fully protected.
-        float eyeRInner = eyeR * 0.60f;
-        float mouthRInner = mouthR * 0.60f;
-        float eyeRSq = eyeR * eyeR;
-        float mouthRSq = mouthR * mouthR;
-
-        boolean haveLeftEye = eyeProtect
-                && !Float.isNaN(face.leftEyeX) && !Float.isNaN(face.leftEyeY);
-        boolean haveRightEye = eyeProtect
-                && !Float.isNaN(face.rightEyeX) && !Float.isNaN(face.rightEyeY);
-        boolean haveMouth = mouthProtect
-                && !Float.isNaN(face.mouthX) && !Float.isNaN(face.mouthY);
+        // 保护区域使用真实眼睛/嘴唇轮廓的椭圆，不再用三个大圆。
+        // 强美白时大圆会留下三块原色“眼圈/嘴圈”，非常像戴面具。
+        Feature leftEye = null;
+        Feature rightEye = null;
+        Feature mouth = null;
+        if (eyeProtect) {
+            leftEye = eyeContourFeature(face.leftEyeContour, 0.58f, 0.72f, 2.0f);
+            if (leftEye == null) {
+                leftEye = pointFeature(face.leftEyeX, face.leftEyeY,
+                        face.faceWidth * 0.085f, face.faceWidth * 0.055f);
+            }
+            rightEye = eyeContourFeature(face.rightEyeContour, 0.58f, 0.72f, 2.0f);
+            if (rightEye == null) {
+                rightEye = pointFeature(face.rightEyeX, face.rightEyeY,
+                        face.faceWidth * 0.085f, face.faceWidth * 0.055f);
+            }
+        }
+        if (mouthProtect) {
+            if (face.lipBoxW > 0.5f && face.lipBoxH > 0.5f) {
+                mouth = new Feature(
+                        face.lipBoxX + face.lipBoxW * 0.5f,
+                        face.lipBoxY + face.lipBoxH * 0.5f,
+                        face.lipBoxW * 0.55f + 2.0f,
+                        face.lipBoxH * 0.62f + 2.0f);
+            } else {
+                mouth = pointFeature(face.mouthX, face.mouthY,
+                        face.faceWidth * 0.10f, face.faceWidth * 0.065f);
+            }
+        }
 
         float invRx = 1.0f / ellipseRx;
         float invRy = 1.0f / ellipseRy;
@@ -126,37 +140,11 @@ public final class SkinMaskBuilder {
                     continue; // buffer already zero here
                 }
 
-                // Eye holes
-                if (haveLeftEye && eyeR > 0.5f) {
-                    float ex = (float) x + 0.5f - face.leftEyeX;
-                    float ey = (float) y + 0.5f - face.leftEyeY;
-                    float dSq = ex * ex + ey * ey;
-                    if (dSq < eyeRSq) {
-                        float dd = (float) Math.sqrt(dSq);
-                        float passthrough = smoothstep(eyeRInner, eyeR, dd);
-                        coverage *= passthrough;
-                    }
-                }
-                if (haveRightEye && eyeR > 0.5f) {
-                    float ex = (float) x + 0.5f - face.rightEyeX;
-                    float ey = (float) y + 0.5f - face.rightEyeY;
-                    float dSq = ex * ex + ey * ey;
-                    if (dSq < eyeRSq) {
-                        float dd = (float) Math.sqrt(dSq);
-                        float passthrough = smoothstep(eyeRInner, eyeR, dd);
-                        coverage *= passthrough;
-                    }
-                }
-                if (haveMouth && mouthR > 0.5f) {
-                    float mx = (float) x + 0.5f - face.mouthX;
-                    float my = (float) y + 0.5f - face.mouthY;
-                    float dSq = mx * mx + my * my;
-                    if (dSq < mouthRSq) {
-                        float dd = (float) Math.sqrt(dSq);
-                        float passthrough = smoothstep(mouthRInner, mouthR, dd);
-                        coverage *= passthrough;
-                    }
-                }
+                float px = (float) x + 0.5f;
+                float py = (float) y + 0.5f;
+                if (leftEye != null) coverage *= holePassthrough(leftEye, px, py);
+                if (rightEye != null) coverage *= holePassthrough(rightEye, px, py);
+                if (mouth != null) coverage *= holePassthrough(mouth, px, py);
 
                 int m = Math.round(coverage * 255.0f);
                 if (m < 0) m = 0;
@@ -164,6 +152,60 @@ public final class SkinMaskBuilder {
                 dst[rowOffset + x] = (byte) m;
             }
         }
+    }
+
+    private static final class Feature {
+        final float cx, cy, rx, ry;
+
+        Feature(float cx, float cy, float rx, float ry) {
+            this.cx = cx;
+            this.cy = cy;
+            this.rx = rx;
+            this.ry = ry;
+        }
+    }
+
+    private static Feature pointFeature(float cx, float cy, float rx, float ry) {
+        if (Float.isNaN(cx) || Float.isNaN(cy) || rx < 0.5f || ry < 0.5f) {
+            return null;
+        }
+        return new Feature(cx, cy, rx, ry);
+    }
+
+    private static Feature eyeContourFeature(float[] contour, float scaleX, float scaleY,
+                                             float margin) {
+        if (contour == null || contour.length < 4) {
+            return null;
+        }
+        float minX = Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE;
+        float maxY = -Float.MAX_VALUE;
+        for (int i = 0; i + 1 < contour.length; i += 2) {
+            minX = Math.min(minX, contour[i]);
+            maxX = Math.max(maxX, contour[i]);
+            minY = Math.min(minY, contour[i + 1]);
+            maxY = Math.max(maxY, contour[i + 1]);
+        }
+        float w = maxX - minX;
+        float h = maxY - minY;
+        if (w <= 1.0f || h <= 1.0f) {
+            return null;
+        }
+        return new Feature((minX + maxX) * 0.5f, (minY + maxY) * 0.5f,
+                w * scaleX + margin, h * scaleY + margin);
+    }
+
+    /** 中心完全保护、边缘渐隐；1 = 正常处理，0 = 完全跳过。 */
+    private static float holePassthrough(Feature f, float x, float y) {
+        float dx = (x - f.cx) / f.rx;
+        float dy = (y - f.cy) / f.ry;
+        float dSq = dx * dx + dy * dy;
+        if (dSq >= 1.0f) {
+            return 1.0f;
+        }
+        float dd = (float) Math.sqrt(dSq);
+        return smoothstep(0.55f, 1.0f, dd);
     }
 
     /** Cubic Hermite falloff, returns 0..1. */

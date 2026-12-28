@@ -391,9 +391,9 @@ public class ImageAdjustmentProcessor implements VideoFrameProcessor {
                     }
                     // Blend zone
                     int mix8 = Math.round(localSmoothingMix * 255.0f);
-                    // 美白增益上限从 60 降到 45，并按亮度做保护：暗部/眉毛几乎不
-                    // 提亮，高光区域少提亮，避免整张脸像盖了一层均匀白膜。
-                    float brightnessGain = localSmoothingSkinBrightness * 45.0f;
+                    // 美白上限拉到 90，才够抖音/快手那种明显的美白强度；同时仍做
+                    // 暗部/高光保护，避免眉毛一起刷白和整张脸像盖了一层均匀白膜。
+                    float brightnessGain = localSmoothingSkinBrightness * 90.0f;
 
                     for (int col = workX0; col < workX1; col++) {
                         int m = scratchMask[maskRow + col] & 0xFF;

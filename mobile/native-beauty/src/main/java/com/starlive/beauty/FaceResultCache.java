@@ -27,6 +27,8 @@ public final class FaceResultCache {
         public float[] faceContour;
         public float[] leftEyeContour;
         public float[] rightEyeContour;
+        /** 外唇框（四个 ML Kit lip contour 的并集），用于保护真实嘴唇而不是画大圆点。 */
+        public float lipBoxX, lipBoxY, lipBoxW, lipBoxH;
         public long timestampNanos;
 
         public FaceResult() {
@@ -56,6 +58,10 @@ public final class FaceResultCache {
             r.faceContour = this.faceContour == null ? null : this.faceContour.clone();
             r.leftEyeContour = this.leftEyeContour == null ? null : this.leftEyeContour.clone();
             r.rightEyeContour = this.rightEyeContour == null ? null : this.rightEyeContour.clone();
+            r.lipBoxX = this.lipBoxX;
+            r.lipBoxY = this.lipBoxY;
+            r.lipBoxW = this.lipBoxW;
+            r.lipBoxH = this.lipBoxH;
             r.timestampNanos = this.timestampNanos;
             return r;
         }
@@ -96,6 +102,10 @@ public final class FaceResultCache {
         slot.faceContour = r.faceContour == null ? null : r.faceContour.clone();
         slot.leftEyeContour = r.leftEyeContour == null ? null : r.leftEyeContour.clone();
         slot.rightEyeContour = r.rightEyeContour == null ? null : r.rightEyeContour.clone();
+        slot.lipBoxX = r.lipBoxX;
+        slot.lipBoxY = r.lipBoxY;
+        slot.lipBoxW = r.lipBoxW;
+        slot.lipBoxH = r.lipBoxH;
         slot.timestampNanos = r.timestampNanos;
     }
 
