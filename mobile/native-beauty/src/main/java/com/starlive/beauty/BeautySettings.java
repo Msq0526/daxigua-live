@@ -12,6 +12,8 @@ final class BeautySettings {
     private static final Object LOCK = new Object();
     private static volatile long version = 0L;
     private static volatile boolean enabled = false;
+    /** 是否把最终画面左右镜像；关闭时保持当前观众视角。 */
+    private static volatile boolean mirror = false;
     private static volatile float smooth = 0f;
     private static volatile float white = 0f;
     private static volatile float pink = 0f;
@@ -21,12 +23,13 @@ final class BeautySettings {
     private static volatile float contrast = 0f;
     private static volatile float saturation = 0f;
 
-    static void update(boolean enabled,
+    static void update(boolean enabled, boolean mirror,
                        float smooth, float white, float pink,
                        float slim, float eye,
                        float sharpen, float contrast, float saturation) {
         synchronized (LOCK) {
             BeautySettings.enabled = enabled;
+            BeautySettings.mirror = mirror;
             BeautySettings.smooth = clamp01(smooth);
             BeautySettings.white = clamp01(white);
             BeautySettings.pink = clamp01(pink);
@@ -45,6 +48,10 @@ final class BeautySettings {
 
     static boolean enabled() {
         return enabled;
+    }
+
+    static boolean mirror() {
+        return mirror;
     }
 
     static float smooth() {

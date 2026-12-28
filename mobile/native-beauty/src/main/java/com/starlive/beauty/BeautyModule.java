@@ -33,8 +33,10 @@ public class BeautyModule extends ReactContextBaseJavaModule {
             return;
         }
         boolean enabled = params.hasKey("enabled") && params.getBoolean("enabled");
+        boolean mirror = params.hasKey("mirror") && params.getBoolean("mirror");
         BeautySettings.update(
                 enabled,
+                mirror,
                 readPercent(params, "smooth"),
                 readPercent(params, "white"),
                 readPercent(params, "pink"),

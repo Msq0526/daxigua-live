@@ -21,6 +21,8 @@ const STORAGE_KEY = "beauty.params.v2";
 export interface BeautyParams {
   /** 总开关（false 时原生层零损耗直通） */
   enabled: boolean;
+  /** 左右镜像 / 自拍视角开关（同时作用于预览与推流） */
+  mirror: boolean;
   /** 磨皮 0-100 */
   smooth: number;
   /** 美白 0-100 */
@@ -41,6 +43,7 @@ export interface BeautyParams {
 
 export const DEFAULT_BEAUTY_PARAMS: BeautyParams = {
   enabled: true,
+  mirror: false,
   smooth: 30,
   white: 40,
   pink: 8,
@@ -59,6 +62,7 @@ export function applyBeautyParams(params: BeautyParams): void {
   if (mod && typeof mod.setParams === "function") {
     mod.setParams({
       enabled: params.enabled,
+      mirror: params.mirror,
       smooth: clamp100(params.smooth),
       white: clamp100(params.white),
       pink: clamp100(params.pink),
@@ -81,6 +85,7 @@ export async function loadBeautyParams(): Promise<BeautyParams> {
       clamp100(typeof value === "number" ? value : fallback);
     return {
       enabled: parsed.enabled !== false,
+      mirror: parsed.mirror === true,
       smooth: pick(parsed.smooth, DEFAULT_BEAUTY_PARAMS.smooth),
       white: pick(parsed.white, DEFAULT_BEAUTY_PARAMS.white),
       pink: pick(parsed.pink, DEFAULT_BEAUTY_PARAMS.pink),

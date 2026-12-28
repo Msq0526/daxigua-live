@@ -22,7 +22,7 @@ interface Props {
   supported: boolean;
 }
 
-type BeautyField = Exclude<keyof BeautyParams, "enabled">;
+type BeautyField = Exclude<keyof BeautyParams, "enabled" | "mirror">;
 
 const TRACK_H = 6;
 const THUMB = 18;
@@ -175,6 +175,20 @@ export default function BeautyPanel({ params, onChange, supported }: Props) {
             ))}
           </View>
 
+          <View style={styles.mirrorRow}>
+            <View style={styles.mirrorTextWrap}>
+              <Text style={styles.mirrorTitle}>左右镜像</Text>
+              <Text style={styles.mirrorHint}>关闭为观众视角，打开后画面左右翻转（自拍镜像）</Text>
+            </View>
+            <Switch
+              value={params.mirror}
+              onValueChange={(v) => update({ mirror: v })}
+              trackColor={{ false: "#334155", true: "#2563eb" }}
+              thumbColor={params.mirror ? "#93c5fd" : "#64748b"}
+              style={styles.switch}
+            />
+          </View>
+
           <Text style={styles.group}>肤质</Text>
           {slider("磨皮", "smooth")}
           {slider("美白", "white")}
@@ -223,6 +237,18 @@ const styles = StyleSheet.create({
   },
   presetDisabled: { opacity: 0.4, borderColor: "rgba(148,163,184,.2)" },
   presetText: { color: "#c7d2fe", fontSize: 12, fontWeight: "600" },
+  mirrorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(30,41,59,.55)",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginBottom: 4,
+  },
+  mirrorTextWrap: { flex: 1, paddingRight: 8 },
+  mirrorTitle: { color: "#cbd5e1", fontSize: 12, fontWeight: "600" },
+  mirrorHint: { color: "#64748b", fontSize: 10, marginTop: 2 },
   group: {
     color: "#64748b",
     fontSize: 11,
