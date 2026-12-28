@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import {
   applyBeautyParams,
+  BEAUTY_PRESETS,
   saveBeautyParams,
   type BeautyParams,
 } from "../utils/beauty";
@@ -17,21 +18,89 @@ interface Props {
   /** 当前参数（受控，由 BroadcastScreen 持有并记忆） */
   params: BeautyParams;
   onChange: (params: BeautyParams) => void;
-  /** 仅 Android 有原生 GPU 处理器 */
+  /** 仅 Android 有原生处理器 */
   supported: boolean;
 }
+
+type BeautyField = Exclude<keyof BeautyParams, "enabled">;
 
 const TRACK_H = 6;
 const THUMB = 18;
 
+/** 单个滑杆（PanResponder 手势，0-100 整数）；拖动实时下发，松手持久化。 */
+function BeautySlider({
+  label,
+  value,
+  enabled,
+  onValue,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  enabled: boolean;
+  onValue: (value: number) => void;
+  onCommit: () => void;
+}) {
+  const trackW = useRef(220);
+  const live = useRef({ enabled, onValue, onCommit });
+  live.current = { enabled, onValue, onCommit };
+
+  const pan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => live.current.enabled,
+      onMoveShouldSetPanResponder: () => live.current.enabled,
+      onPanResponderGrant: (e) => {
+        if (!live.current.enabled) return;
+        const x = e.nativeEvent.locationX;
+        if (x >= 0) {
+          live.current.onValue(Math.max(0, Math.min(100, Math.round((x / trackW.current) * 100))));
+        }
+      },
+      onPanResponderMove: (e) => {
+        if (!live.current.enabled) return;
+        const x = e.nativeEvent.locationX;
+        if (x >= 0) {
+          live.current.onValue(Math.max(0, Math.min(100, Math.round((x / trackW.current) * 100))));
+        }
+      },
+      onPanResponderRelease: () => live.current.onCommit(),
+      onPanResponderTerminate: () => live.current.onCommit(),
+    }),
+  ).current;
+
+  return (
+    <View style={styles.row}>
+      <Text style={[styles.label, !enabled && styles.dim]}>{label}</Text>
+      <View
+        style={styles.sliderWrap}
+        onLayout={(e) => {
+          trackW.current = e.nativeEvent.layout.width;
+        }}
+        {...pan.panHandlers}
+      >
+        <View style={styles.track}>
+          <View style={[styles.fill, { width: `${value}%` }]} />
+        </View>
+        <View
+          style={[
+            styles.thumb,
+            !enabled && styles.thumbDisabled,
+            { left: trackW.current * (value / 100) - THUMB / 2 },
+          ]}
+        />
+      </View>
+      <Text style={[styles.value, !enabled && styles.dim]}>{value}</Text>
+    </View>
+  );
+}
+
 /**
- * 美颜控制面板：总开关 + 磨皮/美白/红润三个滑杆（0-100）。
+ * 美颜控制面板：总开关 + 一键风格 + 磨皮/美白/红润/锐化等肤质项 + 瘦脸/大眼。
  * 依赖只有 RN 核心（PanResponder 实现滑杆，无需第三方库）。
  * 拖动实时下发原生（下一帧生效），拖动结束持久化（AsyncStorage 记忆）。
  */
 export default function BeautyPanel({ params, onChange, supported }: Props) {
   const [expanded, setExpanded] = useState(true);
-  const trackW = useRef(220);
   const paramsRef = useRef(params);
   paramsRef.current = params;
 
@@ -52,66 +121,26 @@ export default function BeautyPanel({ params, onChange, supported }: Props) {
     saveBeautyParams(paramsRef.current); // 拖动结束才落盘
   }, []);
 
-  /** 单个滑杆（PanResponder 手势，0-100 整数） */
-  function BeautySlider({
-    label,
-    field,
-  }: {
-    label: string;
-    field: "smooth" | "white" | "pink";
-  }) {
-    const enabled = params.enabled;
-    const pct = params[field];
-    const pan = useRef(
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => enabled,
-        onMoveShouldSetPanResponder: () => enabled,
-        onPanResponderGrant: (e) => {
-          const x = e.nativeEvent.locationX;
-          if (x >= 0) {
-            update({
-              [field]: Math.max(0, Math.min(100, Math.round((x / trackW.current) * 100))),
-            });
-          }
-        },
-        onPanResponderMove: (e) => {
-          const x = e.nativeEvent.locationX;
-          if (x >= 0) {
-            update({
-              [field]: Math.max(0, Math.min(100, Math.round((x / trackW.current) * 100))),
-            });
-          }
-        },
-        onPanResponderRelease: commit,
-        onPanResponderTerminate: commit,
-      }),
-    ).current;
+  const applyPreset = useCallback(
+    (patch: Partial<BeautyParams>) => {
+      const next = { ...paramsRef.current, ...patch, enabled: true };
+      onChange(next);
+      applyBeautyParams(next);
+      void saveBeautyParams(next);
+    },
+    [onChange],
+  );
 
-    return (
-      <View style={styles.row}>
-        <Text style={[styles.label, !enabled && styles.dim]}>{label}</Text>
-        <View
-          style={styles.sliderWrap}
-          onLayout={(e) => {
-            trackW.current = e.nativeEvent.layout.width;
-          }}
-          {...pan.panHandlers}
-        >
-          <View style={styles.track}>
-            <View style={[styles.fill, { width: `${pct}%` }]} />
-          </View>
-          <View
-            style={[
-              styles.thumb,
-              !enabled && styles.thumbDisabled,
-              { left: trackW.current * (pct / 100) - THUMB / 2 },
-            ]}
-          />
-        </View>
-        <Text style={[styles.value, !enabled && styles.dim]}>{pct}</Text>
-      </View>
-    );
-  }
+  const slider = (label: string, field: BeautyField) => (
+    <BeautySlider
+      key={field}
+      label={label}
+      value={params[field]}
+      enabled={params.enabled}
+      onValue={(value) => update({ [field]: value })}
+      onCommit={commit}
+    />
+  );
 
   if (!supported) {
     return null; // iOS/Web：无原生处理器，不显示面板
@@ -133,12 +162,32 @@ export default function BeautyPanel({ params, onChange, supported }: Props) {
 
       {expanded ? (
         <View style={styles.body}>
-          <BeautySlider label="磨皮" field="smooth" />
-          <BeautySlider label="美白" field="white" />
-          <BeautySlider label="红润" field="pink" />
-          <Text style={styles.hint}>
-            预览效果与观众看到的一致
-          </Text>
+          <View style={styles.presets}>
+            {BEAUTY_PRESETS.map((preset) => (
+              <Pressable
+                key={preset.key}
+                style={[styles.presetChip, !params.enabled && styles.presetDisabled]}
+                disabled={!params.enabled}
+                onPress={() => applyPreset(preset.params)}
+              >
+                <Text style={styles.presetText}>{preset.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+
+          <Text style={styles.group}>肤质</Text>
+          {slider("磨皮", "smooth")}
+          {slider("美白", "white")}
+          {slider("红润", "pink")}
+          {slider("清晰", "sharpen")}
+          {slider("对比度", "contrast")}
+          {slider("饱和度", "saturation")}
+
+          <Text style={styles.group}>脸型</Text>
+          {slider("瘦脸", "slim")}
+          {slider("大眼", "eye")}
+
+          <Text style={styles.hint}>预览与推流共用同一滤镜，观众看到的一样</Text>
         </View>
       ) : null}
     </View>
@@ -163,12 +212,29 @@ const styles = StyleSheet.create({
   switch: { transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] },
   chevron: { color: "#64748b", fontSize: 12, marginLeft: 8 },
   body: { paddingHorizontal: 12, paddingBottom: 10 },
+  presets: { flexDirection: "row", gap: 8, marginBottom: 6 },
+  presetChip: {
+    backgroundColor: "rgba(59,130,246,.16)",
+    borderWidth: 1,
+    borderColor: "rgba(96,165,250,.4)",
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  presetDisabled: { opacity: 0.4, borderColor: "rgba(148,163,184,.2)" },
+  presetText: { color: "#c7d2fe", fontSize: 12, fontWeight: "600" },
+  group: {
+    color: "#64748b",
+    fontSize: 11,
+    marginTop: 4,
+    marginBottom: 2,
+  },
   row: {
     flexDirection: "row",
     alignItems: "center",
     marginBottom: 6,
   },
-  label: { color: "#8b97a8", fontSize: 12, width: 34 },
+  label: { color: "#8b97a8", fontSize: 12, width: 40 },
   dim: { color: "#475569" },
   sliderWrap: {
     flex: 1,
@@ -200,5 +266,5 @@ const styles = StyleSheet.create({
     width: 30,
     textAlign: "right",
   },
-  hint: { color: "#475569", fontSize: 10, marginTop: 2 },
+  hint: { color: "#475569", fontSize: 10, marginTop: 4 },
 });

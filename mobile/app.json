@@ -42,12 +42,13 @@
             "usesCleartextTraffic": true,
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "-dontwarn org.webrtc.**\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-keep class org.webrtc.** { *; }\n-keep class org.jni_zero.** { *; }\n-keep class J.N { *; }"
+            "extraProguardRules": "-dontwarn org.webrtc.**\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-keep class org.webrtc.** { *; }\n-keep class org.jni_zero.** { *; }\n-keep class J.N { *; }\n-keep class com.starlive.beauty.** { *; }"
           }
         }
       ],
       "expo-video",
-"expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withStarliveBeauty"
     ],
     "backgroundColor": "#0b0f17"
   }

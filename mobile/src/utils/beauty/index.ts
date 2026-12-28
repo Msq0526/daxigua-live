@@ -1,18 +1,18 @@
 /**
- * 免费美颜参数工具：滑杆 0-100 → Android 原生 GPU 处理器（BeautyProcessor）。
+ * 免费美颜参数工具：滑杆 0-100 → Android 原生 BeautyProcessor。
  *
  * 参数路径：AsyncStorage（记忆）→ NativeModules.Beauty.setParams（即时生效）
- *          → BeautyController 静态原子变量 → GL shader uniforms（每帧读取）。
+ *          → 原生 BeautySettings → ML Kit 人脸检测 + OpenGL/I420 美颜管线。
  *
  * 处理器挂在 react-native-webrtc 的 videoEffects 管道里
- * （Camera → BeautyProcessor GPU → VideoSource → 编码器/预览），
- * 所以推流与预览共用同一滤镜结果，主播所见即观众所见。
- * 关闭美颜或三参数全 0 时，原生层原帧直通（零损耗）。
+ * （Camera → 人脸检测 / 肤质 / 滤镜 → 瘦脸大眼 → VideoSource → 编码器/预览），
+ * 所以推流与预览共用同一份滤镜结果，主播所见即观众所见。
+ * 关闭美颜或全部参数为 0 时，原生层原帧直通（零损耗）。
  */
 import { NativeModules } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-/** 与 Android BeautyRegistration.PROCESSOR_NAME 一致 */
+/** 与 Android BeautyModule.PROCESSOR_NAME 一致 */
 export const BEAUTY_PROCESSOR_NAME = "starlive-beauty";
 
 const STORAGE_KEY = "beauty.params.v1";
@@ -20,12 +20,22 @@ const STORAGE_KEY = "beauty.params.v1";
 export interface BeautyParams {
   /** 总开关（false 时原生层零损耗直通） */
   enabled: boolean;
-  /** 磨皮 0-100（双边滤波混合权重 + 采样半径） */
+  /** 磨皮 0-100 */
   smooth: number;
-  /** 美白 0-100（POW 亮度增益） */
+  /** 美白 0-100 */
   white: number;
-  /** 红润 0-100（肤色粉弱叠加） */
+  /** 红润 0-100 */
   pink: number;
+  /** 瘦脸 0-100 */
+  slim: number;
+  /** 大眼 0-100 */
+  eye: number;
+  /** 锐化/清晰度 0-100 */
+  sharpen: number;
+  /** 对比度增益 0-100（0 为原样） */
+  contrast: number;
+  /** 饱和度增益 0-100（0 为原样） */
+  saturation: number;
 }
 
 export const DEFAULT_BEAUTY_PARAMS: BeautyParams = {
@@ -33,6 +43,11 @@ export const DEFAULT_BEAUTY_PARAMS: BeautyParams = {
   smooth: 60,
   white: 30,
   pink: 20,
+  slim: 20,
+  eye: 15,
+  sharpen: 15,
+  contrast: 0,
+  saturation: 0,
 };
 
 const clamp100 = (v: number) => Math.max(0, Math.min(100, Math.round(v)));
@@ -46,21 +61,33 @@ export function applyBeautyParams(params: BeautyParams): void {
       smooth: clamp100(params.smooth),
       white: clamp100(params.white),
       pink: clamp100(params.pink),
+      slim: clamp100(params.slim),
+      eye: clamp100(params.eye),
+      sharpen: clamp100(params.sharpen),
+      contrast: clamp100(params.contrast),
+      saturation: clamp100(params.saturation),
     });
   }
 }
 
-/** 从 AsyncStorage 读取记忆的参数（没有存过则给默认值）。 */
+/** 从 AsyncStorage 读取记忆的参数（没有存过则给默认值，老版本字段缺失自动补默认）。 */
 export async function loadBeautyParams(): Promise<BeautyParams> {
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_BEAUTY_PARAMS };
     const parsed = JSON.parse(raw) as Partial<BeautyParams>;
+    const pick = (value: unknown, fallback: number) =>
+      clamp100(typeof value === "number" ? value : fallback);
     return {
       enabled: parsed.enabled !== false,
-      smooth: clamp100(parsed.smooth ?? DEFAULT_BEAUTY_PARAMS.smooth),
-      white: clamp100(parsed.white ?? DEFAULT_BEAUTY_PARAMS.white),
-      pink: clamp100(parsed.pink ?? DEFAULT_BEAUTY_PARAMS.pink),
+      smooth: pick(parsed.smooth, DEFAULT_BEAUTY_PARAMS.smooth),
+      white: pick(parsed.white, DEFAULT_BEAUTY_PARAMS.white),
+      pink: pick(parsed.pink, DEFAULT_BEAUTY_PARAMS.pink),
+      slim: pick(parsed.slim, DEFAULT_BEAUTY_PARAMS.slim),
+      eye: pick(parsed.eye, DEFAULT_BEAUTY_PARAMS.eye),
+      sharpen: pick(parsed.sharpen, DEFAULT_BEAUTY_PARAMS.sharpen),
+      contrast: pick(parsed.contrast, DEFAULT_BEAUTY_PARAMS.contrast),
+      saturation: pick(parsed.saturation, DEFAULT_BEAUTY_PARAMS.saturation),
     };
   } catch {
     return { ...DEFAULT_BEAUTY_PARAMS };
@@ -82,3 +109,22 @@ export async function restoreBeautyParams(): Promise<BeautyParams> {
   applyBeautyParams(params);
   return params;
 }
+
+/** 一键风格：只提供参数预设，真正的效果仍由原生管线计算。 */
+export const BEAUTY_PRESETS: { key: string; label: string; params: Partial<BeautyParams> }[] = [
+  {
+    key: "natural",
+    label: "自然",
+    params: { smooth: 45, white: 25, pink: 15, slim: 18, eye: 12, sharpen: 12, contrast: 8, saturation: 5 },
+  },
+  {
+    key: "bright",
+    label: "白净",
+    params: { smooth: 40, white: 55, pink: 8, slim: 22, eye: 16, sharpen: 18, contrast: 12, saturation: 4 },
+  },
+  {
+    key: "rosy",
+    label: "粉嫩",
+    params: { smooth: 50, white: 32, pink: 32, slim: 20, eye: 20, sharpen: 12, contrast: 6, saturation: 8 },
+  },
+];

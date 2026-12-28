@@ -1,0 +1,37 @@
+# App 端开播美颜（Android）
+
+适用范围：Android App 开播页（`mobile/src/screens/BroadcastScreen.tsx`）摄像头推流前的本地美颜。iOS 未实现，Web 端未启用。
+
+## 当前能力
+
+- 肤质：磨皮、美白、红润、清晰（锐化）、对比度、饱和度。
+- 脸型：瘦脸、大眼。
+- 一键风格：自然、白净、粉嫩（只是参数预设，不是独立的 LUT 滤镜）。
+- 预览与 WHIP 推流共用同一套滤镜，观众看到的效果与主播预览一致。
+
+## 原生实现
+
+- 源码：`mobile/native-beauty/src/main/java/com/starlive/beauty/`（Git 跟踪，不放在被忽略的 `mobile/android/`）。
+- 接入方式：`mobile/plugins/withStarliveBeauty.js` 在 `expo prebuild` 时把源码目录、ML Kit 依赖和 `BeautyPackage` 注册进生成的 Android 工程。
+- 处理器名：`starlive-beauty`（挂在 `react-native-webrtc` 的 `ProcessorProvider` / videoEffects 管道）。
+- 人脸检测：Google ML Kit Face Detection（bundled 版本，离线、本地推理），结果异步写入 `FaceResultCache`。
+- 图像处理：I420 颜色/美白/磨皮与锐化；双边滤波磨皮使用 OpenGL ES；瘦脸/大眼使用局部反变形采样。
+- 第三方声明见 `mobile/native-beauty/THIRD_PARTY_NOTICES.md`。
+
+## 体积与限制
+
+- 本次实测：arm64 release APK 约 48.8MB，比当前设备上已安装的 1.7.1 包（约 36.0MB）大 **约 12.8MB**。其中 ML Kit 的 `libface_detector_v2_jni.so` 约 8.5MB，bundled 模型约 4.4MB；ML Kit 官方文档的 6.9MB 是更理想条件下的估算，实际 bundling 更大。
+- 瘦脸/大眼目前是按人脸框和眼睛位置做的平滑椭圆近似，不是高精度 3D 网格变形；后续可继续用检测出的脸部轮廓优化。
+- 美妆、贴纸、虚拟背景尚未接入；人脸轮廓数据已经采集，留给后续使用。
+- 隐私：人脸检测和图像处理全部在手机本地完成，不上传视频帧。
+
+## 后续构建
+
+`expo prebuild --clean` 会自动应用 config plugin，不需要手工复制原生文件。仍按原方式构建 APK：
+
+```bash
+cd mobile
+npx expo prebuild --platform android --clean
+bash scripts/android-fix.sh
+cd android && ./gradlew assembleRelease
+```

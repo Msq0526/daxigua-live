@@ -39,6 +39,8 @@ import {
   withPlayToken,
 } from "../config";
 import {
+  applyBeautyParams,
+  DEFAULT_BEAUTY_PARAMS,
   restoreBeautyParams,
   saveBeautyParams,
   type BeautyParams,
@@ -182,14 +184,11 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
   const mic = useMic(roomId, live);
   const pv = usePvCall(roomId, live);
 
-  // ---- 美颜：仅 Android 有原生 GPU 处理器（BeautyProcessor 挂 videoEffects 管道）----
+  // ---- 美颜：仅 Android 有原生处理器（BeautyProcessor 挂 videoEffects 管道）----
   const beautySupported = Platform.OS === "android";
-  const [beautyParams, setBeautyParams] = useState<BeautyParams>({
-    enabled: true,
-    smooth: 60,
-    white: 30,
-    pink: 20,
-  });
+  const [beautyParams, setBeautyParams] = useState<BeautyParams>({ ...DEFAULT_BEAUTY_PARAMS });
+  const beautyParamsRef = useRef(beautyParams);
+  beautyParamsRef.current = beautyParams;
 
   // 启动时恢复记忆的滑杆参数并下发原生
   useEffect(() => {
@@ -508,8 +507,11 @@ export default function BroadcastScreen({ roomId: roomIdProp, onDone }: Props) {
       // 2.5 挂 GPU 美颜处理器（RNW 155 videoEffects 管道）：
       // Camera → BeautyProcessor(GPU shader) → VideoSource → 编码器(推流)+RTCView(预览)
       // 推流与预览共用滤镜输出，主播所见即观众所见；
-      // 处理器内部参数经 BeautyController 实时控制，关闭/全 0 时原帧直通零损耗。
+      // 处理器内部参数经 BeautySettings 实时控制，关闭/全 0 时原帧直通零损耗。
       if (beautySupported) {
+        // 先触发 NativeModules.Beauty 初始化，确保 "starlive-beauty" 已注册到 RNW；
+        // 同时把当前参数下发，避免用户刚进页面就点开播时恢复参数还没跑完。
+        applyBeautyParams(beautyParamsRef.current);
         const videoTrack = stream.getVideoTracks()[0];
         videoTrack?._setVideoEffects(["starlive-beauty"]);
       }
