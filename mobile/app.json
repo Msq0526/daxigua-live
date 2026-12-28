@@ -42,7 +42,7 @@
             "usesCleartextTraffic": true,
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "-dontwarn org.webrtc.**\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-keep class org.webrtc.** { *; }\n-keep class org.jni_zero.** { *; }\n-keep class J.N { *; }\n-keep class com.starlive.beauty.** { *; }"
+            "extraProguardRules": "-dontwarn org.webrtc.**\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-keep class org.webrtc.** { *; }\n-keep class org.jni_zero.** { *; }\n-keep class J.N { *; }\n-keep class com.starlive.beauty.** { *; }\n-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }"
           }
         }
       ],

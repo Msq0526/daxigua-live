@@ -35,3 +35,9 @@ npx expo prebuild --platform android --clean
 bash scripts/android-fix.sh
 cd android && ./gradlew assembleRelease
 ```
+
+## 已踩过的坑（回归注意）
+
+- **R8 会删掉 ML Kit 的 ComponentRegistrar 无参构造**：只保留类名不够，`ComponentDiscovery` 反射实例化会报 `NoSuchMethodException`，随后开播/创建人脸检测器时 NPE。`app.json` 的 `extraProguardRules` 里必须保留 `-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }`。
+- **GPU 磨皮必须还原 EGL 上下文**：美颜会在采集线程上切到自己的 pbuffer 上下文；调用结束后若没有切回 WebRTC 原来的上下文，下一帧 `SurfaceTextureHelper.updateTexImage()` 会报 `invalid current EGLContext` 并崩溃。`BilateralSmoother` 现在用 `EGL14` 保存/恢复原上下文。
+- **RNW 155 的直通帧引用计数**：`VideoEffectProcessor.onFrameCaptured()` 会 retain 输入帧，再分别 release 输入帧和输出帧；处理器如果原样把输入帧当输出返回，就会多减一次引用，触发 `release() called on an object with refcount < 1`。`BeautyProcessor` 在 `warped == frame` 时会再 retain 一次。

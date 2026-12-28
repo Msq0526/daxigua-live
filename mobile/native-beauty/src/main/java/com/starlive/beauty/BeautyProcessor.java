@@ -31,6 +31,13 @@ public class BeautyProcessor implements VideoFrameProcessor {
         if (adjusted != frame && adjusted != warped) {
             adjusted.release();
         }
+        // RNW 155 的 VideoEffectProcessor 会先 retain 输入帧，再 release 输入帧、
+        // 最后 release 输出帧。处理器如果原样把输入帧作为输出返回，引用计数会被
+        // 多减一次，触发 "release() called on an object with refcount < 1"。
+        // 所以这里把输入帧再 retain 一次，作为“新输出帧”的那一份引用交出去。
+        if (warped == frame) {
+            frame.retain();
+        }
         return warped;
     }
 

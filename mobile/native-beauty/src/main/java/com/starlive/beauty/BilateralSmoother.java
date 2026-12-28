@@ -1,5 +1,9 @@
 package com.starlive.beauty;
 
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.opengl.GLES30;
 import android.util.Log;
@@ -155,14 +159,17 @@ public class BilateralSmoother {
         if (width <= 0 || height <= 0 || srcY == null || dstY == null) {
             return false;
         }
-        if (!ensureSetup()) {
-            return false;
-        }
-        if (!ensureSize(width, height)) {
-            return false;
-        }
-
+        // 保存进入本处理器前的 EGL 上下文。采集线程上 WebRTC 的 SurfaceTextureHelper
+        // 依赖它自己的 EGL 上下文后续 updateTexImage；如果这里只切到美颜自己的上下文
+        // 而不切回去，下一帧会在 checkAndUpdateEglState 抛 "invalid current EGLContext"。
+        EglContextRestore previousContext = new EglContextRestore();
         try {
+            if (!ensureSetup()) {
+                return false;
+            }
+            if (!ensureSize(width, height)) {
+                return false;
+            }
             eglBase.makeCurrent();
             GlStateRestore state = new GlStateRestore();
 
@@ -189,6 +196,8 @@ public class BilateralSmoother {
         } catch (RuntimeException e) {
             Log.e(TAG, "smoothYPlane failed: " + e.getMessage(), e);
             return false;
+        } finally {
+            previousContext.restore();
         }
     }
 
@@ -196,6 +205,7 @@ public class BilateralSmoother {
         if (!setupSucceeded) {
             return;
         }
+        EglContextRestore previousContext = new EglContextRestore();
         try {
             eglBase.makeCurrent();
             if (program != 0) {
@@ -211,6 +221,7 @@ public class BilateralSmoother {
                 eglBase.release();
                 eglBase = null;
             }
+            previousContext.restore();
             setupSucceeded = false;
             setupAttempted = false;
         }
@@ -514,6 +525,36 @@ public class BilateralSmoother {
             return 0;
         }
         return shader;
+    }
+
+    /**
+     * Snapshot the EGL context that was current on this thread before the
+     * smoother switched to its own pbuffer context, then put it back.
+     */
+    private static class EglContextRestore {
+        private final EGLDisplay display;
+        private final EGLSurface draw;
+        private final EGLSurface read;
+        private final EGLContext context;
+
+        public EglContextRestore() {
+            display = EGL14.eglGetCurrentDisplay();
+            draw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW);
+            read = EGL14.eglGetCurrentSurface(EGL14.EGL_READ);
+            context = EGL14.eglGetCurrentContext();
+        }
+
+        public void restore() {
+            if (display == null || display == EGL14.EGL_NO_DISPLAY) {
+                return;
+            }
+            if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT);
+                return;
+            }
+            EGL14.eglMakeCurrent(display, draw, read, context);
+        }
     }
 
     /**
