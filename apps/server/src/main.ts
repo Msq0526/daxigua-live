@@ -134,37 +134,8 @@ async function upstreamHlsFetch(url: string) {
   return resp;
 }
 
-const hlsLog = new Logger("HlsProxy");
-
-/** 把上游的响应体转发给客户端。上游中断 / 客户端提前断开都只影响这一条响应，绝不冒到进程级。 */
-async function pipeBody(resp: Awaited<ReturnType<typeof fetch>>, res: Response): Promise<void> {
-  if (!resp.body) {
-    res.end();
-    return;
-  }
-  const { Readable } = await import("stream");
-  const upstream = Readable.fromWeb(resp.body as Parameters<typeof Readable.fromWeb>[0]);
-  upstream.on("error", (e: NodeJS.ErrnoException) => {
-    // 没人监听的 error 事件会让 Node 直接退出进程——曾因此被一个卡住的播放器把整站打挂
-    if (e?.name !== "AbortError") {
-      hlsLog.warn(`上游流中断 ${res.req?.originalUrl ?? ""}: ${e?.code ?? ""} ${e?.message ?? e}`);
-    }
-    // 响应头可能已经发出去了：只能截断这条响应，不能改写成错误码
-    if (!res.destroyed) res.destroy();
-  });
-  // 客户端先断开：取消上游读取，别让这条转发一直挂着占资源
-  res.on("close", () => {
-    if (!res.writableEnded) upstream.destroy();
-  });
-  await new Promise<void>((resolve) => {
-    upstream.on("end", resolve);
-    upstream.on("close", resolve);
-    upstream.on("error", resolve);
-    upstream.pipe(res);
-  });
-}
-
-function hlsProxy(target: string) {
+/** /hls 反代中间件：鉴权 → 取上游 → 播放列表注入凭据 / 分片整段缓冲后带 Content-Length 转发。 */
+export function hlsProxy(target: string) {
   const base = target.replace(/\/+$/, "");
   return async (req: Request, res: Response): Promise<void> => {
     try {
@@ -226,8 +197,14 @@ function hlsProxy(target: string) {
       out["cache-control"] = resp.ok
         ? `public, max-age=${HLS_SEGMENT_CACHE_SECONDS}`
         : "no-store";
+      // 把分片完整读出再带 Content-Length 返回：上游（MediaMTX）是 chunked 无长度响应，
+      // 部分 CDN 对无 Content-Length 的响应不写入缓存（实测极速CDN 对分片全部 MISS，
+      // 只能逐观众回源，源站带宽被 N 个观众平分）。分片很小（几百 KB~2MB），整段缓冲
+      // 内存代价可接受；每个请求读完即释放，并发回源时各自占用一小段内存。
+      const segBody = Buffer.from(await resp.arrayBuffer());
+      out["content-length"] = String(segBody.byteLength);
       res.writeHead(resp.status, out);
-      await pipeBody(resp, res);
+      res.end(segBody);
     } catch {
       if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
       res.end("hls upstream unavailable");
@@ -340,4 +317,7 @@ async function bootstrap(): Promise<void> {
   );
 }
 
-void bootstrap();
+// 仅作为入口启动；被测试 import 时不要真的去监听端口
+if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
+  void bootstrap();
+}
