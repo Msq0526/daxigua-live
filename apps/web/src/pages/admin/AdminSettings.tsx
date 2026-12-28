@@ -21,6 +21,7 @@ interface Features {
 const PAY_PROVIDERS = [
   { value: "manual", label: "收款码（人工核账）" },
   { value: "epay", label: "易支付" },
+  { value: "localpay", label: "易支付（本地接口）" },
   { value: "alipay", label: "支付宝" },
   { value: "wechat", label: "微信支付" },
   { value: "stripe", label: "Stripe" },
@@ -30,6 +31,8 @@ const PAY_FIELD_LABELS: Record<string, Record<string, string>> = {
   // 收款码没有网关凭据：图片在「收款与货币」卡片里上传，这里只管启停
   manual: {},
   epay: { pid: "商户 PID", key: "商户密钥", gateway: "网关地址（https://…）" },
+  // 本地支付接口的凭据在 .env（LOCALPAY_*），服务端与 pay-local-api 共用；这里只提供启停
+  localpay: {},
   alipay: {
     appId: "AppID",
     privateKey: "应用私钥（RSA2，可粘贴无头尾 base64）",
@@ -1240,6 +1243,12 @@ export default function AdminSettings() {
               ))}
             </select>
           </div>
+          {payProvider === "localpay" && (
+            <p className="muted small" style={{ margin: "0 0 12px" }}>
+              该通道的商户号 / 密钥 / 通道编码 / API Key 只在 .env 的 LOCALPAY_* 里配置（服务端与
+              pay-local-api 共用同一份），这里只控制启停。
+            </p>
+          )}
           {Object.keys(PAY_FIELD_LABELS[payProvider] ?? {}).length > 0 && (
             <div className="grid grid-3">
               {Object.entries(PAY_FIELD_LABELS[payProvider] ?? {}).map(([field, label]) => (

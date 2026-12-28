@@ -179,6 +179,14 @@ SUANCAIHU_PASSWORD=ghs
 SYNC_INTERVAL_MINUTES=30
 SYNC_BOT_USER=sync-bot
 SYNC_BOT_PASS=${SYNC_BOT_PASS}
+# ── 本地支付接口（易支付回调，可选）────────────────
+# 四项都填好后重新执行部署脚本，会安装 daxigua-payapi 服务（仅监听 127.0.0.1:3100），
+# 后台「支付网关」里出现「易支付（本地接口）」；上游回调地址为 https://主域名/api/pay/notify。
+# LOCALPAY_MID=上游商户号
+# LOCALPAY_SECRET=上游商户密钥（同时用于回调验签，必须与上游一致）
+# LOCALPAY_CHANNEL_CODE=通道编码
+# LOCALPAY_API_KEY=本机接口访问密钥（随机长字符串，建议 openssl rand -hex 24）
+# LOCALPAY_NOTIFY_URL=https://live.example.com/api/pay/notify
 EOF
   chmod 600 .env
   echo "   .env 已生成（chmod 600）"
@@ -246,10 +254,50 @@ Environment=RTMP_BASE_URL=rtmp://127.0.0.1:1935
 [Install]
 WantedBy=multi-user.target
 EOF
+# 本地支付接口（易支付回调）：.env 里四项 LOCALPAY_* 都配好才安装，未配置时不影响现有部署
+LOCALPAY_READY=0
+if [ -n "$(env_of LOCALPAY_MID)" ] && [ -n "$(env_of LOCALPAY_SECRET)" ] && [ -n "$(env_of LOCALPAY_CHANNEL_CODE)" ] && [ -n "$(env_of LOCALPAY_API_KEY)" ]; then
+  LOCALPAY_READY=1
+fi
+if [ "$LOCALPAY_READY" = "1" ]; then
+  mkdir -p "${PROJECT_DIR}/services/pay-local-api/data"
+  chmod 700 "${PROJECT_DIR}/services/pay-local-api/data"
+  cat > /etc/systemd/system/daxigua-payapi.service <<EOF
+[Unit]
+Description=Daxigua-live local payment callback API
+After=network.target
+[Service]
+WorkingDirectory=${PROJECT_DIR}
+# 让 pay-local-api 读取大西瓜 .env 里的 LOCALPAY_*（它只使用 LOCALPAY_* 前缀，不会误用大西瓜的 HOST/PORT）
+Environment=PAYAPI_ENV_FILE=${PROJECT_DIR}/.env
+Environment=LOCALPAY_HOST=127.0.0.1
+Environment=LOCALPAY_PORT=3100
+Environment=LOCALPAY_CALLBACK_FORWARD_URL=http://127.0.0.1:3000/api/payment/callback/localpay
+ExecStart=${NODE_BIN} services/pay-local-api/src/server.js
+Restart=always
+RestartSec=10
+Environment=NODE_ENV=production
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=${PROJECT_DIR}/services/pay-local-api/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
 systemctl daemon-reload
 # restart 而不是只 enable --now：重复部署时 MediaMTX 配置（回调密钥）和后端环境变量都要重新加载
-systemctl enable mediamtx daxigua-server daxigua-worker 2>/dev/null || true
-systemctl restart mediamtx daxigua-server daxigua-worker || fail "systemd 服务启动失败：journalctl -u daxigua-server -n 50"
+SERVICES="mediamtx daxigua-server daxigua-worker"
+[ "$LOCALPAY_READY" = "1" ] && SERVICES="${SERVICES} daxigua-payapi"
+systemctl enable $SERVICES 2>/dev/null || true
+systemctl restart $SERVICES || fail "systemd 服务启动失败：journalctl -u daxigua-server -n 50"
 
 # 同步机器人（可选组件：复用既有安装脚本，失败不影响平台本身）
 if bash "$PROJECT_DIR/apps/server/scripts/install-sync-linux.sh"; then
@@ -301,6 +349,22 @@ server {
     listen 80;
     server_name${SERVERNAMES};
     client_max_body_size 30m;
+
+    # 本地支付接口（pay-local-api）异步回调：只公开这一个路径，调用本机 3100；
+    # 下单 / 查单 / 余额接口不对公网暴露
+    location = /api/pay/notify {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:3100/api/pay/notify;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 64k;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
 
     # WebSocket（弹幕/礼物/在线人数）需要 Upgrade 头
     location /socket.io/ {

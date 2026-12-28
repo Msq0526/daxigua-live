@@ -17,6 +17,7 @@ interface Msg {
 /** 渠道选择卡文案（与品牌：大西瓜直播 / 西瓜币） */
 const PROVIDER_META: Record<string, { icon: string; label: string; desc: string }> = {
   epay: { icon: "💳", label: "易支付", desc: "快捷支付，秒到账" },
+  localpay: { icon: "💳", label: "易支付（本地接口）", desc: "本机回调接口，安全稳定" },
   alipay: { icon: "🅰️", label: "支付宝", desc: "官方扫码 / 跳转支付" },
   wechat: { icon: "🟢", label: "微信支付", desc: "官方扫码支付" },
   manual: { icon: "🧾", label: "收款码", desc: "手动转账备注，人工确认" },
@@ -27,6 +28,7 @@ const PROVIDER_META: Record<string, { icon: string; label: string; desc: string 
 /** 网关收银台名称（表单/跳转面板标题用） */
 const GATEWAY_NAMES: Record<string, string> = {
   epay: "易支付收银台",
+  localpay: "易支付收银台",
   alipay: "支付宝收银台",
   stripe: "Stripe 收银台",
   mock: "沙箱收银台",

@@ -19,6 +19,12 @@ const cfg = vi.hoisted(() => ({
   epayPid: "",
   epayKey: "",
   epayGateway: "",
+  localpayApiBase: "http://127.0.0.1:3100",
+  localpayMid: "",
+  localpaySecret: "",
+  localpayChannelCode: "",
+  localpayApiKey: "",
+  localpayNotifyUrl: "",
   alipayAppId: "",
   alipayPrivateKey: "",
   alipayPublicKey: "",
@@ -63,6 +69,7 @@ vi.mock("../common/config-store", () => ({
 }));
 
 import { EpayProvider } from "./providers/epay";
+import { LocalPayProvider } from "./providers/localpay";
 import { AlipayProvider } from "./providers/alipay";
 import { WechatProvider } from "./providers/wechat";
 import { StripeProvider } from "./providers/stripe";
@@ -229,6 +236,190 @@ describe("epay MD5 验签", () => {
     expect(form.out_trade_no).toBe("ord_new");
     expect(form.notify_url).toContain("/api/payment/callback/epay");
     expect(form.sign).toBe(epaySignClient(form, EPAY.key));
+  });
+});
+
+/** 本地支付接口（pay-local-api）签名：剔除 sign/空值 → ASCII 排序 → &密钥 → MD5 大写 */
+function localpaySignClient(params: Record<string, unknown>, secret: string): string {
+  const raw = Object.entries(params)
+    .filter(([k]) => k !== "sign")
+    .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${String(v)}`)
+    .join("&");
+  return createHash("md5").update(raw ? `${raw}&${secret}` : secret).digest("hex").toUpperCase();
+}
+
+const LOCALPAY = {
+  mid: "M2026001",
+  secret: "local_pay_secret",
+  channelCode: "3333",
+  apiKey: "local-api-key",
+  notifyUrl: "https://live.example.com/api/pay/notify",
+};
+
+async function makeLocalpay(): Promise<LocalPayProvider> {
+  cfg.localpayApiBase = "http://127.0.0.1:3100";
+  cfg.localpayMid = LOCALPAY.mid;
+  cfg.localpaySecret = LOCALPAY.secret;
+  cfg.localpayChannelCode = LOCALPAY.channelCode;
+  cfg.localpayApiKey = LOCALPAY.apiKey;
+  cfg.localpayNotifyUrl = LOCALPAY.notifyUrl;
+  return new LocalPayProvider();
+}
+
+describe("localpay 本地支付接口验签与查单", () => {
+  it("正确签名的异步通知 → 通过并解析订单号/金额/网关交易号", async () => {
+    const p = await makeLocalpay();
+    const params: Record<string, unknown> = {
+      merOrderTid: "ord_localpay_ok",
+      tid: "GW20261228001",
+      money: "10.00",
+      status: 1,
+    };
+    params.sign = localpaySignClient(params, LOCALPAY.secret);
+    const v = await p.verifyCallback({ body: params, rawBody: "", headers: {} });
+    expect(v).toEqual({ orderId: "ord_localpay_ok", amount: 10, providerTradeNo: "GW20261228001" });
+  });
+
+  it("篡改金额 / 错密钥 / 缺签名 → 拒绝", async () => {
+    const p = await makeLocalpay();
+    const params: Record<string, unknown> = {
+      merOrderTid: "ord_localpay_bad",
+      tid: "GW20261228002",
+      money: "10.00",
+      status: 1,
+    };
+    params.sign = localpaySignClient(params, LOCALPAY.secret);
+    params.money = "999.00";
+    await expect(p.verifyCallback({ body: params, rawBody: "", headers: {} })).rejects.toMatchObject({
+      code: 5001,
+    });
+    await expect(
+      p.verifyCallback({ body: { ...params, sign: "0".repeat(32) }, rawBody: "", headers: {} }),
+    ).rejects.toMatchObject({ code: 5001 });
+    await expect(
+      p.verifyCallback({ body: { merOrderTid: "ord_x", status: 1, money: "1.00" }, rawBody: "", headers: {} }),
+    ).rejects.toMatchObject({ code: 5001 });
+  });
+
+  it("签名正确但交易未成功 → 忽略（不入账，也不让上游反复重试）", async () => {
+    const p = await makeLocalpay();
+    const params: Record<string, unknown> = {
+      merOrderTid: "ord_localpay_pending",
+      tid: "GW20261228003",
+      money: "10.00",
+      status: 0,
+    };
+    params.sign = localpaySignClient(params, LOCALPAY.secret);
+    await expect(
+      p.verifyCallback({ body: params, rawBody: "", headers: {} }),
+    ).rejects.toMatchObject({ code: 5102 });
+  });
+
+  it("下单：调用本机 /api/pay/create，带 API Key、金额、通道、HTTPS 回调地址，返回支付链接", async () => {
+    const p = await makeLocalpay();
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          status: 0,
+          errMsg: null,
+          result: { tid: "T123", payUrl: "https://pay.example.com/cashier", payOrderStatus: 0 },
+        }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const r = await p.createOrder({
+        orderId: "ord_localpay_1",
+        amount: 10,
+        coins: 1000,
+        subject: "充值 1000 星币",
+      });
+      expect(r).toEqual({
+        type: "url",
+        payload: "https://pay.example.com/cashier",
+        providerRef: "T123",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [
+        string,
+        { method?: string; headers?: Record<string, string>; body?: string },
+      ];
+      expect(url).toBe("http://127.0.0.1:3100/api/pay/create");
+      expect(init.method).toBe("POST");
+      expect(init.headers?.["X-API-Key"]).toBe(LOCALPAY.apiKey);
+      const body = JSON.parse(String(init.body)) as Record<string, string>;
+      expect(body).toMatchObject({
+        merOrderTid: "ord_localpay_1",
+        money: "10.00",
+        channelCode: LOCALPAY.channelCode,
+        notifyUrl: LOCALPAY.notifyUrl,
+      });
+      expect(body.returnUrl).toContain("/recharge?order=ord_localpay_1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("生产环境强制 HTTPS 公网回调地址：http / localhost / 内网 IP 都拒绝", async () => {
+    const p = await makeLocalpay();
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      for (const [notifyUrl, expected] of [
+        ["http://live.example.com/api/pay/notify", "https://"],
+        ["https://localhost/api/pay/notify", "公网"],
+        ["https://127.0.0.1/api/pay/notify", "公网"],
+        ["https://192.168.1.10/api/pay/notify", "公网"],
+      ] as const) {
+        cfg.localpayNotifyUrl = notifyUrl;
+        await expect(
+          p.createOrder({ orderId: "ord_localpay_https", amount: 10, coins: 1000, subject: "充值" }),
+        ).rejects.toMatchObject({ code: 5000, message: expect.stringContaining(expected) });
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+      cfg.localpayNotifyUrl = LOCALPAY.notifyUrl;
+    }
+  });
+
+  it("查单：payOrderStatus=1 → paid，其它保持 pending；接口失败也保守返回 pending", async () => {
+    const p = await makeLocalpay();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 0, result: { payOrderStatus: 1 } }),
+      })),
+    );
+    try {
+      expect(await p.queryOrder("ord_localpay_1")).toBe("paid");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 0, result: { payOrderStatus: 0 } }),
+      })),
+    );
+    try {
+      expect(await p.queryOrder("ord_localpay_1")).toBe("pending");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("offline"))));
+    try {
+      expect(await p.queryOrder("ord_localpay_1")).toBe("pending");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -514,6 +705,12 @@ describe("PaymentService：下单前的通道校验与对外的通道列表", ()
       epayPid: "",
       epayKey: "",
       epayGateway: "",
+      localpayApiBase: "http://127.0.0.1:3100",
+      localpayMid: "",
+      localpaySecret: "",
+      localpayChannelCode: "",
+      localpayApiKey: "",
+      localpayNotifyUrl: "",
       alipayAppId: "",
       alipayPrivateKey: "",
       alipayPublicKey: "",

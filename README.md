@@ -72,7 +72,7 @@ Currency economy · Paid mic · VIP membership · Recharge levels · Email-verif
 - **MySQL**：资金、身份、订单、权限（唯一事实源；DB 写失败宁可 500 不放行）
 - **Redis**：弹幕、在线心跳、排行 zset、限流计数
 - **MediaMTX**：RTMP 入 / WHEP + HLS 出，auth hook 联动房间状态
-- **支付**：provider 模式（manual / epay / alipay / wechat 可插拔），回调验签 + 幂等入账 + 关闭单守卫
+- **支付**：provider 模式（manual / epay / localpay / alipay / wechat 可插拔），回调验签 + 幂等入账 + 关闭单守卫
 - **实时**：REST 写库后经 WebSocket 向全房广播（弹幕 / 礼物特效 / 房间状态 / 禁言），REST 与 WS 共用同一 JWT 鉴权
 
 ## 🚀 快速开始
@@ -157,12 +157,14 @@ sudo bash deploy.sh --domain live.example.com,backup.example.com --email you@exa
 | `EMAIL_VERIFY_REQUIRED` | 默认 `true`（注册必验邮箱） |
 | `EMAIL_VERIFY_DEV_BYPASS` | 开发旁路（验证码直显页面），**生产必须 false** |
 | `EPAY_PID / EPAY_KEY / EPAY_GATEWAY` | 易支付商户三件套（个人可用） |
+| `LOCALPAY_MID / LOCALPAY_SECRET / LOCALPAY_CHANNEL_CODE / LOCALPAY_API_KEY` | 易支付本地接口（内置 `services/pay-local-api`，回调域名 `https://主域名/api/pay/notify`） |
 | `ALIPAY_APP_ID / ALIPAY_PRIVATE_KEY / ALIPAY_PUBLIC_KEY` | 支付宝官方（需营业执照） |
 | `WECHAT_APP_ID / WECHAT_MCH_ID / WECHAT_API_V3_KEY ...` | 微信支付 APIv3 |
 | `JWT_SECRET` | 登录态签名密钥，务必修改 |
 | `REDIS_URL` | Redis 连接串 |
 
 支付网关也可在管理后台「系统设置」在线配置（Redis 优先，热生效，无需重启）；同名环境变量作为兜底。
+`localpay` 例外：它的商户号/密钥/通道编码只配置在 `.env`（本机 `pay-local-api` 进程也要读同一份），后台只能启停。
 
 ## 📚 文档
 
@@ -171,6 +173,7 @@ sudo bash deploy.sh --domain live.example.com,backup.example.com --email you@exa
 | [docs/部署指南.md](docs/部署指南.md) | **生产环境一键部署：多域名 / HTTPS 证书 / App 自动切换 / 升级与排障（唯一部署文档）** |
 | [docs/API.md](docs/API.md) | 全量接口（16 controllers / 130+ routes） |
 | [docs/支付网关架构.md](docs/支付网关架构.md) | 支付回调验签 / 幂等入账 / 异常场景时序 |
+| [docs/本地支付接口接入.md](docs/本地支付接口接入.md) | 易支付本地接口（pay-local-api）接入：域名 / HTTPS / 回调 / 排障 |
 | [docs/容量规划与扩容方案.md](docs/容量规划与扩容方案.md) | 单机 500~1000 人 → CDN 扩容阶梯（1w~10w） |
 | [docs/架构与开发计划-v1.0.md](docs/架构与开发计划-v1.0.md) | 架构与开发计划 |
 

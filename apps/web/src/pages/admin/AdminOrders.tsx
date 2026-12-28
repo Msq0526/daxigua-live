@@ -48,6 +48,7 @@ const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
 const PROVIDER_LABEL: Record<string, string> = {
   manual: "收款码",
   epay: "易支付",
+  localpay: "易支付（本地接口）",
   alipay: "支付宝",
   wechat: "微信支付",
   stripe: "Stripe",

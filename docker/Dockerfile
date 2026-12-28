@@ -75,6 +75,8 @@ COPY --from=build /app /app
 # 流服务器：直接取官方镜像里的可执行文件；配置用仓库里的 infra/mediamtx.yml（与裸机部署同一份，个别项用环境变量覆盖）
 COPY --from=bluenviron/mediamtx:1.21.4 /mediamtx /usr/local/bin/mediamtx
 COPY infra/mediamtx.yml /etc/mediamtx/mediamtx.yml
+# 本地支付接口（易支付回调）：由 supervisor 在 LOCALPAY_* 配好时随平台服务一起拉起
+COPY services/pay-local-api /app/services/pay-local-api
 
 # 数据目录：由数据卷挂载；先建好并归属 node 用户，新数据卷初始化时才会带着正确的属主
 #   /app/recordings                      录播文件
@@ -83,8 +85,8 @@ COPY infra/mediamtx.yml /etc/mediamtx/mediamtx.yml
 #   /app/apps/web/dist/downloads         /app 页提供的 APK
 #   /app/logs                            同步机器人的 Chrome profile 与快照
 # 上传的视频默认存在 ./videos（相对服务工作目录）：compose 用 VOD_DIR=/app/videos 指到这里
-RUN mkdir -p /app/recordings /app/videos /app/apps/server/uploads/qr /app/apps/web/dist/downloads /app/logs \
- && chown -R node:node /app/recordings /app/videos /app/apps/server/uploads /app/apps/web/dist/downloads /app/logs
+RUN mkdir -p /app/recordings /app/videos /app/apps/server/uploads/qr /app/apps/web/dist/downloads /app/logs /app/services/pay-local-api/data \
+ && chown -R node:node /app/recordings /app/videos /app/apps/server/uploads /app/apps/web/dist/downloads /app/logs /app/services/pay-local-api/data
 COPY docker/supervisor.mjs /usr/local/bin/dxg-supervisor
 RUN chmod 755 /usr/local/bin/dxg-supervisor /usr/local/bin/mediamtx
 USER node

@@ -174,6 +174,15 @@ export const config = {
   epayKey: env("EPAY_KEY", ""),
   epayGateway: env("EPAY_GATEWAY", ""),
 
+  // 本地支付接口（services/pay-local-api，易支付上游的本地封装）：
+  // 上游商户号/密钥只放这里，后台只能启停；凭证同时给 pay-local-api 和回调验签使用。
+  localpayApiBase: env("LOCALPAY_API_BASE", "http://127.0.0.1:3100"),
+  localpayMid: env("LOCALPAY_MID", ""),
+  localpaySecret: env("LOCALPAY_SECRET", ""),
+  localpayChannelCode: env("LOCALPAY_CHANNEL_CODE", ""),
+  localpayApiKey: env("LOCALPAY_API_KEY", ""),
+  localpayNotifyUrl: env("LOCALPAY_NOTIFY_URL", ""),
+
   alipayAppId: env("ALIPAY_APP_ID", ""),
   alipayPrivateKey: env("ALIPAY_PRIVATE_KEY", ""),
   alipayPublicKey: env("ALIPAY_PUBLIC_KEY", ""),

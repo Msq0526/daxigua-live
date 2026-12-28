@@ -4,6 +4,7 @@
  *
  * 同一个容器里跑三个进程——MediaMTX（流媒体）、平台服务、录播 Worker，共用同一个网络命名空间：
  * 互相之间都用 127.0.0.1，和裸机部署是同一种拓扑（后端写死了 127.0.0.1，流鉴权也信任本机回环）。
+ * 配置了 LOCALPAY_* 时还会多一个 pay-local-api（本地支付回调接口，127.0.0.1:3100）。
  *
  * 为什么放进一个容器，而不是三个容器「加入 app 的网络」：
  *   Docker 规定被加入的容器必须先运行。docker compose restart（并发重启）、宿主机重启后自动拉起、
@@ -27,6 +28,33 @@ const PROGS = [
   { name: "server", cmd: "node", args: ["apps/server/dist/main.js"], critical: true },
   { name: "worker", cmd: "node", args: ["apps/worker/dist/main.js"], critical: false },
 ];
+
+// 本地支付接口（services/pay-local-api）：只有 LOCALPAY_* 配好时才启动。
+// 与平台服务在同一个容器里走 127.0.0.1:3100；对外只由 Caddy 暴露 /api/pay/notify 一个路径。
+const payapiReady = Boolean(
+  process.env.LOCALPAY_MID &&
+    process.env.LOCALPAY_SECRET &&
+    process.env.LOCALPAY_CHANNEL_CODE &&
+    process.env.LOCALPAY_API_KEY,
+);
+if (payapiReady) {
+  PROGS.splice(1, 0, {
+    name: "payapi",
+    cmd: "node",
+    args: ["src/server.js"],
+    cwd: `${APP_ROOT}/services/pay-local-api`,
+    critical: false,
+    env: {
+      ...process.env,
+      // app 容器内部监听；3100 不发布到宿主机。HOST 非回环会强制要求 LOCALPAY_API_KEY
+      LOCALPAY_HOST: "0.0.0.0",
+      LOCALPAY_PORT: "3100",
+      // 验签后的回调只转发给同容器内的平台服务，不再绕公网
+      LOCALPAY_CALLBACK_FORWARD_URL: "http://127.0.0.1:3000/api/payment/callback/localpay",
+      PAYAPI_ENV_FILE: "",
+    },
+  });
+}
 
 const procs = new Map(); // name → ChildProcess
 let stopping = false;
@@ -55,7 +83,11 @@ function forward(name, stream, toStderr) {
 
 function start(p) {
   if (stopping || procs.has(p.name)) return;
-  const child = spawn(p.cmd, p.args, { cwd: APP_ROOT, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(p.cmd, p.args, {
+    cwd: p.cwd ?? APP_ROOT,
+    env: p.env ?? process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   forward(p.name, child.stdout, false);
   forward(p.name, child.stderr, true);
   procs.set(p.name, child);
@@ -130,9 +162,8 @@ async function main() {
     log(`初始化失败：${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   }
-  start(PROGS[1]);
-  start(PROGS[2]);
-  log("已启动：mediamtx / server / worker");
+  for (const p of PROGS.slice(1)) start(p);
+  log(`已启动：${PROGS.map((p) => p.name).join(" / ")}`);
 }
 
 main().catch((e) => {

@@ -161,6 +161,15 @@ fi
 		max_size 30MB
 	}
 
+	# 本地支付接口（pay-local-api，app 容器内 3100）：只公开异步回调路径，
+	# 下单 / 查单 / 余额都在 127.0.0.1:3100，并且需要 LOCALPAY_API_KEY，不从这里暴露
+	handle /api/pay/notify {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy app:3100
+	}
+
 	# WebRTC 信令（WHIP 推流 / WHEP 拉流）同域反代到 MediaMTX
 	@webrtc path_regexp webrtc ^/[A-Za-z0-9_.-]+/(whip|whep)(/.*)?$
 	handle @webrtc {

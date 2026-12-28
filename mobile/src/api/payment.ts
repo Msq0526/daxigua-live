@@ -92,6 +92,7 @@ export function pickProvider(available: string[], current: string): string {
 /** 通道显示名：/payment/providers 只返回 id，名字对照 Web Recharge 的 PROVIDER_META；没见过的 id 原样显示 */
 const PROVIDER_LABEL: Record<string, string> = {
   epay: "易支付",
+  localpay: "易支付（本地接口）",
   alipay: "支付宝",
   wechat: "微信支付",
   manual: "收款码",

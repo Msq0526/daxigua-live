@@ -6,6 +6,7 @@ import { redis } from "../common/redis";
 import { config } from "../config/config";
 import { AlipayProvider } from "./providers/alipay";
 import { EpayProvider } from "./providers/epay";
+import { LocalPayProvider } from "./providers/localpay";
 import { ManualProvider } from "./providers/manual";
 import { MockProvider } from "./providers/mock";
 import { StripeProvider } from "./providers/stripe";
@@ -26,6 +27,8 @@ export class PaymentService {
     // 收款码（人工核账）—— 无商户号时使用，先注册，Web/App 都能选
     this.register(new ManualProvider());
     this.register(new EpayProvider());
+    // 本地支付接口：调用本机 pay-local-api，上游回调经 /api/pay/notify 验签后再转发到本服务
+    this.register(new LocalPayProvider());
     this.register(new AlipayProvider());
     this.register(new WechatProvider());
     this.register(new StripeProvider());

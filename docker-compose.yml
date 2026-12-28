@@ -23,7 +23,7 @@
 # 数据都在数据卷里（项目名固定为 daxigua-live，换目录也不会丢）：
 #   mysql_data  redis_data  uploads（收款码）  recordings（录播，封面在它的 thumbnails/ 下）  downloads（APK）
 #   videos（后台上传的视频，体量大、不在每日备份里）  caddy_data（证书）  sync_data（浏览器登录态）
-#   gradle_cache（APK 构建缓存）
+#   gradle_cache（APK 构建缓存）  payapi_data（本地支付接口的回调记录）
 # 容器随时可以删除重建；只有 `docker compose down -v` 才会删数据卷。
 #
 # 数据盘：服务器有单独的数据盘时，用  bash deploy.sh docker --data-dir /数据盘/某个目录  部署，
@@ -124,6 +124,8 @@ services:
       - ${VOL_VIDEOS:-videos}:/app/videos
       # /app 下载页提供的 APK（前端产物目录；构建新 APK 后无需重建镜像）
       - ${VOL_DOWNLOADS:-downloads}:/app/apps/web/dist/downloads
+      # 本地支付接口（services/pay-local-api）的回调 JSONL 审计记录
+      - ${VOL_PAYAPI_DATA:-payapi_data}:/app/services/pay-local-api/data
       # 源目录自动同步：把源文件放进项目的 sources/ 目录，平台自己识别、拉取、探活并定时同步（只读挂载）
       - ./sources:/app/sources:ro
       # 服务器本地路径导入：同一宿主目录 ./import 挂两次——只读用于浏览 / 复制（/app/import），
@@ -338,3 +340,4 @@ volumes:
   sync_data:
   gradle_cache:
   jump_data:
+  payapi_data:

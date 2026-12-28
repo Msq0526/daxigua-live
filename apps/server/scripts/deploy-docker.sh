@@ -239,6 +239,15 @@ SYNC_INTERVAL_MINUTES=30
 #   SMTP_FROM=你的QQ邮箱
 # 不想用邮箱验证就关掉它：注册只要用户名和密码，网页和 App 的注册界面会自动去掉验证码栏
 # EMAIL_VERIFY_REQUIRED=false
+
+# ── 本地支付接口（易支付回调，可选）────────────────
+# 四项都填好后，应用容器会自动启动 services/pay-local-api，后台「支付网关」里会出现
+# 「易支付（本地接口）」；上游回调地址为 https://主域名/api/pay/notify（只公开这一个路径）。
+# LOCALPAY_MID=上游商户号
+# LOCALPAY_SECRET=上游商户密钥（同时用于回调验签，必须与上游一致）
+# LOCALPAY_CHANNEL_CODE=通道编码
+# LOCALPAY_API_KEY=本机接口访问密钥（随机长字符串，建议 openssl rand -hex 24）
+# LOCALPAY_NOTIFY_URL=https://live.example.com/api/pay/notify
 EOF
   echo "   已生成 .env（随机密钥）"
 else
@@ -419,7 +428,8 @@ caddy_data caddy/data VOL_CADDY_DATA
 caddy_config caddy/config VOL_CADDY_CONFIG
 sync_data sync VOL_SYNC
 gradle_cache gradle VOL_GRADLE
-jump_data jump VOL_JUMP"
+jump_data jump VOL_JUMP
+payapi_data payapi VOL_PAYAPI_DATA"
 
 while read -r vol sub var; do
   [ -n "$vol" ] || continue
@@ -437,7 +447,7 @@ if [ -n "$DATA_DIR" ]; then
   # 应用 / 同步机器人容器里用的是 uid 1000（node）：它们要写的目录得归它。
   # 数据库 / Redis 的容器启动时会自己改属主，证书那个容器本来就用 root，都不用管
   chown_failed=0
-  for sub in uploads recordings videos downloads sync; do
+  for sub in uploads recordings videos downloads sync payapi; do
     chown -R 1000:1000 "$DATA_DIR/$sub" 2>/dev/null || chown_failed=1
   done
   if [ "$chown_failed" = "1" ]; then

@@ -1,0 +1,14 @@
+{
+  "name": "pay-local-api",
+  "version": "1.1.0",
+  "private": true,
+  "description": "本地支付接口：创建订单、查询订单、余额查询、异步回调验签/落盘/转发",
+  "type": "module",
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/api.test.js"
+  }
+}

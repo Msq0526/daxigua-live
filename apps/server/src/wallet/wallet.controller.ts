@@ -20,6 +20,9 @@ import { assertRateLimit } from "../common/rate-limit";
 import { ERR_CALLBACK_IGNORED } from "../payment/payment.service";
 import { WalletService } from "./wallet.service";
 
+/** 这些网关要求纯文本 success 应答，否则会持续重试通知 */
+const TEXT_CALLBACK_PROVIDERS = new Set(["epay", "alipay", "localpay"]);
+
 @Controller()
 export class WalletController {
   constructor(private readonly wallet: WalletService) {}
@@ -123,15 +126,22 @@ export class WalletController {
         rawBody: req.rawBody?.toString("utf8") ?? "",
         headers: req.headers,
       });
-      // 易支付/支付宝要求纯文本 success 应答，否则会持续重试通知
-      if (provider === "epay" || provider === "alipay") return res.send("success");
+      // 易支付/支付宝/本地支付接口要求纯文本 success 应答，否则会持续重试通知
+      if (TEXT_CALLBACK_PROVIDERS.has(provider)) return res.send("success");
       return res.json({ code: 0, message: "ok", data: result });
     } catch (e) {
       // 网关发来的无关事件（如 Stripe 非支付事件、支付宝 TRADE_CLOSED）：
       // 按各网关约定应答“已收到”，避免无限重试
       if ((e as { code?: number })?.code === ERR_CALLBACK_IGNORED) {
-        if (provider === "epay" || provider === "alipay") return res.send("success");
+        if (TEXT_CALLBACK_PROVIDERS.has(provider)) return res.send("success");
         return res.json({ received: true });
+      }
+      // 本地支付接口（pay-local-api）的转发器只认 HTTP 2xx：
+      // 业务异常默认也是 HTTP 200，必须显式改成非 2xx，否则上游会误以为已经入账而不再重试
+      if (provider === "localpay") {
+        // eslint-disable-next-line no-console
+        console.error("[payment/localpay] callback failed:", (e as Error)?.message ?? e);
+        return res.status(400).send("fail");
       }
       throw e;
     }

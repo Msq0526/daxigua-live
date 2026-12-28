@@ -1287,6 +1287,8 @@ export class AdminService {
     // 收款码没有网关凭据（图片在「收款与货币」卡片里传），这里只管启停
     manual: ["enabled"],
     epay: ["pid", "key", "gateway", "enabled"],
+    // 本地支付接口：商户号/密钥/通道编码只在 .env（pay-local-api 进程也要读同一份配置），后台只能启停
+    localpay: ["enabled"],
     alipay: ["appId", "privateKey", "alipayPublicKey", "gateway", "enabled"],
     wechat: ["appId", "mchId", "apiV3Key", "serialNo", "privateKey", "enabled"],
     stripe: ["secretKey", "webhookSecret", "currency", "enabled"],
