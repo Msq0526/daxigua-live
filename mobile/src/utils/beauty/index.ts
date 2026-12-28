@@ -15,7 +15,8 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 /** 与 Android BeautyModule.PROCESSOR_NAME 一致 */
 export const BEAUTY_PROCESSOR_NAME = "starlive-beauty";
 
-const STORAGE_KEY = "beauty.params.v1";
+// v2：降低默认白/磨皮强度后重置一次旧版过强的参数，避免升级后仍像“戴面膜”
+const STORAGE_KEY = "beauty.params.v2";
 
 export interface BeautyParams {
   /** 总开关（false 时原生层零损耗直通） */
@@ -40,12 +41,12 @@ export interface BeautyParams {
 
 export const DEFAULT_BEAUTY_PARAMS: BeautyParams = {
   enabled: true,
-  smooth: 60,
-  white: 30,
-  pink: 20,
-  slim: 20,
-  eye: 15,
-  sharpen: 15,
+  smooth: 30,
+  white: 20,
+  pink: 8,
+  slim: 12,
+  eye: 8,
+  sharpen: 8,
   contrast: 0,
   saturation: 0,
 };
@@ -115,16 +116,16 @@ export const BEAUTY_PRESETS: { key: string; label: string; params: Partial<Beaut
   {
     key: "natural",
     label: "自然",
-    params: { smooth: 45, white: 25, pink: 15, slim: 18, eye: 12, sharpen: 12, contrast: 8, saturation: 5 },
+    params: { smooth: 25, white: 14, pink: 6, slim: 10, eye: 7, sharpen: 7, contrast: 2, saturation: 1 },
   },
   {
     key: "bright",
     label: "白净",
-    params: { smooth: 40, white: 55, pink: 8, slim: 22, eye: 16, sharpen: 18, contrast: 12, saturation: 4 },
+    params: { smooth: 28, white: 32, pink: 4, slim: 12, eye: 8, sharpen: 9, contrast: 5, saturation: 2 },
   },
   {
     key: "rosy",
     label: "粉嫩",
-    params: { smooth: 50, white: 32, pink: 32, slim: 20, eye: 20, sharpen: 12, contrast: 6, saturation: 8 },
+    params: { smooth: 30, white: 20, pink: 18, slim: 12, eye: 8, sharpen: 7, contrast: 3, saturation: 3 },
   },
 ];

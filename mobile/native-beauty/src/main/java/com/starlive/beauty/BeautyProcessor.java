@@ -65,14 +65,14 @@ public class BeautyProcessor implements VideoFrameProcessor {
 
         float contrastFactor = 1.0f + contrast * 0.35f;
         float saturationFactor = 1.0f + saturation * 0.50f;
-        // smooth=0 时 mix=1，只保留纹理/蒙版，不实际磨皮；white/pink 仍可单独生效。
-        float smoothingMix = 1.0f - smooth * 0.85f;
+        // 多保留原始高频纹理，降低磨皮塑料感；white/pink 仍可单独生效。
+        float smoothingMix = 1.0f - smooth * 0.75f;
         boolean smoothingActive = smooth > 0.001f || white > 0.001f || pink > 0.001f;
 
         imageAdjustment.setEnabled(enabled);
         imageAdjustment.updateConfig(
                 0.0f, contrastFactor, saturationFactor, 0.0f,
-                smoothingActive, 3.0f, 2.0f, 3, smoothingMix, white, true);
+                smoothingActive, 3.0f, 2.0f, 2, smoothingMix, white, true);
         imageAdjustment.updateSkinMaskConfig(true, 0, true, true);
         imageAdjustment.updateSkinExtras(pink, sharpen);
     }

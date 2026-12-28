@@ -41,3 +41,10 @@ cd android && ./gradlew assembleRelease
 - **R8 会删掉 ML Kit 的 ComponentRegistrar 无参构造**：只保留类名不够，`ComponentDiscovery` 反射实例化会报 `NoSuchMethodException`，随后开播/创建人脸检测器时 NPE。`app.json` 的 `extraProguardRules` 里必须保留 `-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }`。
 - **GPU 磨皮必须还原 EGL 上下文**：美颜会在采集线程上切到自己的 pbuffer 上下文；调用结束后若没有切回 WebRTC 原来的上下文，下一帧 `SurfaceTextureHelper.updateTexImage()` 会报 `invalid current EGLContext` 并崩溃。`BilateralSmoother` 现在用 `EGL14` 保存/恢复原上下文。
 - **RNW 155 的直通帧引用计数**：`VideoEffectProcessor.onFrameCaptured()` 会 retain 输入帧，再分别 release 输入帧和输出帧；处理器如果原样把输入帧当输出返回，就会多减一次引用，触发 `release() called on an object with refcount < 1`。`BeautyProcessor` 在 `warped == frame` 时会再 retain 一次。
+## 自然度调优
+
+- 默认参数改为更自然的强度：磨皮 30、美白 20、红润 8、清晰 8、瘦脸 12、大眼 8。
+- 美白不再整块平提：提亮上限从 60 降到 45，并按亮度做暗部/高光保护，避免眉毛一起变白、面部像蒙了一层白膜。
+- 脸部蒙版从 75% 半径就开始渐隐，外羽化扩大到人脸高度的 14%，减少脸和脖子/头发之间的硬边界。
+- 磨皮迭代 3 → 2，保留更多原始纹理；旧的 `beauty.params.v1` 不再读取，升级后使用新的 `v2` 默认值。
+- 一键风格也同步调轻：自然/白净/粉嫩都按新的强度体系重新配置。

@@ -322,7 +322,7 @@ public class ImageAdjustmentProcessor implements VideoFrameProcessor {
                         useSkinMask = true;
                         featherPx = skinMaskFeatherPx > 0
                                 ? skinMaskFeatherPx
-                                : Math.max(6, Math.round(face.bboxH * 0.08f));
+                                : Math.max(10, Math.round(face.bboxH * 0.14f));
                         workX0 = Math.max(0, face.bboxX - featherPx);
                         workY0 = Math.max(0, face.bboxY - featherPx);
                         workX1 = Math.min(width,  face.bboxX + face.bboxW + featherPx);
@@ -391,7 +391,9 @@ public class ImageAdjustmentProcessor implements VideoFrameProcessor {
                     }
                     // Blend zone
                     int mix8 = Math.round(localSmoothingMix * 255.0f);
-                    int brightnessGain = Math.round(localSmoothingSkinBrightness * 60.0f);
+                    // 美白增益上限从 60 降到 45，并按亮度做保护：暗部/眉毛几乎不
+                    // 提亮，高光区域少提亮，避免整张脸像盖了一层均匀白膜。
+                    float brightnessGain = localSmoothingSkinBrightness * 45.0f;
 
                     for (int col = workX0; col < workX1; col++) {
                         int m = scratchMask[maskRow + col] & 0xFF;
@@ -408,8 +410,13 @@ public class ImageAdjustmentProcessor implements VideoFrameProcessor {
                             }
 
                             // Skin brightening (targeted glow)
-                            if (brightnessGain > 0) {
-                                dVal = Math.max(0, Math.min(255, dVal + brightnessGain));
+                            if (brightnessGain > 0.01f) {
+                                float midtone = smoothstep(30.0f, 90.0f, dVal);
+                                float highlightGuard = 1.0f - 0.60f * (dVal / 255.0f);
+                                int lift = Math.round(brightnessGain * midtone * highlightGuard);
+                                if (lift > 0) {
+                                    dVal = Math.min(255, dVal + lift);
+                                }
                             }
 
                             if (m == 255) {
@@ -652,6 +659,16 @@ public class ImageAdjustmentProcessor implements VideoFrameProcessor {
      * Y 平面 unsharp mask。只在用户打开“锐化/清晰度”时执行，整帧生效
      * （比单独做人脸蒙版更简单，且清晰度通常希望整幅画面都受益）。
      */
+    private static float smoothstep(float edge0, float edge1, float x) {
+        if (edge1 <= edge0) {
+            return x < edge0 ? 0.0f : 1.0f;
+        }
+        float t = (x - edge0) / (edge1 - edge0);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        return t * t * (3.0f - 2.0f * t);
+    }
+
     private void applySharpen(ByteBuffer dstY, int stride, int width, int height, float amount) {
         if (amount <= 0.001f || width <= 0 || height <= 0) {
             return;

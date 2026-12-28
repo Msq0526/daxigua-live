@@ -77,7 +77,11 @@ public final class SkinMaskBuilder {
         // of the two radii keeps the band roughly `featherPx` pixels wide.
         float refR = Math.max(ellipseRx, ellipseRy);
         float featherNorm = (featherPx > 0 && refR > 0.0f) ? ((float) featherPx / refR) : 0.0f;
-        float innerEdge = 1.0f;
+        // Start fading from 75% of the radius. The old mask was full strength
+        // right up to the ellipse edge, which made whitening/smoothing look like
+        // a pale film sitting on the face. Fading toward the jaw/forehead also
+        // keeps the face-to-neck transition much less visible.
+        float innerEdge = 0.75f;
         float outerEdge = 1.0f + featherNorm;
 
         // Eye/mouth protection radii, scaled off the face width.
