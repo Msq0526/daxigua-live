@@ -16,6 +16,12 @@ import cn.starlive.nativeapp.ui.StarLiveTheme
 class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
+    override fun onResume() {
+        super.onResume()
+        // 从后台回来时检查一次（10 分钟节流）；启动后的首次检查由登录态恢复/登录流程触发。
+        viewModel.checkForUpdate(silent = true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

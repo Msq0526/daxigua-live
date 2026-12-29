@@ -1,6 +1,6 @@
 # 原生 Android 客户端（Kotlin + Compose）
 
-这是 `daxigua-live` Android 端的原生重构版本。正式包沿用旧包名 `cn.starlive.app`，版本 `2.0.0` / versionCode `15`，作为旧 RN 版的替代；旧 `mobile/` React Native 工程仍保留在仓库中作为备选和回退，但同一设备上不能同时安装两个 `cn.starlive.app`。
+这是 `daxigua-live` Android 端的原生重构版本。正式包沿用旧包名 `cn.starlive.app`，当前版本 `2.0.2` / versionCode `17`，作为旧 RN 版的替代；旧 `mobile/` React Native 工程仍保留在仓库中作为备选和回退，但同一设备上不能同时安装两个 `cn.starlive.app`。
 
 ## 当前范围
 
@@ -33,6 +33,7 @@
 - 提现页：收款账户保存、提现金额与手续费/到账估算、申请提现
 - 付费直播：主播端开关与每分钟星币价格；观众端付费房按分钟计费，余额不足暂停并显示「去充值」
 - 左右镜像开关（预览与推流同时生效）
+- 应用内升级（2.0.2 起）：启动登录后、回到前台时（10 分钟节流）检查 `/api/system/app-latest`；「我的」显示当前版本并支持手动检查更新。发现新版本后在应用内下载到私有目录，校验文件大小，再通过 FileProvider 调起系统安装器；首次需要在系统设置里允许本应用安装未知应用。普通 Android 应用无法静默安装，最终仍需用户确认系统安装。
 
 尚未迁移（后续页面）：
 
@@ -64,6 +65,14 @@ keyPassword=<key 密码>
 ```
 
 对应的环境变量是 `NATIVE_RELEASE_STORE_FILE`、`NATIVE_RELEASE_STORE_PASSWORD`、`NATIVE_RELEASE_KEY_ALIAS`、`NATIVE_RELEASE_KEY_PASSWORD`。keystore 和密码必须离线备份，不能提交到 Git；丢失后无法继续更新同一 App。旧 RN 发布包曾使用公开的 debug keystore 签名，切换到正式签名后旧用户需要卸载旧版再安装本包。
+
+## 应用内升级说明
+
+- 2.0.1 及更早版本没有升级检查代码，**必须手动安装一次 2.0.2**；从 2.0.2 起，后续版本会在启动/回到前台时自动提示升级。
+- 服务器需要提供 `/api/system/app-latest`（已有）和 `/downloads/dxg_v<版本>.apk`。
+- 下载使用 OkHttp 写进应用私有目录 `files/apk/`，大小和服务器 `sizeBytes` 不一致会删除并报错；安装由系统签名校验兜底。
+- Android 8.0+ 首次升级会跳到「允许安装未知应用」页面，授权后回到 App 点击「安装」；Android 不能对普通 App 静默安装。
+- 旧 RN 版仍是 debug 签名，不能覆盖安装到当前正式签名包；旧 RN 用户需要先卸载。
 
 ## Bebebus 说明
 

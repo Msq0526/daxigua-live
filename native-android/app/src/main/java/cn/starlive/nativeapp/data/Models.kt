@@ -163,4 +163,20 @@ data class VodTag(
     val count: Int = 0,
 )
 
+data class AppUpdateInfo(
+    val version: String,
+    val url: String,
+    val sizeBytes: Long,
+)
+
+data class AppUpdateUi(
+    val version: String,
+    val url: String,
+    val sizeBytes: Long,
+    val downloading: Boolean = false,
+    val progress: Int = 0,
+    val readyPath: String? = null,
+    val error: String = "",
+)
+
 class ApiException(val code: Int, message: String) : Exception(message)

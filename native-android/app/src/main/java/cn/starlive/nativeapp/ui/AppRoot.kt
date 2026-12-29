@@ -35,6 +35,7 @@ fun AppRoot(vm: AppViewModel) {
     val screen by vm.screen.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val features by vm.features.collectAsStateWithLifecycle()
+    val updateUi by vm.updateUi.collectAsStateWithLifecycle()
 
     LaunchedEffect(screen) {
         if (screen is AppScreen.Home) vm.refreshFeatures()
@@ -108,6 +109,14 @@ fun AppRoot(vm: AppViewModel) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
+        }
+        updateUi?.let { ui ->
+            UpdateDialog(
+                ui = ui,
+                onLater = { vm.dismissUpdate() },
+                onDownload = { vm.downloadUpdate() },
+                onInstall = { vm.installUpdate() },
+            )
         }
     }
 }

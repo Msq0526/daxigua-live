@@ -9,6 +9,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -196,6 +198,56 @@ class ApiClient(private val prefs: AppPrefs) {
         val url = root.optJSONObject("data")?.optString("playUrl").orEmpty()
         if (url.isBlank()) throw ApiException(-1, "播放地址获取失败")
         normalizeMediaUrl(url) ?: url
+    }
+
+    /** 最新安装包；服务端只返回版本名和相对下载地址，这里补全成手机可访问的地址。 */
+    suspend fun appLatest(): AppUpdateInfo? = withContext(Dispatchers.IO) {
+        val data = request("/system/app-latest", "GET", null, auth = false).optJSONObject("data")
+            ?: return@withContext null
+        val version = data.optString("version").takeIf { it.isNotBlank() } ?: return@withContext null
+        val url = normalizeMediaUrl(data.optString("url")) ?: return@withContext null
+        AppUpdateInfo(
+            version = version,
+            url = url,
+            sizeBytes = data.optLong("sizeBytes", 0L),
+        )
+    }
+
+    /**
+     * 下载整个 APK 到私有目录。只下载到 .part，完成才改名；调用方再用服务端 sizeBytes 校验。
+     * 返回文件字节数；进度回调在 IO 线程执行。
+     */
+    suspend fun downloadAppApk(
+        url: String,
+        dest: File,
+        onProgress: (received: Long, total: Long?) -> Unit,
+    ): Long = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url).get().build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw ApiException(resp.code, "下载安装包失败，请稍后重试")
+            val body = resp.body ?: throw ApiException(-1, "下载安装包失败，请稍后重试")
+            val total = body.contentLength().takeIf { it > 0 }
+            val part = File(dest.parentFile, dest.name + ".part")
+            dest.parentFile?.mkdirs()
+            var received = 0L
+            body.byteStream().use { input ->
+                FileOutputStream(part).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        received += read
+                        onProgress(received, total)
+                    }
+                }
+            }
+            if (!part.renameTo(dest)) {
+                part.copyTo(dest, overwrite = true)
+                part.delete()
+            }
+            received
+        }
     }
 
     suspend fun sendEmailCode(email: String) = withContext(Dispatchers.IO) {

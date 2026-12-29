@@ -671,12 +671,38 @@ if [ "$DO_APK" = "1" ]; then
     sed -i -E "s/^versionCode=.*/versionCode=${__nc}/" native-android/version.properties
     echo "   递增 App 版本号：${__ver} -> ${__new}（versionCode ${__nc}）"
   }
+  # 返回 0 表示 $1 版本号大于 $2；用于识别「仓库里已经手动准备好 2.0.2」的情况，避免再自动跳到 2.0.3。
+  version_gt() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+      na=split(a,x,"."); nb=split(b,y,"."); n=(na>nb?na:nb);
+      for (i=1;i<=n;i++) {
+        ai=(i<=na?x[i]+0:0); bi=(i<=nb?y[i]+0:0);
+        if (ai>bi) exit 0;
+        if (ai<bi) exit 1;
+      }
+      exit 1;
+    }'
+  }
+  latest_apk_ver() {
+    local __v
+    __v="$(dc exec -T app sh -c 'ls -1 /app/apps/web/dist/downloads/dxg_v*.apk 2>/dev/null' \
+      2>/dev/null | sed -E 's#.*/dxg_v(.*)\.apk#\1#' | sort -V | tail -n 1)"
+    [ -n "$__v" ] || __v="$(dc exec -T app node -e 'fetch("http://127.0.0.1:3000/api/system/app-latest").then(r=>r.json()).then(j=>console.log((j&&j.data&&j.data.version)||"")).catch(()=>console.log(""))' \
+      2>/dev/null | tr -d '\r' | tail -n 1)"
+    printf '%s\n' "$__v"
+  }
   APP_HASH_BEFORE="$(app_source_hash)"
   APP_HASH_LAST="$(cat "$APP_HASH_FILE" 2>/dev/null || true)"
   APP_VERSION_BACKUP=""
   if [ -n "$APP_HASH_BEFORE" ] && [ -n "$APP_HASH_LAST" ] && [ "$APP_HASH_BEFORE" != "$APP_HASH_LAST" ]; then
-    APP_VERSION_BACKUP="$(cat native-android/version.properties 2>/dev/null || true)"
-    bump_app_version || echo "   ⚠️ 版本号递增失败（继续按当前 version.properties 构建）"
+    APP_CUR_VER="$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
+    APP_LAST_VER="$(latest_apk_ver || true)"
+    if [ -n "$APP_CUR_VER" ] && [ -n "$APP_LAST_VER" ] && version_gt "$APP_CUR_VER" "$APP_LAST_VER"; then
+      echo "   仓库版本 ${APP_CUR_VER} 已高于线上 ${APP_LAST_VER}，按手动版本构建（不递增）"
+    else
+      APP_VERSION_BACKUP="$(cat native-android/version.properties 2>/dev/null || true)"
+      bump_app_version || echo "   ⚠️ 版本号递增失败（继续按当前 version.properties 构建）"
+    fi
     APP_HASH_BEFORE="$(app_source_hash)"
   fi
   # apk-build 属于 profile apk：平时不随 up 启动，只在需要出包时显式运行。

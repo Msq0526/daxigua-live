@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.starlive.nativeapp.AppViewModel
+import cn.starlive.nativeapp.BuildConfig
 import cn.starlive.nativeapp.data.Balance
 import cn.starlive.nativeapp.data.VipStatus
 import kotlinx.coroutines.launch
@@ -146,6 +147,21 @@ fun MeScreen(vm: AppViewModel) {
                     }
                 }
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = { vm.checkForUpdate(silent = false) }) {
+                Text("检查更新", color = BrandBlue, fontSize = 12.sp)
+            }
+            Text(
+                text = "当前版本 v${BuildConfig.VERSION_NAME}",
+                color = AppMuted,
+                fontSize = 11.sp,
+            )
         }
 
         Row(

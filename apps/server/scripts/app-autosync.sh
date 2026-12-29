@@ -67,6 +67,25 @@ native_app_hash() {
     native-android/gradlew native-android/gradlew.bat native-android/version.properties
 }
 
+version_gt() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na=split(a,x,"."); nb=split(b,y,"."); n=(na>nb?na:nb);
+    for (i=1;i<=n;i++) {
+      ai=(i<=na?x[i]+0:0); bi=(i<=nb?y[i]+0:0);
+      if (ai>bi) exit 0;
+      if (ai<bi) exit 1;
+    }
+    exit 1;
+  }'
+}
+
+latest_published_apk_version() {
+  ls -1 apps/web/public/downloads/dxg_v*.apk 2>/dev/null \
+    | sed -E 's#.*/dxg_v(.*)\.apk#\1#' \
+    | sort -V \
+    | tail -n 1
+}
+
 APP_HASH="$(native_app_hash)"
 PLATFORM_HASH="$(hash_inputs apps/web/src apps/web/public apps/web/index.html apps/web/package.json apps/server/src apps/worker/src packages/shared/src pnpm-lock.yaml)"
 
@@ -128,14 +147,21 @@ APP_VERSION_BACKUP=""
 if [ -n "$LAST_HASH" ] && [ -f native-android/version.properties ]; then
   # 首次切到原生版本时保留 version.properties 当前大版本（2.0.0）；
   # 之后只有源码变化且旧版本确实发布过才递增。
-  APP_VERSION_BACKUP="$(cat native-android/version.properties)"
-  BUMB_OUT="$(node apps/server/scripts/bump-app-version.mjs 2>&1 | tee -a "$LOG")" || true
-  # 脚本最后一行是新版本号
-  APP_VERSION_OUT="$(printf '%s\n' "$BUMB_OUT" | tail -1 | tr -d '\r')"
-  case "$APP_VERSION_OUT" in
-    [0-9]*.[0-9]*) log "递增 App 版本号 → $APP_VERSION_OUT" ;;
-    *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 version.properties 构建）" ;;
-  esac
+  APP_CUR_VER="$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
+  APP_LAST_VER="$(latest_published_apk_version || true)"
+  if [ -n "$APP_CUR_VER" ] && [ -n "$APP_LAST_VER" ] && version_gt "$APP_CUR_VER" "$APP_LAST_VER"; then
+    APP_VERSION_OUT="$APP_CUR_VER"
+    log "仓库版本 ${APP_CUR_VER} 已高于线上 ${APP_LAST_VER}，按手动版本构建（不递增）"
+  else
+    APP_VERSION_BACKUP="$(cat native-android/version.properties)"
+    BUMB_OUT="$(node apps/server/scripts/bump-app-version.mjs 2>&1 | tee -a "$LOG")" || true
+    # 脚本最后一行是新版本号
+    APP_VERSION_OUT="$(printf '%s\n' "$BUMB_OUT" | tail -1 | tr -d '\r')"
+    case "$APP_VERSION_OUT" in
+      [0-9]*.[0-9]*) log "递增 App 版本号 → $APP_VERSION_OUT" ;;
+      *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 version.properties 构建）" ;;
+    esac
+  fi
 fi
 # 首次切到原生版本（或版本号本来就已手动改好）时不递增，但构建成功后仍应刷新当前版本的 CDN。
 if [ -z "$APP_VERSION_OUT" ] && [ -f native-android/version.properties ]; then
