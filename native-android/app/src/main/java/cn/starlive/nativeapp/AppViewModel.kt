@@ -21,6 +21,7 @@ sealed interface AppScreen {
     data object Withdraw : AppScreen
     data object Earnings : AppScreen
     data object Rank : AppScreen
+    data object Moments : AppScreen
     data class Broadcast(val roomId: String? = null) : AppScreen
     data class Watch(val roomId: String) : AppScreen
 }
@@ -250,6 +251,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openRank() {
         _screen.value = AppScreen.Rank
+    }
+
+    fun openMoments() {
+        _screen.value = AppScreen.Moments
     }
 
     fun openBroadcast() {

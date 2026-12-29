@@ -269,6 +269,26 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun momentsFeed(page: Int = 1): JSONObject = withContext(Dispatchers.IO) {
+        request("/moments/feed?page=$page&pageSize=20", "GET", null, auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun momentsMine(page: Int = 1): JSONObject = withContext(Dispatchers.IO) {
+        request("/moments/mine?page=$page&pageSize=20", "GET", null, auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun createMomentPost(title: String, content: String): JSONObject = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("title", title).put("content", content)
+        request("/moments/posts", "POST", body, auth = true).optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun toggleMomentLike(postId: String): JSONObject = withContext(Dispatchers.IO) {
+        request("/moments/posts/${enc(postId)}/like", "POST", JSONObject(), auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
     suspend fun lotteryCurrent(roomId: String): JSONObject? = withContext(Dispatchers.IO) {
         request("/lottery/get?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data")
     }

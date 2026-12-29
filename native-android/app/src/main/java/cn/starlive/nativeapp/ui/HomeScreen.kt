@@ -87,6 +87,9 @@ fun HomeScreen(vm: AppViewModel) {
                     Text("开播", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
+            TextButton(onClick = { vm.openMoments() }) {
+                Text("瓜圈", color = Color(0xFF4ADE80))
+            }
             TextButton(onClick = { vm.openRank() }) {
                 Text("排行", color = Color(0xFFFBBF24))
             }
