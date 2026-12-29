@@ -333,12 +333,21 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.padding(16.dp),
                 ) {
-                    Text(
-                        text = error,
-                        color = Color(0xFFFFC9CC),
-                        fontSize = 12.sp,
+                    Column(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = error,
+                            color = Color(0xFFFFC9CC),
+                            fontSize = 12.sp,
+                        )
+                        if (blocked) {
+                            TextButton(onClick = { vm.openRecharge() }) {
+                                Text("去充值", color = BrandBlue, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
         }

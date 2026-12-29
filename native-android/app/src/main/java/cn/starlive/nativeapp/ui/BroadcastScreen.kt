@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -27,6 +28,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,6 +80,10 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
     var liveError by remember { mutableStateOf("") }
     var panelOpen by remember { mutableStateOf(false) }
     var exitConfirm by remember { mutableStateOf(false) }
+    var paidOpen by remember { mutableStateOf(false) }
+    var paidEnabled by remember { mutableStateOf(false) }
+    var paidPrice by remember { mutableStateOf("1") }
+    var savingPaid by remember { mutableStateOf(false) }
 
     val publisher = remember {
         NativePublisher(
@@ -149,7 +156,7 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
         else permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
     }
 
-    BackHandler(enabled = !panelOpen && !exitConfirm) {
+    BackHandler(enabled = !panelOpen && !exitConfirm && !paidOpen) {
         if (live || connecting) exitConfirm = true else vm.goHome()
     }
 
@@ -226,6 +233,13 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                 )
             }
             if (live) {
+                TextButton(onClick = {
+                    paidEnabled = selectedRoom?.isPaid == true
+                    paidPrice = (selectedRoom?.pricePerMinCoins ?: 1).coerceAtLeast(1).toString()
+                    paidOpen = true
+                }) {
+                    Text("付费", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                }
                 TextButton(onClick = { beautyState = beautyState.copy(mirror = !beautyState.mirror) }) {
                     Text(if (beautyState.mirror) "镜像开" else "镜像关", color = Color(0xFF93C5FD), fontSize = 12.sp)
                 }
@@ -379,6 +393,70 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                 onClose = { panelOpen = false },
             )
         }
+    }
+
+    if (paidOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!savingPaid) paidOpen = false },
+            title = { Text("付费直播设置") },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("开启付费观看", color = AppText, modifier = Modifier.weight(1f))
+                        Switch(checked = paidEnabled, onCheckedChange = { paidEnabled = it })
+                    }
+                    Text(
+                        text = "观众可免费试看（以站点试看配置为准），之后按每分钟扣费；余额不足会暂停播放。",
+                        color = AppMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    OutlinedTextField(
+                        value = paidPrice,
+                        onValueChange = { paidPrice = it.filter { ch -> ch.isDigit() }.take(4) },
+                        label = { Text("每分钟价格（星币）") },
+                        singleLine = true,
+                        enabled = paidEnabled,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (savingPaid) return@TextButton
+                    val price = paidPrice.toIntOrNull()
+                    if (paidEnabled && (price == null || price !in 1..1000)) {
+                        vm.showMessage("付费价格需在 1-1000 星币/分钟之间")
+                        return@TextButton
+                    }
+                    val room = selectedRoom ?: return@TextButton
+                    savingPaid = true
+                    scope.launch {
+                        try {
+                            vm.api.setPaidRoom(room.id, paidEnabled, if (paidEnabled) price ?: 1 else 0)
+                            selectedRoom = room.copy(
+                                isPaid = paidEnabled,
+                                pricePerMinCoins = if (paidEnabled) price ?: 1 else 0,
+                            )
+                            vm.showMessage(if (paidEnabled) "已开启付费直播：${price ?: 1} 星币/分钟" else "已关闭付费直播")
+                            paidOpen = false
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            savingPaid = false
+                        }
+                    }
+                }) {
+                    Text(if (savingPaid) "保存中…" else "保存", color = BrandBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!savingPaid) paidOpen = false }) {
+                    Text("取消", color = AppMuted)
+                }
+            },
+        )
     }
 
     if (exitConfirm) {

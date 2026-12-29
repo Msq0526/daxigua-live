@@ -173,6 +173,15 @@ class ApiClient(private val prefs: AppPrefs) {
         AuthResult(me, token)
     }
 
+    suspend fun setPaidRoom(roomId: String, enabled: Boolean, pricePerMinCoins: Int): JSONObject =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("enabled", enabled)
+                .put("pricePerMinCoins", pricePerMinCoins)
+            request("/room/${enc(roomId)}/paid-toggle", "POST", body, auth = true)
+                .optJSONObject("data") ?: JSONObject()
+        }
+
     suspend fun publicConfig(): JSONObject = withContext(Dispatchers.IO) {
         request("/system/config", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
     }
