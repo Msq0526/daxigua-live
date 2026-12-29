@@ -182,6 +182,21 @@ class ApiClient(private val prefs: AppPrefs) {
                 .optJSONObject("data") ?: JSONObject()
         }
 
+    suspend fun withdrawalAccount(): Pair<String, String> = withContext(Dispatchers.IO) {
+        val d = request("/withdrawal/distribute", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+        d.optString("payeeId") to d.optString("payeeName")
+    }
+
+    suspend fun setWithdrawalAccount(payeeId: String, payeeName: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("payeeId", payeeId).put("payeeName", payeeName)
+        request("/withdrawal/distribute", "POST", body, auth = true)
+    }
+
+    suspend fun requestWithdrawal(amount: Int): String = withContext(Dispatchers.IO) {
+        request("/withdrawal/request", "POST", JSONObject().put("amount", amount), auth = true)
+            .optJSONObject("data")?.optString("id").orEmpty()
+    }
+
     suspend fun publicConfig(): JSONObject = withContext(Dispatchers.IO) {
         request("/system/config", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
     }

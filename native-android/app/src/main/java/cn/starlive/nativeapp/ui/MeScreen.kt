@@ -149,6 +149,9 @@ fun MeScreen(vm: AppViewModel) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("💰 余额", color = AppText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.openWithdraw() }) {
+                        Text("提现", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                    }
                     TextButton(onClick = { vm.openRecharge() }) {
                         Text("充值", color = BrandRed, fontSize = 12.sp)
                     }
