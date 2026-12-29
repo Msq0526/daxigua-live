@@ -18,6 +18,7 @@ class RoomSocket(
     private val onDanmaku: (Danmaku) -> Unit,
     private val onGift: (GiftEvent) -> Unit,
     private val onRedpacketMessage: (Danmaku) -> Unit,
+    private val onLotteryMessage: (Danmaku) -> Unit,
     private val onPresence: (viewerCount: Int) -> Unit,
     private val onRoomStatus: (String) -> Unit,
     private val onKicked: (String) -> Unit,
@@ -104,6 +105,48 @@ class RoomSocket(
                             id = "rp-claimed-${o.optString("redpacketId")}-${o.optLong("ts")}",
                             name = "红包",
                             content = "🧧 ${o.optString("userName", "观众")} 抢到 ${o.optInt("amount", 0)} 币",
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("lottery.started") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onLotteryMessage(
+                        Danmaku(
+                            id = "lt-start-${o.optString("id")}",
+                            name = "抽奖",
+                            content = "🎉 抽奖开始：${o.optString("title")}（${o.optInt("winnerCount", 1)} 人）",
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("lottery.joined") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onLotteryMessage(
+                        Danmaku(
+                            id = "lt-join-${o.optString("id")}-${o.optLong("ts")}",
+                            name = "抽奖",
+                            content = "🎉 有人参与了抽奖：${o.optString("title")}",
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("lottery.drawn") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                val names = o.optJSONArray("winnerNames")
+                val list = mutableListOf<String>()
+                if (names != null) for (i in 0 until names.length()) list.add(names.optString(i))
+                if (!closed) {
+                    onLotteryMessage(
+                        Danmaku(
+                            id = "lt-draw-${o.optString("id")}-${o.optLong("ts")}",
+                            name = "抽奖",
+                            content = "🎉 抽奖开奖：${list.joinToString("、").ifBlank { "无人中奖" }}",
                             ts = o.optLong("ts"),
                         ),
                     )

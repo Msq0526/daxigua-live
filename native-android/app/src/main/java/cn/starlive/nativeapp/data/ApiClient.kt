@@ -269,6 +269,29 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun lotteryCurrent(roomId: String): JSONObject? = withContext(Dispatchers.IO) {
+        request("/lottery/get?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data")
+    }
+
+    suspend fun createLottery(roomId: String, title: String, winnerCount: Int, durationSec: Int): JSONObject =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("roomId", roomId)
+                .put("title", title)
+                .put("winnerCount", winnerCount)
+                .put("durationSec", durationSec)
+            request("/lottery/create", "POST", body, auth = true).optJSONObject("data") ?: JSONObject()
+        }
+
+    suspend fun joinLottery(lotteryId: String) = withContext(Dispatchers.IO) {
+        request("/lottery/join", "POST", JSONObject().put("lotteryId", lotteryId), auth = true)
+    }
+
+    suspend fun drawLottery(lotteryId: String): JSONObject = withContext(Dispatchers.IO) {
+        request("/lottery/draw", "POST", JSONObject().put("lotteryId", lotteryId), auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
     suspend fun redpacketList(roomId: String): List<Redpacket> = withContext(Dispatchers.IO) {
         val arr = request("/redpacket/list?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
         (0 until arr.length()).mapNotNull { i ->

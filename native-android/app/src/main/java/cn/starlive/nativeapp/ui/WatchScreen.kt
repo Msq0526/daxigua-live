@@ -59,6 +59,7 @@ import cn.starlive.nativeapp.rtc.RtcEnvironment
 import cn.starlive.nativeapp.rtc.WhepPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
 
 @Composable
@@ -91,6 +92,11 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var redpacketSending by remember { mutableStateOf(false) }
     var redpacketClaiming by remember { mutableStateOf("") }
     var redpacketVersion by remember { mutableStateOf(0) }
+    var lottery by remember { mutableStateOf<JSONObject?>(null) }
+    var lotteryOpen by remember { mutableStateOf(false) }
+    var lotteryBusy by remember { mutableStateOf(false) }
+    var lotteryResult by remember { mutableStateOf("") }
+    var lotteryVersion by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -155,6 +161,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 mainHandler.post {
                     messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
                     if (redpacketOpen) redpacketVersion++
+                }
+            },
+            onLotteryMessage = { d ->
+                mainHandler.post {
+                    messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
+                    if (lotteryOpen) lotteryVersion++
                 }
             },
             onPresence = { count -> mainHandler.post { viewerCount = count } },
@@ -284,6 +296,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
+    LaunchedEffect(lotteryOpen, lotteryVersion) {
+        if (lotteryOpen) {
+            runCatching { vm.api.lotteryCurrent(roomId) }.onSuccess { lottery = it }
+        }
+    }
+
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             runCatching { listState.animateScrollToItem(messages.size - 1) }
@@ -387,6 +405,13 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = {
+                lotteryOpen = true
+                lotteryResult = ""
+                lotteryVersion++
+            }, enabled = !blocked) {
+                Text("🎉 抽奖", color = if (blocked) AppMuted else Color(0xFFFBBF24), fontSize = 12.sp)
+            }
+            TextButton(onClick = {
                 redpacketOpen = true
                 redpacketVersion++
             }, enabled = !blocked) {
@@ -479,6 +504,74 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     }
                 }
             },
+        )
+    }
+
+    if (lotteryOpen) {
+        val isOwner = room != null && me?.id == room?.ownerId
+        LotteryPanel(
+            lottery = lottery,
+            isOwner = isOwner,
+            busy = lotteryBusy,
+            result = lotteryResult,
+            onDismiss = { if (!lotteryBusy) lotteryOpen = false },
+            onCreate = { title, winnerCount, durationSec ->
+                if (!lotteryBusy) {
+                    if (title.isBlank() || winnerCount !in 1..100 || durationSec !in 10..3600) {
+                        vm.showMessage("请填写标题、中奖人数 1-100、时长 10-3600 秒")
+                    } else {
+                        lotteryBusy = true
+                        scope.launch {
+                            try {
+                                vm.api.createLottery(roomId, title, winnerCount, durationSec)
+                                vm.showMessage("抽奖已发起")
+                                lotteryVersion++
+                            } catch (e: Exception) {
+                                vm.showMessage(vm.humanError(e))
+                            } finally {
+                                lotteryBusy = false
+                            }
+                        }
+                    }
+                }
+            },
+            onJoin = { id ->
+                if (!lotteryBusy) {
+                    lotteryBusy = true
+                    scope.launch {
+                        try {
+                            vm.api.joinLottery(id)
+                            vm.showMessage("已参与抽奖")
+                            lotteryVersion++
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            lotteryBusy = false
+                        }
+                    }
+                }
+            },
+            onDraw = { id ->
+                if (!lotteryBusy) {
+                    lotteryBusy = true
+                    scope.launch {
+                        try {
+                            val result = vm.api.drawLottery(id)
+                            val arr = result.optJSONArray("winnerNames")
+                            val names = mutableListOf<String>()
+                            if (arr != null) for (i in 0 until arr.length()) names.add(arr.optString(i))
+                            lotteryResult = if (names.isEmpty()) "本轮无人中奖" else "中奖：${names.joinToString("、")}"
+                            vm.showMessage("抽奖已开奖")
+                            lotteryVersion++
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            lotteryBusy = false
+                        }
+                    }
+                }
+            },
+            onRefresh = { lotteryVersion++ },
         )
     }
 
