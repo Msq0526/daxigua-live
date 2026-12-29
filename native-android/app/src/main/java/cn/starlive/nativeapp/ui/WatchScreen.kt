@@ -3,6 +3,11 @@ package cn.starlive.nativeapp.ui
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,6 +69,40 @@ import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
 
 @Composable
+private fun GiftBanner(gift: GiftEvent?, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = gift != null,
+        enter = scaleIn(initialScale = 0.7f) + fadeIn(),
+        exit = scaleOut(targetScale = 0.8f) + fadeOut(),
+        modifier = modifier,
+    ) {
+        gift?.let { g ->
+            Surface(
+                color = Color(0xCC3B1F25),
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(giftEmoji(g.giftId), fontSize = 32.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "${g.fromName.ifBlank { "观众" }} 送出 ${g.giftName}",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text("×${g.count}", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun WatchScreen(vm: AppViewModel, roomId: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val me by vm.user.collectAsStateWithLifecycle()
@@ -87,6 +127,8 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var gifts by remember { mutableStateOf<List<Gift>>(emptyList()) }
     var giftOpen by remember { mutableStateOf(false) }
     var sendingGift by remember { mutableStateOf(false) }
+    var giftBanner by remember { mutableStateOf<GiftEvent?>(null) }
+    var giftBannerSeq by remember { mutableIntStateOf(0) }
     var redpackets by remember { mutableStateOf<List<Redpacket>>(emptyList()) }
     var redpacketOpen by remember { mutableStateOf(false) }
     var redpacketSending by remember { mutableStateOf(false) }
@@ -120,6 +162,8 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             ts = g.ts,
         )
         messages = (messages + line).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
+        giftBanner = g
+        giftBannerSeq += 1
     }
 
     BackHandler { vm.goHome() }
@@ -308,6 +352,13 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
+    LaunchedEffect(giftBannerSeq) {
+        if (giftBanner != null) {
+            delay(2500)
+            giftBanner = null
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -363,6 +414,10 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             if (loading) {
                 CircularProgressIndicator(color = BrandRed)
             }
+            GiftBanner(
+                gift = giftBanner,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+            )
             if (error.isNotBlank()) {
                 Surface(
                     color = Color(0xAA000000),

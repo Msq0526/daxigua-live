@@ -77,6 +77,7 @@ class RoomSocket(
                         GiftEvent(
                             id = o.optString("id"),
                             fromName = o.optString("fromName"),
+                            giftId = o.optString("giftId"),
                             giftName = o.optString("giftName"),
                             count = o.optInt("count", 1),
                             ts = o.optLong("ts"),

@@ -363,6 +363,7 @@ class ApiClient(private val prefs: AppPrefs) {
         GiftEvent(
             id = d.optString("id"),
             fromName = d.optString("fromName"),
+            giftId = d.optString("giftId", giftId),
             giftName = d.optString("giftName"),
             count = d.optInt("count", count),
             ts = d.optLong("ts", System.currentTimeMillis()),

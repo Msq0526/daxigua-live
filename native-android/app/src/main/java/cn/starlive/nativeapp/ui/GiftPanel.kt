@@ -131,7 +131,7 @@ fun GiftPanel(
     }
 }
 
-private fun giftEmoji(id: String): String = when (id) {
+fun giftEmoji(id: String): String = when (id) {
     "g_heart" -> "❤️"
     "g_rose" -> "🌹"
     "g_beer" -> "🍺"

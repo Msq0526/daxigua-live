@@ -70,6 +70,7 @@ data class Gift(
 data class GiftEvent(
     val id: String = "",
     val fromName: String = "",
+    val giftId: String = "",
     val giftName: String = "",
     val count: Int = 1,
     val ts: Long = 0L,
