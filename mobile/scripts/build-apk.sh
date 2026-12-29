@@ -9,6 +9,7 @@
 # the release APK and publishes it to the web /app download page.
 #
 # Environment (all optional):
+#   APP_BUILD_TARGET native（默认：Kotlin + Compose 原生客户端，正式签名）/ mobile（旧 RN 客户端，备选构建）
 #   APP_SITE_URL     站点的完整访问地址（如 https://live.example.com），构建时写进 App 的默认服务器配置
 #   APK_OUTPUT_DIR   安装包输出目录（默认 apps/web/public/downloads）
 #   TOOLCHAIN_CACHE  编译环境缓存目录（默认 <项目>/.toolchain，约 3GB，已 gitignore）
@@ -58,7 +59,7 @@ mkdir -p "$CACHE_DIR"
 # Git Bash 里给 Java / Gradle 用的路径要用 Windows 形式（E:/cache/...），MSYS 的 /e/cache 它不认
 to_native_path() { if [ "$IS_WINDOWS" = 1 ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 
-log "App 版本 $APP_VERSION → $APK_NAME"
+if [ "${APP_BUILD_TARGET:-native}" != "native" ]; then log "App 版本 $APP_VERSION → $APK_NAME"; fi
 
 # ── 1. JDK 17 ────────────────────────────────
 find_jdk() { # 已有可用 JDK 就复用（目录名带补丁版本号，不写死）
@@ -132,6 +133,129 @@ if [ ! -d "$SDK_DIR/platforms/android-37.0" ] || [ ! -d "$SDK_DIR/build-tools/37
     || "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0"
 fi
 log "Android SDK：$SDK_DIR"
+
+# ── 2b. 原生 Android（Kotlin + Compose）正式包 ──────────────────────────────
+# 一键部署默认走这里：APP_BUILD_TARGET=native。旧的 React Native 构建仍保留在
+# 本脚本后半段；原生构建不需要 npm install / expo prebuild。
+if [ "${APP_BUILD_TARGET:-native}" = "native" ]; then
+  NATIVE_DIR="$PROJECT_DIR/native-android"
+  [ -f "$NATIVE_DIR/version.properties" ] || die "找不到 $NATIVE_DIR/version.properties"
+  APP_VERSION="$(grep -m1 -E '^versionName=' "$NATIVE_DIR/version.properties" | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
+  [ -n "$APP_VERSION" ] || die "version.properties 缺少 versionName"
+  APK_NAME="dxg_v${APP_VERSION}.apk"
+
+  APP_SITE_URL="${APP_SITE_URL:-}"
+  if [ -z "$APP_SITE_URL" ] && [ -n "${APP_API_HOST:-}" ]; then
+    case "$APP_API_HOST" in
+      http://*|https://*) APP_SITE_URL="${APP_API_HOST%/}" ;;
+      *) APP_SITE_URL="http://$APP_API_HOST" ;;
+    esac
+  fi
+  APP_SITE_URL="${APP_SITE_URL%/}"
+  if [ -n "$APP_SITE_URL" ]; then
+    printf '%s' "$APP_SITE_URL" | grep -qE '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' \
+      || die "APP_SITE_URL 格式不对：「$APP_SITE_URL」应形如 https://live.example.com（不带路径）"
+  fi
+
+  # 正式签名：优先环境变量（Docker 通过 -e 传入），其次 signing/keystore.properties；
+  # 都支持本地 native-android/keystore.properties。密钥文件永远不进 Git / 镜像。
+  if [ -n "${NATIVE_RELEASE_STORE_FILE:-}${NATIVE_RELEASE_STORE_PASSWORD:-}${NATIVE_RELEASE_KEY_ALIAS:-}${NATIVE_RELEASE_KEY_PASSWORD:-}" ]; then
+    [ -n "${NATIVE_RELEASE_STORE_FILE:-}" ] && [ -n "${NATIVE_RELEASE_STORE_PASSWORD:-}" ] \
+      && [ -n "${NATIVE_RELEASE_KEY_ALIAS:-}" ] && [ -n "${NATIVE_RELEASE_KEY_PASSWORD:-}" ] \
+      || die "正式签名环境变量不完整，需要 NATIVE_RELEASE_STORE_FILE / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD"
+  else
+    SIGN_PROPS=""
+    [ -f "${NATIVE_SIGNING_PROPERTIES:-}" ] && SIGN_PROPS="$NATIVE_SIGNING_PROPERTIES"
+    if [ -z "$SIGN_PROPS" ] && [ -f "${NATIVE_SIGNING_DIR:-}/keystore.properties" ]; then
+      SIGN_PROPS="${NATIVE_SIGNING_DIR}/keystore.properties"
+    fi
+    if [ -z "$SIGN_PROPS" ] && [ -f "$PROJECT_DIR/signing/keystore.properties" ]; then
+      SIGN_PROPS="$PROJECT_DIR/signing/keystore.properties"
+    fi
+    if [ -z "$SIGN_PROPS" ] && [ -f "$NATIVE_DIR/keystore.properties" ]; then
+      SIGN_PROPS="$NATIVE_DIR/keystore.properties"
+    fi
+    [ -n "$SIGN_PROPS" ] || die "缺少正式签名：请把 keystore.properties 放到 $PROJECT_DIR/signing/，或设置 NATIVE_RELEASE_* 环境变量"
+    SIGN_STORE_FILE=""; SIGN_STORE_PASSWORD=""; SIGN_KEY_ALIAS=""; SIGN_KEY_PASSWORD=""
+    while IFS= read -r __line || [ -n "$__line" ]; do
+      __line="${__line%$'\r'}"
+      case "$__line" in ''|\#*|'!'*) continue ;; esac
+      __key="${__line%%=*}"; __val="${__line#*=}"
+      __key="$(printf '%s' "$__key" | tr -d '[:space:]')"
+      __val="$(printf '%s' "$__val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      case "$__key" in
+        storeFile) SIGN_STORE_FILE="$__val" ;;
+        storePassword) SIGN_STORE_PASSWORD="$__val" ;;
+        keyAlias) SIGN_KEY_ALIAS="$__val" ;;
+        keyPassword) SIGN_KEY_PASSWORD="$__val" ;;
+      esac
+    done < "$SIGN_PROPS"
+    [ -n "$SIGN_STORE_FILE" ] && [ -n "$SIGN_STORE_PASSWORD" ] && [ -n "$SIGN_KEY_ALIAS" ] && [ -n "$SIGN_KEY_PASSWORD" ] \
+      || die "签名文件 $SIGN_PROPS 缺少 storeFile / storePassword / keyAlias / keyPassword"
+    case "$SIGN_STORE_FILE" in
+      /*) ;;
+      [A-Za-z]:[\\/]*) ;;
+      *) SIGN_STORE_FILE="$(cd "$(dirname "$SIGN_PROPS")" && pwd)/$SIGN_STORE_FILE" ;;
+    esac
+    SIGN_STORE_FILE="$(to_native_path "$SIGN_STORE_FILE")"
+    export NATIVE_RELEASE_STORE_FILE="$SIGN_STORE_FILE"
+    export NATIVE_RELEASE_STORE_PASSWORD="$SIGN_STORE_PASSWORD"
+    export NATIVE_RELEASE_KEY_ALIAS="$SIGN_KEY_ALIAS"
+    export NATIVE_RELEASE_KEY_PASSWORD="$SIGN_KEY_PASSWORD"
+  fi
+  [ -f "$NATIVE_RELEASE_STORE_FILE" ] || die "正式签名 keystore 不存在：$NATIVE_RELEASE_STORE_FILE"
+  log "原生构建：大西瓜直播 $APP_VERSION（$NATIVE_RELEASE_KEY_ALIAS），服务地址 ${APP_SITE_URL:-<空>}"
+
+  # 国内镜像：与旧 RN 构建保持同一套开关。Gradle 发行包镜像需要临时改写 wrapper，
+  # 构建后必须还原，否则 JSON/脚本的源码哈希会被自己的改动触发下一轮构建。
+  if [ "${APK_MIRROR:-0}" = "1" ]; then
+    export GRADLE_DIST_MIRROR="${GRADLE_DIST_MIRROR:-https://mirrors.cloud.tencent.com/gradle}"
+    export GRADLE_INIT_SCRIPT="${GRADLE_INIT_SCRIPT:-$PROJECT_DIR/mobile/scripts/gradle-mirror.init.gradle}"
+  fi
+  mkdir -p "$NATIVE_DIR"
+  printf 'sdk.dir=%s\n' "$(to_native_path "$SDK_DIR")" > "$NATIVE_DIR/local.properties"
+  NATIVE_WRAPPER="$NATIVE_DIR/gradle/wrapper/gradle-wrapper.properties"
+  WRAPPER_BACKUP=""
+  if [ -n "${GRADLE_DIST_MIRROR:-}" ] && [ -f "$NATIVE_WRAPPER" ]; then
+    WRAPPER_BACKUP="$CACHE_DIR/native-gradle-wrapper.properties.bak"
+    cp "$NATIVE_WRAPPER" "$WRAPPER_BACKUP"
+    sed_i -E "s#^distributionUrl=.*services\.gradle\.org/distributions#distributionUrl=${GRADLE_DIST_MIRROR%/}#" "$NATIVE_WRAPPER"
+    log "Gradle 发行包改从镜像下载：$(grep '^distributionUrl' "$NATIVE_WRAPPER" | cut -d= -f2-)"
+    restore_native_wrapper() {
+      [ -n "$WRAPPER_BACKUP" ] && [ -f "$WRAPPER_BACKUP" ] && cp "$WRAPPER_BACKUP" "$NATIVE_WRAPPER"
+      rm -f "$WRAPPER_BACKUP"
+    }
+    trap restore_native_wrapper EXIT
+  fi
+
+  GRADLE_ARGS=(:app:assembleRelease --no-daemon)
+  [ -n "$APP_SITE_URL" ] && GRADLE_ARGS+=("-PserverUrl=$APP_SITE_URL")
+  [ -n "${GRADLE_INIT_SCRIPT:-}" ] && GRADLE_ARGS+=(--init-script "$GRADLE_INIT_SCRIPT")
+  GRADLE_LOG="$CACHE_DIR/gradle-native-last.log"
+  if (cd "$NATIVE_DIR" && bash ./gradlew "${GRADLE_ARGS[@]}" > "$GRADLE_LOG" 2>&1); then
+    tail -3 "$GRADLE_LOG"
+  else
+    sed -n '/^\* What went wrong:/,/^\* Try:/p' "$GRADLE_LOG" | head -60 >&2
+    tail -4 "$GRADLE_LOG" >&2
+    die "原生 Gradle 构建失败（完整日志：$GRADLE_LOG）"
+  fi
+
+  APK_BUILT="$NATIVE_DIR/app/build/outputs/apk/release/app-release.apk"
+  [ -f "$APK_BUILT" ] || die "原生 APK 未生成（$APK_BUILT）"
+  mkdir -p "$OUTPUT_DIR"
+  cp "$APK_BUILT" "$OUTPUT_DIR/$APK_NAME"
+  WEB_DIST_DL="$PROJECT_DIR/apps/web/dist/downloads"
+  if [ -d "$PROJECT_DIR/apps/web/dist" ] && [ "$(cd "$OUTPUT_DIR" && pwd)" != "$(cd "$WEB_DIST_DL" 2>/dev/null && pwd)" ]; then
+    mkdir -p "$WEB_DIST_DL"
+    cp "$APK_BUILT" "$WEB_DIST_DL/$APK_NAME"
+  fi
+  SIZE_MB="$(du -m "$OUTPUT_DIR/$APK_NAME" | cut -f1)"
+  echo ""
+  echo "✅ 原生 APK 已发布"
+  echo "   $OUTPUT_DIR/$APK_NAME (${SIZE_MB} MB)"
+  if [ -n "$APP_SITE_URL" ]; then echo "   App 默认服务器地址：$APP_SITE_URL"; fi
+  exit 0
+fi
 
 # ── 3. npm deps (mobile) ─────────────────────
 (cd "$MOBILE_DIR" && npm install --no-audit --no-fund | tail -1)

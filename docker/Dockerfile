@@ -170,7 +170,9 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && node -e "if (process.versions.node.split('.')[0] !== '22') { console.error('Node 版本不对：' + process.version + '（应为 22）'); process.exit(1); }" \
  && npm -v
 WORKDIR /app
+# 旧 RN 工程保留给 build-apk.sh 的移动端分支；一键部署默认走 native-android。
 COPY mobile ./mobile
+COPY native-android ./native-android
 COPY docker/apk-build.sh /usr/local/bin/dxg-apk-build
 RUN chmod 755 /usr/local/bin/dxg-apk-build
 ENTRYPOINT ["/usr/local/bin/dxg-apk-build"]

@@ -54,7 +54,11 @@ import/*
 !import/README.md
 !import/.gitkeep
 
-# App 安装包（体积大，不进 git；由 mobile/android 构建产物复制到 web/public/downloads/）
+# 正式签名密钥（本地 / 部署机；只提交 signing/README.md，密钥和密码绝不入库）
+signing/*
+!signing/README.md
+
+# App 安装包（体积大，不进 git；由 native-android 构建产物复制到 web/public/downloads/）
 apps/web/public/downloads/
 mobile/app-release-perm-preview.apk
 mobile/*.apk

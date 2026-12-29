@@ -42,7 +42,7 @@ infra/bin/*
 !infra/bin/mediamtx.yml
 !infra/bin/LICENSE
 
-# App 的本机生成物与安装包（APK 构建镜像只需要 mobile/ 的源码部分）
+# App 的本机生成物与安装包（APK 构建镜像只需要源码部分）
 mobile/android
 mobile/ios
 mobile/.expo
@@ -51,6 +51,13 @@ mobile/docs
 *.aab
 *.jks
 *.keystore
+
+# 正式签名密钥与本地构建配置（运行时由 compose 只读挂载，绝不进镜像）
+signing
+native-android/keystore.properties
+native-android/local.properties
+native-android/.gradle
+native-android/.kotlin
 
 # 文档与杂项
 docs

@@ -107,14 +107,26 @@ pnpm dev:web      # Vite 前端 (:5173, /api 代理到 :3000)
 
 ### Android App
 
+一键部署默认构建 `native-android/` 的原生客户端（Kotlin + Compose，包名 `cn.starlive.app`），需要先准备正式签名：
+
 ```bash
-# 自动准备 JDK 17 / Android SDK（缓存在 .toolchain/），生成原生工程并构建 release APK，
-# 发布到 /app 下载页（apps/web/public/downloads/dxg_v{版本}.apk）
-bash mobile/scripts/build-apk.sh                                          # Linux / macOS / Git Bash
-powershell -ExecutionPolicy Bypass -File mobile\scripts\build-apk.ps1    # Windows PowerShell
+# 把 keystore 和 keystore.properties 放到项目根目录 signing/（不提交 Git，模板见 signing/README.md）
+# 然后照旧一键部署，会自动准备 JDK 17 / Android SDK 并发布 APK 到 /app
+bash deploy.sh docker --domain live.example.com --email you@example.com
+# 裸机：bash deploy.sh --domain live.example.com --email you@example.com
 ```
 
-版本号取 `mobile/app.json` 的 `version`（当前 **1.7.0**）。1.6.0 起安装包只编 arm64（真机），x86_64 模拟器装不上。发版时改 `mobile/app.json` 的 `version` 和 `versionCode`；`/app` 下载页的版本号现在从 `/api/system/app-latest` 动态读取，自动跟服务器上实际存在的最高版本 APK 一致，不用再手工改页面里的常量。用 `app-autosync.sh` 自动出包时，源码变化后会自动递增版本号并刷新 CDN（配了 CDN 账号时）。
+只构建原生 APK：
+
+```bash
+APP_BUILD_TARGET=native APP_SITE_URL=https://live.example.com bash mobile/scripts/build-apk.sh
+```
+
+- 版本号取 `native-android/version.properties`（当前 **2.0.0** / versionCode 15），一键部署/自动同步在源码变化时自动递增。
+- `mobile/` 旧 React Native 构建保留作备选：`APP_BUILD_TARGET=mobile bash mobile/scripts/build-apk.sh`；旧包使用公开 debug 签名，不能覆盖升级原生正式签名包。
+- 原生包只编 arm64-v8a；`/app` 下载页版本号从 `/api/system/app-latest` 动态读取，自动跟服务器上最高版本 APK 一致。
+- 原生客户端当前没有旧 RN 的「App 内检查更新」，更新请从 `/app` 下载页安装；后续可再接入原生自动更新。
+- 签名密钥丢失后无法继续更新同一包名；旧 RN 使用公开 debug 签名，切到原生正式签名后旧用户需要卸载重装。
 
 ### 服务器一键部署 · Docker（推荐，换机器最省事）
 

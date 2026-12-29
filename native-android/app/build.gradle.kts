@@ -9,6 +9,13 @@ plugins {
 
 val appId = providers.gradleProperty("appId").orElse("cn.starlive.app").get()
 
+val appVersionProperties = Properties().apply {
+    val file = rootProject.file("version.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+val appVersionName = appVersionProperties.getProperty("versionName")?.trim().orEmpty().ifBlank { "2.0.0" }
+val appVersionCode = appVersionProperties.getProperty("versionCode")?.trim()?.toIntOrNull() ?: 15
+
 // 正式签名从本地 native-android/keystore.properties 或环境变量读取；
 // 密钥和密码不进入仓库。没有配置时 release 构建直接失败，绝不回退 debug 签名。
 val localSigningProperties = Properties().apply {
@@ -46,8 +53,8 @@ android {
         applicationId = appId
         minSdk = 24
         targetSdk = 37
-        versionCode = 15
-        versionName = "2.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
         val defaultServer = providers.gradleProperty("serverUrl").orElse("").get()
             .replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServer\"")

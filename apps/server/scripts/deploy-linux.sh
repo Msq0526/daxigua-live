@@ -456,8 +456,8 @@ else
 fi
 
 echo "── 6.6 App 自动同步（每 6 小时检测源码变化并重建 APK）──"
-# 逻辑：mobile/ 源码哈希变化 → 注入站点地址 → mobile/scripts/build-apk.sh（自动准备编译环境：
-#       JDK17 / Android SDK 由脚本首次运行时下载到 .toolchain，约 3GB）→ APK 发布到 /app 下载页。
+# 逻辑：native-android/ 源码哈希变化 → 用站点地址构建原生 APK（mobile/scripts/build-apk.sh 的 native 分支，
+#       JDK17 / Android SDK 首次下载到 .toolchain，约 3GB；正式签名读取 signing/）→ APK 发布到 /app 下载页。
 APP_SYNC_INTERVAL="${APP_SYNC_INTERVAL_HOURS:-6}"
 CRON_LINE="0 */${APP_SYNC_INTERVAL} * * * cd ${PROJECT_DIR} && bash apps/server/scripts/app-autosync.sh >> logs/app-autosync.log 2>&1"
 mkdir -p logs
@@ -488,6 +488,7 @@ cat <<EOF
   日志：   journalctl -u daxigua-server -f
            journalctl -u daxigua-worker -f
            journalctl -u suancaihu-sync -f
-  App：    每 ${APP_SYNC_INTERVAL} 小时检测 mobile/ 源码变化并重建 APK → ${SITE_URL}/app
+  App：    每 ${APP_SYNC_INTERVAL} 小时检测 native-android/ 源码变化并重建 APK → ${SITE_URL}/app
            手动构建：bash apps/server/scripts/app-autosync.sh
+           正式签名：把 keystore 和 keystore.properties 放入 ${PROJECT_DIR}/signing/
 EOF

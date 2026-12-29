@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
 # App 自动同步（服务器端定时任务 · 本地源码变化检测版）：
-#   定时检查【本项目 mobile/ 源码】是否有变化（不依赖 GitHub）——
+#   定时检查【本项目 native-android/ 源码】是否有变化（不依赖 GitHub）——
 #   在服务器上直接改代码 / git pull / scp 覆盖源码，都能被检测到：
-#   源码哈希变化 → 注入站点地址到 App 配置 → 构建 APK（mobile/scripts/build-apk.sh
-#   自动准备编译环境）→ 发布到 /app 下载页。
+#   源码哈希变化 → 用站点地址构建原生 APK（mobile/scripts/build-apk.sh 的 native 分支，
+#   自动准备编译环境，正式签名从 signing/ 读取）→ 发布到 /app 下载页。
 #
 # 由 deploy-linux.sh 注册为 cron 任务（默认每 6 小时）；也可手动跑：
 #   bash apps/server/scripts/app-autosync.sh
@@ -43,29 +43,34 @@ fi
 
 # ── 2. 源码哈希 ──
 # 只哈希「输入」；构建产物（apps/web/public/downloads 等）不算，否则每出一版包都会触发下一轮重编。
-# mobile/src/config.ts 里「构建期默认地址」那一行会被构建脚本改写，哈希前先归一，避免自己触发自己。
+# 原生构建通过 Gradle 属性注入站点地址，不改源码；签名密钥也不在哈希里。
 hash_inputs() { # hash_inputs 目录1 目录2 ... 文件...
   local p
   for p in "$@"; do
     if [ -d "$p" ]; then
-      find "$p" -type f -not -path "*/node_modules/*" 2>/dev/null | sort
+      find "$p" -type f -not -path "*/node_modules/*" -not -path "*/build/*" -not -path "*/.gradle/*" 2>/dev/null | sort
     elif [ -f "$p" ]; then
       printf '%s\n' "$p"
     fi
   done | while IFS= read -r f; do
     printf '%s  ' "$f"
-    if [ "$f" = "mobile/src/config.ts" ]; then
-      sed 's|^const MANUAL_HOST = .*|const MANUAL_HOST = "";|' "$f"
-    else
-      cat "$f"
-    fi
+    cat "$f"
   done | md5sum | cut -d' ' -f1
 }
 
-MOBILE_HASH="$(hash_inputs mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx)"
+native_app_hash() {
+  hash_inputs \
+    native-android/app/src native-android/app/libs \
+    native-android/app/build.gradle.kts native-android/app/proguard-rules.pro \
+    native-android/build.gradle.kts native-android/settings.gradle.kts \
+    native-android/gradle.properties native-android/gradle/wrapper/gradle-wrapper.properties \
+    native-android/gradlew native-android/gradlew.bat native-android/version.properties
+}
+
+APP_HASH="$(native_app_hash)"
 PLATFORM_HASH="$(hash_inputs apps/web/src apps/web/public apps/web/index.html apps/web/package.json apps/server/src apps/worker/src packages/shared/src pnpm-lock.yaml)"
 
-if [ -z "$MOBILE_HASH" ]; then
+if [ -z "$APP_HASH" ]; then
   log "⚠️ 源码哈希计算失败，本轮跳过"
   exit 0
 fi
@@ -87,10 +92,10 @@ fi
 echo "$PLATFORM_HASH" > "$PLATFORM_STATE"
 
 # ── 4. App 源码没变就不编 ──
-STATE="$STATE_DIR/mobile"
+STATE="$STATE_DIR/native"
 LAST_HASH=""
 [ -f "$STATE" ] && LAST_HASH="$(cat "$STATE" 2>/dev/null)"
-if [ "$MOBILE_HASH" = "$LAST_HASH" ]; then
+if [ "$APP_HASH" = "$LAST_HASH" ]; then
   log "App 源码无变化，跳过构建"
   exit 0
 fi
@@ -98,6 +103,13 @@ if [ -n "$LAST_HASH" ]; then
   log "检测到 App 源码变化 → 开始重建 APK"
 else
   log "首次运行 → 构建首批 APK"
+fi
+
+if [ ! -f "$PROJECT_DIR/signing/keystore.properties" ] \
+  && [ ! -f "$PROJECT_DIR/native-android/keystore.properties" ] \
+  && [ -z "${NATIVE_RELEASE_STORE_FILE:-}" ]; then
+  log "⚠️ 缺少正式签名：请把 keystore.properties 放进 $PROJECT_DIR/signing/，本轮跳过 APK"
+  exit 0
 fi
 
 # ── 5. 站点地址注入（构建时把站点的完整访问地址写进 App 默认配置）──
@@ -109,41 +121,48 @@ else
   log "⚠️ .env 未配置 APP_BASE_URL，App 将不带默认站点地址（用户首次打开需手动填服务器地址）"
 fi
 
+# 国内镜像开关（裸机 cron 不会自动继承 .env，读取后传给构建脚本）
+APK_MIRROR_ENV="$(grep -E '^APK_MIRROR=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' || true)"
+if [ -z "${APK_MIRROR:-}" ] && [ -n "$APK_MIRROR_ENV" ]; then export APK_MIRROR="$APK_MIRROR_ENV"; fi
+
 # ── 5b. 递增版本号（源码变了才会走到这里）──
 # APK 文件名 = dxg_v<version>.apk，服务器按「/downloads 里版本号最高」判最新版，App 内更新靠版本号比较。
 # 不递增 → 同名覆盖：已安装的 App 检查更新时认为「没新版本」，CDN 也可能继续给旧包。
 # 版本号变了 → 文件名变了，CDN 自然当新对象处理；构建完再主动刷新 / 预热一次（见下）。
 APP_VERSION_OUT=""
 APP_VERSION_BACKUP=""
-if [ -f mobile/app.json ]; then
-  APP_VERSION_BACKUP="$(cat mobile/app.json)"
+if [ -n "$LAST_HASH" ] && [ -f native-android/version.properties ]; then
+  # 首次切到原生版本时保留 version.properties 当前大版本（2.0.0）；
+  # 之后只有源码变化且旧版本确实发布过才递增。
+  APP_VERSION_BACKUP="$(cat native-android/version.properties)"
   BUMB_OUT="$(node apps/server/scripts/bump-app-version.mjs 2>&1 | tee -a "$LOG")" || true
   # 脚本最后一行是新版本号
   APP_VERSION_OUT="$(printf '%s\n' "$BUMB_OUT" | tail -1 | tr -d '\r')"
   case "$APP_VERSION_OUT" in
     [0-9]*.[0-9]*) log "递增 App 版本号 → $APP_VERSION_OUT" ;;
-    *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 app.json 构建）" ;;
+    *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 version.properties 构建）" ;;
   esac
 fi
 
 # ── 6. 构建并发布 ──
-APP_SITE_URL="$APP_SITE_URL" bash mobile/scripts/build-apk.sh 2>&1 | tail -3 | tee -a "$LOG"
+APP_BUILD_TARGET=native APP_SITE_URL="$APP_SITE_URL" bash mobile/scripts/build-apk.sh 2>&1 | tail -4 | tee -a "$LOG"
 RC=${PIPESTATUS[0]:-0}
 
 if [ "$RC" = "0" ]; then
-  # 版本号递增会改 app.json：快照要用递增后的哈希，否则下一轮又判定「源码变了」→ 再跳一版
-  echo "$(hash_inputs mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx)" > "$STATE"
+  # 版本号递增会改 version.properties：快照要用递增后的哈希，否则下一轮又判定「源码变了」→ 再跳一版
+  APP_HASH="$(native_app_hash)"
+  echo "$APP_HASH" > "$STATE"
   # 构建成功后：如果 .env 配了 CDN 账号，主动刷新 + 预热新 APK（失败不影响发布）
   if [ -n "$APP_VERSION_OUT" ] && [ -f apps/server/scripts/cdn-flush.mjs ]; then
     log "刷新 CDN 缓存：/downloads/dxg_v${APP_VERSION_OUT}.apk"
     node apps/server/scripts/cdn-flush.mjs apk "$APP_VERSION_OUT" 2>&1 | tee -a "$LOG" || \
       log "⚠️ CDN 刷新失败（可在 CDN 面板手动刷新，不影响安装包已发布）"
   fi
-  log "App 自动同步完成——/app 下载页已是最新版本 v${APP_VERSION_OUT:-$(grep -o '"version": *"[^"]*"' mobile/app.json | head -1 | sed 's/.*"\([^"]*\)"$/\1/')}"
+  log "App 自动同步完成——/app 下载页已是最新版本 v${APP_VERSION_OUT:-$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')}"
 else
   # 构建失败：把版本号改回去，避免下一轮重试又跳一版（安装包还没发布）
   if [ -n "$APP_VERSION_BACKUP" ] && [ -n "$APP_VERSION_OUT" ]; then
-    printf '%s\n' "$APP_VERSION_BACKUP" > mobile/app.json
+    printf '%s' "$APP_VERSION_BACKUP" > native-android/version.properties
     log "⚠️ 构建失败（RC=$RC），已回退版本号；下轮重试"
   else
     log "⚠️ 构建失败（RC=$RC），下轮重试；快照不更新以便重试"

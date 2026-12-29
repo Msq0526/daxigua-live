@@ -14,7 +14,7 @@
 #      容器启动时自动建库、执行没跑过的迁移、创建同步机器人账号
 #   4. 等待服务就绪并做健康检查
 #   5. 多域名：把备用域名写进后台「App 备用域名」
-#   6. 构建 Android APK 发布到 /app 下载页（--no-apk 可跳过；App 源码没变时自动跳过；失败不影响平台）
+#   6. 构建原生 Android APK 发布到 /app 下载页（签名在 signing/；--no-apk 可跳过；源码没变自动跳过；失败不影响平台）
 #
 # 国内网络：构建时下载系统软件包 / Gradle 依赖失败，会自动改用国内镜像重试一次；
 # 想固定下来就在 .env 里设 APT_MIRROR（apt 源）/ APK_MIRROR=1（构建 APK 用国内镜像）。
@@ -628,45 +628,57 @@ if [ -n "$DOMAINS" ] && [ "$(printf '%s' "$DOMAINS" | tr ',' '\n' | grep -c .)" 
 fi
 
 echo "── 5. App 安装包（APK）──────────────────────"
+if [ "$DO_APK" = "1" ] && [ ! -f "$PROJECT_DIR/signing/keystore.properties" ]; then
+  echo "   ⚠️ 跳过 APK：未找到 $PROJECT_DIR/signing/keystore.properties"
+  echo "      把正式 keystore 和 keystore.properties 放进 signing/ 后重新执行即可（密钥不会进 Git / 镜像）。"
+  DO_APK=0
+fi
 if [ "$DO_APK" = "1" ]; then
-  echo "   首次要构建 APK 构建镜像并下载 Gradle 依赖，约 10~40 分钟；App 源码没变则几秒内跳过。"
+  echo "   首次要构建原生 APK 构建镜像并下载 Gradle 依赖，约 10~40 分钟；App 源码没变则几秒内跳过。"
   echo "   （不想现在构建：按 Ctrl+C 中断后执行  bash deploy.sh docker --no-apk）"
-  # ── 版本号：App 源码变化时先递增（宿主机执行，mobile/app.json 才会真正落盘）──
-  # 容器里的 mobile/ 是构建时 COPY 进镜像的副本，在容器里改版本号不会持久化。
+  # ── 版本号：App 源码变化时先递增（宿主机执行，native-android/version.properties 才会真正落盘）──
+  # 容器里的 native-android/ 是构建时 COPY 进镜像的副本，在容器里改版本号不会持久化。
   # 不递增 → 同名文件覆盖，已安装的 App 检查更新时看不到新版本、CDN 可能继续给旧包。
-  # 用 md5 记上次的 App 源码快照（与 app-autosync.sh 同一套输入口径）；首次运行只记录、不递增。
+  # 用 md5 记上次的原生 App 源码快照（与 app-autosync.sh 同一套输入口径）；首次运行只记录、不递增。
   mkdir -p logs/app-sync-state
-  APP_HASH_FILE="logs/app-sync-state/docker-mobile"
+  APP_HASH_FILE="logs/app-sync-state/docker-native"
   app_source_hash() {
-    { for __p in mobile/src mobile/scripts mobile/app.json mobile/package.json mobile/index.ts mobile/App.tsx; do
-        if [ -d "$__p" ]; then find "$__p" -type f -not -path '*/node_modules/*' 2>/dev/null | sort
+    { for __p in \
+        native-android/app/src \
+        native-android/app/libs \
+        native-android/app/build.gradle.kts \
+        native-android/app/proguard-rules.pro \
+        native-android/build.gradle.kts \
+        native-android/settings.gradle.kts \
+        native-android/gradle.properties \
+        native-android/gradle/wrapper/gradle-wrapper.properties \
+        native-android/gradlew \
+        native-android/gradlew.bat \
+        native-android/version.properties; do
+        if [ -d "$__p" ]; then find "$__p" -type f -not -path '*/build/*' -not -path '*/.gradle/*' 2>/dev/null | sort
         elif [ -f "$__p" ]; then printf '%s\n' "$__p"; fi
       done | while IFS= read -r __f; do
         printf '%s  ' "$__f"
-        if [ "$__f" = "mobile/src/config.ts" ]; then
-          sed 's|^const MANUAL_HOST = .*|const MANUAL_HOST = "";|' "$__f"
-        else
-          cat "$__f"
-        fi
+        cat "$__f"
       done; } | md5sum | cut -d' ' -f1
   }
   bump_app_version() {
     local __ver __new __code __nc
-    __ver="$(grep -m1 -o '"version": *"[^"]*"' mobile/app.json | sed 's/.*"\([^"]*\)"$/\1/')"
+    __ver="$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
     [ -n "$__ver" ] || return 1
     __new="$(printf '%s' "$__ver" | awk -F. '{ $NF=$NF+1; printf "%s", $1; for (i=2;i<=NF;i++) printf ".%s", $i }')"
-    __code="$(grep -m1 -o '"versionCode": *[0-9]*' mobile/app.json | grep -o '[0-9]*$')"
+    __code="$(grep -m1 -E '^versionCode=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
     __nc=$(( ${__code:-0} + 1 ))
-    sed -i -E "0,/\"version\": *\"[0-9.]+\"/s//\"version\": \"${__new}\"/" mobile/app.json
-    sed -i -E "0,/\"versionCode\": *[0-9]+/s//\"versionCode\": ${__nc}/" mobile/app.json
+    sed -i -E "s/^versionName=.*/versionName=${__new}/" native-android/version.properties
+    sed -i -E "s/^versionCode=.*/versionCode=${__nc}/" native-android/version.properties
     echo "   递增 App 版本号：${__ver} -> ${__new}（versionCode ${__nc}）"
   }
   APP_HASH_BEFORE="$(app_source_hash)"
   APP_HASH_LAST="$(cat "$APP_HASH_FILE" 2>/dev/null || true)"
-  APP_JSON_BACKUP=""
+  APP_VERSION_BACKUP=""
   if [ -n "$APP_HASH_BEFORE" ] && [ -n "$APP_HASH_LAST" ] && [ "$APP_HASH_BEFORE" != "$APP_HASH_LAST" ]; then
-    APP_JSON_BACKUP="$(cat mobile/app.json 2>/dev/null || true)"
-    bump_app_version || echo "   ⚠️ 版本号递增失败（继续按当前 app.json 构建）"
+    APP_VERSION_BACKUP="$(cat native-android/version.properties 2>/dev/null || true)"
+    bump_app_version || echo "   ⚠️ 版本号递增失败（继续按当前 version.properties 构建）"
     APP_HASH_BEFORE="$(app_source_hash)"
   fi
   # apk-build 属于 profile apk：平时不随 up 启动，只在需要出包时显式运行。
@@ -698,7 +710,7 @@ if [ "$DO_APK" = "1" ]; then
   fi
   # 发布后刷新 / 预热 CDN（可选：.env 配了 CDNFLY_ACCOUNT / CDNFLY_PASSWORD 才做，失败不影响部署）
   if [ "${APK_PUBLISHED:-0}" = "1" ] && [ -n "$(env_of CDNFLY_ACCOUNT)" ]; then
-    APK_VER="$(grep -o '"version": *"[^"]*"' mobile/app.json 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/' | tr -d '\r')"
+    APK_VER="$(grep -m1 -E '^versionName=' native-android/version.properties 2>/dev/null | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
     if [ -n "$APK_VER" ]; then
       echo "   刷新 CDN（/downloads/dxg_v${APK_VER}.apk）…"
       dc exec -T app node apps/server/scripts/cdn-flush.mjs apk "$APK_VER" 2>&1 | tail -4 || \
@@ -708,9 +720,9 @@ if [ "$DO_APK" = "1" ]; then
   # 构建成功才记录这次 App 源码快照（失败的下一轮还会重试）
   if [ "${APK_PUBLISHED:-0}" = "1" ] && [ -n "${APP_HASH_BEFORE:-}" ]; then
     printf '%s\n' "$APP_HASH_BEFORE" > "$APP_HASH_FILE"
-  elif [ -n "${APP_JSON_BACKUP:-}" ]; then
+  elif [ -n "${APP_VERSION_BACKUP:-}" ]; then
     # 构建失败：把版本号改回去，避免下一轮再跳一版（新包还没发出去）
-    printf '%s\n' "$APP_JSON_BACKUP" > mobile/app.json
+    printf '%s' "$APP_VERSION_BACKUP" > native-android/version.properties
     echo "   ⚠️ APK 未生成，已回退版本号（下轮重试）"
   fi
 else

@@ -317,6 +317,8 @@ services:
       APK_OUTPUT_DIR: /out
       TOOLCHAIN_CACHE: /toolchain
       GRADLE_USER_HOME: /gradle
+      # 原生构建从挂载的 /signing/keystore.properties 读取正式签名（密钥不进镜像）
+      NATIVE_SIGNING_DIR: /signing
       CI: "1"
       TZ: ${TZ:-Asia/Shanghai}
     # Gradle 的并行度按 CPU 数走：不限制的话 20 核会把内存吃爆
@@ -325,6 +327,8 @@ services:
     volumes:
       - ${VOL_GRADLE:-gradle_cache}:/gradle
       - ${VOL_DOWNLOADS:-downloads}:/out
+      # 正式签名密钥只读挂载；signing/ 本身被 .gitignore / .dockerignore 排除
+      - ./signing:/signing:ro
     stop_grace_period: 5m
     logging: *default-logging
 
