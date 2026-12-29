@@ -11,6 +11,17 @@
 set -euo pipefail
 cd /app
 
+# 同一个下载卷只允许一个 APK 构建。`docker compose run` 会创建随机名容器，
+# 连续重试/别处同时构建可能留下多个旧容器争抢 /gradle 的 Gradle 锁；
+# 这里用 flock 原子串行化，后到的构建直接明确退出，而不是卡住。
+OUT="${APK_OUTPUT_DIR:-/out}"
+mkdir -p "$OUT"
+exec 9>"$OUT/.apk-build.lock"
+if ! flock -n 9; then
+  echo "[apk] 已有另一个 APK 构建任务在运行（同一输出卷），本次退出；请先确认并停止旧的 apk-build 容器，不要并发构建。" >&2
+  exit 1
+fi
+
 hash_inputs() {
   local p
   for p in \
@@ -60,9 +71,7 @@ clear_stale_gradle_locks
 HASH="$(hash_inputs | md5sum | cut -d' ' -f1)"
 VERSION="$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
 [ -n "$VERSION" ] || { echo "[apk] native-android/version.properties 缺少 versionName" >&2; exit 1; }
-OUT="${APK_OUTPUT_DIR:-/out}"
 APK="$OUT/dxg_v${VERSION}.apk"
-mkdir -p "$OUT"
 
 if [ -f "$APK" ] && [ "$(cat "$OUT/.apk-source-hash" 2>/dev/null || true)" = "$HASH" ]; then
   echo "[apk] App 源码无变化，$(basename "$APK") 已是最新，跳过构建"
