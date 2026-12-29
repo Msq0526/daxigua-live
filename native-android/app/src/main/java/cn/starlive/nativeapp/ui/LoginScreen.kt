@@ -17,6 +17,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -139,9 +140,13 @@ fun LoginScreen(vm: AppViewModel) {
                 Text("登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(4.dp))
+        TextButton(onClick = { vm.openRegister() }) {
+            Text("没有账号？注册新账号", color = BrandBlue, fontSize = 13.sp)
+        }
+        Spacer(Modifier.height(8.dp))
         Text(
-            text = "注册、充值、付费与私密通话等完整功能后续页面继续迁移；\n当前原生版优先保证登录、开播、观看、聊天和 Bebebus 人脸美颜。",
+            text = "充值、礼物、付费与私密通话等完整功能后续页面继续迁移；\n当前原生版优先保证登录/注册、开播、观看、聊天和 Bebebus 人脸美颜。",
             color = AppMuted,
             fontSize = 11.sp,
             lineHeight = 16.sp,

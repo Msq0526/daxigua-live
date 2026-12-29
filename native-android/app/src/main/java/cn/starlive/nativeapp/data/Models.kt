@@ -60,4 +60,27 @@ data class Danmaku(
     val ts: Long = 0L,
 )
 
+data class Balance(
+    val coins: Int = 0,
+    val totalRecharged: Int = 0,
+    val totalWithdrawn: Int = 0,
+)
+
+data class VipPackage(
+    val days: Int = 0,
+    val coins: Int = 0,
+    val permanent: Boolean = false,
+)
+
+data class VipStatus(
+    val active: Boolean = false,
+    val expiresAt: Long = 0L,
+    val priceCoins: Int = 0,
+    val durationHours: Int = 0,
+    val enabled: Boolean = false,
+    val freeTrialSeconds: Int = 0,
+    val permanent: Boolean = false,
+    val packages: List<VipPackage> = emptyList(),
+)
+
 class ApiException(val code: Int, message: String) : Exception(message)

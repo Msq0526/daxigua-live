@@ -14,7 +14,9 @@ import kotlinx.coroutines.launch
 
 sealed interface AppScreen {
     data object Login : AppScreen
+    data object Register : AppScreen
     data object Home : AppScreen
+    data object Me : AppScreen
     data class Broadcast(val roomId: String? = null) : AppScreen
     data class Watch(val roomId: String) : AppScreen
 }
@@ -102,6 +104,62 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openRegister() {
+        _screen.value = AppScreen.Register
+    }
+
+    fun goLogin() {
+        _screen.value = AppScreen.Login
+    }
+
+    fun register(
+        username: String,
+        password: String,
+        email: String,
+        emailCode: String,
+        inviteCode: String,
+        serverUrl: String,
+        onDone: () -> Unit,
+    ) {
+        val normalized = api.normalizeServerUrl(serverUrl)
+        if (normalized == null) {
+            _message.value = "服务器地址不合法（不能使用 localhost/127.0.0.1）"
+            onDone()
+            return
+        }
+        if (username.isBlank() || password.isBlank()) {
+            _message.value = "请输入用户名和密码"
+            onDone()
+            return
+        }
+        if (password.length < 6) {
+            _message.value = "密码至少 6 位"
+            onDone()
+            return
+        }
+        viewModelScope.launch {
+            try {
+                api.updateServerUrl(normalized)
+                val result = api.register(
+                    username = username.trim(),
+                    password = password,
+                    email = email.trim().ifBlank { null },
+                    emailCode = emailCode.trim().ifBlank { null },
+                    inviteCode = inviteCode.trim().ifBlank { null },
+                )
+                prefs.lastAccount = username.trim()
+                _user.value = result.user
+                _screen.value = AppScreen.Home
+                _message.value = "注册成功，已自动登录"
+                refreshRoomsInternal()
+            } catch (e: Exception) {
+                _message.value = humanError(e)
+            } finally {
+                onDone()
+            }
+        }
+    }
+
     fun logout() {
         prefs.token = null
         prefs.userJson = null
@@ -125,6 +183,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _message.value = humanError(e)
             }
         }
+    }
+
+    fun openMe() {
+        _screen.value = AppScreen.Me
     }
 
     fun openBroadcast() {

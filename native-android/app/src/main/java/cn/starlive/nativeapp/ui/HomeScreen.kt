@@ -87,6 +87,9 @@ fun HomeScreen(vm: AppViewModel) {
                     Text("开播", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
+            TextButton(onClick = { vm.openMe() }) {
+                Text("我的", color = BrandBlue)
+            }
             TextButton(onClick = { vm.logout() }) {
                 Text("退出", color = AppMuted)
             }

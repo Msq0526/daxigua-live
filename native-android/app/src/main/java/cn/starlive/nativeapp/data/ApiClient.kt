@@ -173,6 +173,45 @@ class ApiClient(private val prefs: AppPrefs) {
         AuthResult(me, token)
     }
 
+    suspend fun balance(): Balance = withContext(Dispatchers.IO) {
+        val d = request("/balance", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+        Balance(
+            coins = d.optInt("coins", 0),
+            totalRecharged = d.optInt("totalRecharged", 0),
+            totalWithdrawn = d.optInt("totalWithdrawn", 0),
+        )
+    }
+
+    suspend fun vipStatus(): VipStatus = withContext(Dispatchers.IO) {
+        val d = request("/vip/status", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+        val packages = mutableListOf<VipPackage>()
+        d.optJSONArray("packages")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val p = arr.optJSONObject(i) ?: continue
+                packages += VipPackage(
+                    days = p.optInt("days", 0),
+                    coins = p.optInt("coins", 0),
+                    permanent = p.optBoolean("permanent", false),
+                )
+            }
+        }
+        VipStatus(
+            active = d.optBoolean("active", false),
+            expiresAt = d.optLong("expiresAt", 0L),
+            priceCoins = d.optInt("priceCoins", 0),
+            durationHours = d.optInt("durationHours", 0),
+            enabled = d.optBoolean("enabled", false),
+            freeTrialSeconds = d.optInt("freeTrialSeconds", 0),
+            permanent = d.optBoolean("permanent", false),
+            packages = packages,
+        )
+    }
+
+    suspend fun purchaseVip(packageIndex: Int): JSONObject = withContext(Dispatchers.IO) {
+        request("/vip/purchase", "POST", JSONObject().put("packageIndex", packageIndex), auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
     fun whipUrlFor(room: Room): String? {
         val normalized = normalizeMediaUrl(room.whipUrl)
         if (!normalized.isNullOrBlank()) return normalized

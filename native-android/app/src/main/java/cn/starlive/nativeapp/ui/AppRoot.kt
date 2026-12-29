@@ -53,7 +53,9 @@ fun AppRoot(vm: AppViewModel) {
         } else {
             when (val current = screen) {
                 AppScreen.Login -> LoginScreen(vm)
+                AppScreen.Register -> RegisterScreen(vm)
                 AppScreen.Home -> HomeScreen(vm)
+                AppScreen.Me -> MeScreen(vm)
                 is AppScreen.Broadcast -> BroadcastScreen(vm, current.roomId)
                 is AppScreen.Watch -> WatchScreen(vm, current.roomId)
             }
