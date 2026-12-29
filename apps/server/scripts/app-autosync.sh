@@ -137,6 +137,10 @@ if [ -n "$LAST_HASH" ] && [ -f native-android/version.properties ]; then
     *) APP_VERSION_OUT=""; log "⚠️ 版本号递增失败（继续按当前 version.properties 构建）" ;;
   esac
 fi
+# 首次切到原生版本（或版本号本来就已手动改好）时不递增，但构建成功后仍应刷新当前版本的 CDN。
+if [ -z "$APP_VERSION_OUT" ] && [ -f native-android/version.properties ]; then
+  APP_VERSION_OUT="$(grep -m1 -E '^versionName=' native-android/version.properties | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
+fi
 
 # ── 6. 构建并发布 ──
 APP_BUILD_TARGET=native APP_SITE_URL="$APP_SITE_URL" bash mobile/scripts/build-apk.sh 2>&1 | tail -4 | tee -a "$LOG"
