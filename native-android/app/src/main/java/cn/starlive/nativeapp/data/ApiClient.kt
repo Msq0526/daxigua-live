@@ -197,6 +197,25 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data")?.optString("id").orEmpty()
     }
 
+    suspend fun updateProfile(name: String, email: String, avatarUrl: String?): User =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("name", name).put("email", email)
+            if (avatarUrl != null) body.put("avatarUrl", avatarUrl)
+            val root = request("/auth/profile-update", "POST", body, auth = true)
+            val user = root.optJSONObject("data")?.optJSONObject("user")?.toUser()
+                ?: throw ApiException(-1, "资料更新返回异常")
+            prefs.userJson = user.toJson().toString()
+            user
+        }
+
+    suspend fun changePassword(oldPassword: String, newPassword: String) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("oldPassword", oldPassword).put("newPassword", newPassword)
+            val root = request("/auth/password-change", "POST", body, auth = true)
+            val token = root.optJSONObject("data")?.optString("token").orEmpty()
+            if (token.isNotBlank()) prefs.token = token
+        }
+
     suspend fun publicConfig(): JSONObject = withContext(Dispatchers.IO) {
         request("/system/config", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
     }
@@ -490,6 +509,7 @@ class ApiClient(private val prefs: AppPrefs) {
             id = optString("id"),
             name = optString("name", optString("username")),
             username = optString("username"),
+            email = optString("email"),
             avatarUrl = optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
             isSuperAdmin = optBoolean("isSuperAdmin", false),
             permissions = perms,
@@ -528,6 +548,7 @@ class ApiClient(private val prefs: AppPrefs) {
         .put("id", id)
         .put("name", name)
         .put("username", username)
+        .put("email", email)
         .put("avatarUrl", avatarUrl ?: "")
         .put("isSuperAdmin", isSuperAdmin)
         .put("permissions", JSONArray(permissions))

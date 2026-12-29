@@ -162,6 +162,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateProfile(
+        name: String,
+        email: String,
+        avatarUrl: String,
+        onDone: (Boolean) -> Unit,
+    ) {
+        val n = name.trim()
+        if (n.isEmpty() || n.length > 20) {
+            _message.value = "昵称需 1-20 位字符"
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val updated = api.updateProfile(n, email.trim(), avatarUrl.trim())
+                _user.value = updated
+                _message.value = "资料已更新"
+                onDone(true)
+            } catch (e: Exception) {
+                _message.value = humanError(e)
+                onDone(false)
+            }
+        }
+    }
+
+    fun changePassword(oldPassword: String, newPassword: String, onDone: (Boolean) -> Unit) {
+        if (newPassword.length < 6) {
+            _message.value = "新密码至少 6 位"
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                api.changePassword(oldPassword, newPassword)
+                _message.value = "密码已修改，本机保持登录"
+                onDone(true)
+            } catch (e: Exception) {
+                _message.value = humanError(e)
+                onDone(false)
+            }
+        }
+    }
+
     fun logout() {
         prefs.token = null
         prefs.userJson = null

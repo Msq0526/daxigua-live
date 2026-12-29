@@ -4,6 +4,7 @@ data class User(
     val id: String = "",
     val name: String = "",
     val username: String = "",
+    val email: String = "",
     val avatarUrl: String? = null,
     val isSuperAdmin: Boolean = false,
     val permissions: List<String> = emptyList(),

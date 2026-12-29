@@ -17,12 +17,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -55,6 +58,16 @@ fun MeScreen(vm: AppViewModel) {
     var vip by remember { mutableStateOf(VipStatus()) }
     var loading by remember { mutableStateOf(true) }
     var busyIndex by remember { mutableStateOf(-1) }
+    var editOpen by remember { mutableStateOf(false) }
+    var passwordOpen by remember { mutableStateOf(false) }
+    var nameText by remember { mutableStateOf("") }
+    var emailText by remember { mutableStateOf("") }
+    var avatarText by remember { mutableStateOf("") }
+    var oldPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var savingProfile by remember { mutableStateOf(false) }
+    var savingPassword by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     BackHandler { vm.goHome() }
@@ -141,8 +154,30 @@ fun MeScreen(vm: AppViewModel) {
             }
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(onClick = {
+                nameText = user?.name.orEmpty()
+                emailText = user?.email.orEmpty()
+                avatarText = user?.avatarUrl.orEmpty()
+                editOpen = true
+            }) {
+                Text("编辑资料", color = BrandBlue, fontSize = 12.sp)
+            }
+            TextButton(onClick = {
+                oldPassword = ""
+                newPassword = ""
+                confirmPassword = ""
+                passwordOpen = true
+            }) {
+                Text("修改密码", color = BrandBlue, fontSize = 12.sp)
+            }
+        }
+
         Card(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = AppSurface),
         ) {
@@ -282,6 +317,122 @@ fun MeScreen(vm: AppViewModel) {
             Text("退出登录", color = Color(0xFFFFC9CC), fontSize = 14.sp)
         }
         Spacer(Modifier.height(30.dp))
+    }
+
+    if (editOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!savingProfile) editOpen = false },
+            title = { Text("编辑资料") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = nameText,
+                        onValueChange = { nameText = it.take(20) },
+                        label = { Text("昵称（1-20 位）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = emailText,
+                        onValueChange = { emailText = it.trim() },
+                        label = { Text("邮箱") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    OutlinedTextField(
+                        value = avatarText,
+                        onValueChange = { avatarText = it.trim() },
+                        label = { Text("头像 URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    Text(
+                        text = "头像地址可先填图片 URL；头像上传下一步补。",
+                        color = AppMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (savingProfile) return@TextButton
+                    savingProfile = true
+                    vm.updateProfile(nameText, emailText, avatarText) { ok ->
+                        savingProfile = false
+                        if (ok) editOpen = false
+                    }
+                }) {
+                    Text(if (savingProfile) "保存中…" else "保存", color = BrandBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!savingProfile) editOpen = false }) {
+                    Text("取消", color = AppMuted)
+                }
+            },
+        )
+    }
+
+    if (passwordOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!savingPassword) passwordOpen = false },
+            title = { Text("修改密码") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = oldPassword,
+                        onValueChange = { oldPassword = it },
+                        label = { Text("当前密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newPassword,
+                        onValueChange = { newPassword = it },
+                        label = { Text("新密码（至少 6 位）") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it },
+                        label = { Text("确认新密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (savingPassword) return@TextButton
+                    if (newPassword != confirmPassword) {
+                        vm.showMessage("两次输入的新密码不一致")
+                        return@TextButton
+                    }
+                    savingPassword = true
+                    vm.changePassword(oldPassword, newPassword) { ok ->
+                        savingPassword = false
+                        if (ok) {
+                            passwordOpen = false
+                            oldPassword = ""
+                            newPassword = ""
+                            confirmPassword = ""
+                        }
+                    }
+                }) {
+                    Text(if (savingPassword) "提交中…" else "确认修改", color = BrandBlue)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!savingPassword) passwordOpen = false }) {
+                    Text("取消", color = AppMuted)
+                }
+            },
+        )
     }
 }
 
