@@ -173,6 +173,32 @@ class ApiClient(private val prefs: AppPrefs) {
         AuthResult(me, token)
     }
 
+    suspend fun giftList(): List<Gift> = withContext(Dispatchers.IO) {
+        val root = request("/gift/list", "GET", null, auth = false)
+        val arr = root.optJSONArray("data") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            Gift(
+                id = o.optString("id"),
+                name = o.optString("name"),
+                price = o.optInt("price", 0),
+            )
+        }
+    }
+
+    suspend fun sendGift(roomId: String, giftId: String, count: Int): GiftEvent = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("roomId", roomId).put("giftId", giftId).put("count", count)
+        val root = request("/gift/send", "POST", body, auth = true)
+        val d = root.optJSONObject("data") ?: JSONObject()
+        GiftEvent(
+            id = d.optString("id"),
+            fromName = d.optString("fromName"),
+            giftName = d.optString("giftName"),
+            count = d.optInt("count", count),
+            ts = d.optLong("ts", System.currentTimeMillis()),
+        )
+    }
+
     suspend fun balance(): Balance = withContext(Dispatchers.IO) {
         val d = request("/balance", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
         Balance(

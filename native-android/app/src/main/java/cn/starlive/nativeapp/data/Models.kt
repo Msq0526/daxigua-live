@@ -60,6 +60,20 @@ data class Danmaku(
     val ts: Long = 0L,
 )
 
+data class Gift(
+    val id: String = "",
+    val name: String = "",
+    val price: Int = 0,
+)
+
+data class GiftEvent(
+    val id: String = "",
+    val fromName: String = "",
+    val giftName: String = "",
+    val count: Int = 1,
+    val ts: Long = 0L,
+)
+
 data class Balance(
     val coins: Int = 0,
     val totalRecharged: Int = 0,

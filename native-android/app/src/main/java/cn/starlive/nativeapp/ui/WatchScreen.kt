@@ -50,6 +50,8 @@ import androidx.media3.ui.PlayerView
 import cn.starlive.nativeapp.AppViewModel
 import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.Danmaku
+import cn.starlive.nativeapp.data.Gift
+import cn.starlive.nativeapp.data.GiftEvent
 import cn.starlive.nativeapp.data.Room
 import cn.starlive.nativeapp.data.RoomSocket
 import cn.starlive.nativeapp.rtc.RtcEnvironment
@@ -80,6 +82,9 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var liveStatus by remember { mutableStateOf("") }
     var viewerCount by remember { mutableStateOf(0) }
     var socketConnected by remember { mutableStateOf(false) }
+    var gifts by remember { mutableStateOf<List<Gift>>(emptyList()) }
+    var giftOpen by remember { mutableStateOf(false) }
+    var sendingGift by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -93,6 +98,16 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             setEnableHardwareScaler(true)
             setMirror(false)
         }
+    }
+
+    fun addGift(g: GiftEvent) {
+        val line = Danmaku(
+            id = "gift-${g.id}",
+            name = g.fromName,
+            content = "🎁 送出 ${g.giftName} ×${g.count}",
+            ts = g.ts,
+        )
+        messages = (messages + line).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
     }
 
     BackHandler { vm.goHome() }
@@ -129,6 +144,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
                 }
             },
+            onGift = { g -> mainHandler.post { addGift(g) } },
             onPresence = { count -> mainHandler.post { viewerCount = count } },
             onRoomStatus = { status -> mainHandler.post { liveStatus = status } },
             onKicked = { reason ->
@@ -246,6 +262,10 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         loading = false
     }
 
+    LaunchedEffect(Unit) {
+        runCatching { vm.api.giftList() }.onSuccess { gifts = it }
+    }
+
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             runCatching { listState.animateScrollToItem(messages.size - 1) }
@@ -337,7 +357,11 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 },
                 color = AppMuted,
                 fontSize = 11.sp,
+                modifier = Modifier.weight(1f),
             )
+            TextButton(onClick = { giftOpen = true }, enabled = !blocked) {
+                Text("🎁 礼物", color = if (blocked) AppMuted else BrandBlue, fontSize = 12.sp)
+            }
         }
 
         LazyColumn(
@@ -398,5 +422,30 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 Text("发送", color = Color.White)
             }
         }
+    }
+
+    if (giftOpen) {
+        GiftPanel(
+            gifts = gifts,
+            sending = sendingGift,
+            onDismiss = { if (!sendingGift) giftOpen = false },
+            onSend = { gift, count ->
+                if (!sendingGift) {
+                    sendingGift = true
+                    scope.launch {
+                        try {
+                            val event = vm.api.sendGift(roomId, gift.id, count)
+                            addGift(event)
+                            vm.showMessage("已送出 ${gift.name} ×$count")
+                            giftOpen = false
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            sendingGift = false
+                        }
+                    }
+                }
+            },
+        )
     }
 }

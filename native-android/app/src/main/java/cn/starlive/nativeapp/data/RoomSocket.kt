@@ -16,6 +16,7 @@ class RoomSocket(
     private val viewerUserId: String?,
     private val onConnected: () -> Unit,
     private val onDanmaku: (Danmaku) -> Unit,
+    private val onGift: (GiftEvent) -> Unit,
     private val onPresence: (viewerCount: Int) -> Unit,
     private val onRoomStatus: (String) -> Unit,
     private val onKicked: (String) -> Unit,
@@ -62,6 +63,20 @@ class RoomSocket(
                             id = o.optString("id"),
                             name = o.optString("name"),
                             content = o.optString("content"),
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("gift") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onGift(
+                        GiftEvent(
+                            id = o.optString("id"),
+                            fromName = o.optString("fromName"),
+                            giftName = o.optString("giftName"),
+                            count = o.optInt("count", 1),
                             ts = o.optLong("ts"),
                         ),
                     )
