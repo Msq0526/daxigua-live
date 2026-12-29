@@ -44,6 +44,7 @@ cd native-android
 
 - 当前使用 GitHub Release `v3.10.6` 的 AAR，位于 `app/libs/live-beauty-3.10.6.aar`。
 - 许可证是自定义 MITNC-1.0（包含 NO CLAUDE 条款），分发前请让法务确认，并在正式版本里保留 `BEBEBUS-LICENSE.txt`、`BEBEBUS-NOTICE.txt`。
-- 为控制体积，当前只打包了 Bebebus 人脸/妆效相关资源；手势、姿态、MODNet、头发分割模型被 `androidResources.ignoreAssetsPattern` 排除。
-- 当前 release APK 仍有 ONNX Runtime 约 34MB（妆效六分类解析器依赖）。后续如果确认 Bebebus 的人脸遮挡 C++ 回退可接受，可以改接源码版并裁掉 ONNX，使 APK 进一步降到约 40MB 以内。
+- 为控制体积，当前只打包了 Bebebus 人脸模型与 LUT/妆效资源；手势、姿态、MODNet、头发分割模型和 `selfie_multiclass_256x256_int8.onnx`（约 4.9MB）被 `androidResources.ignoreAssetsPattern` 排除。
+- `libonnxruntime.so` / `libonnxruntime4j_jni.so` 通过 `packaging.jniLibs.excludes` 排除，ONNX 遥测 Provider 也用 manifest `tools:node="remove"` 移除。Bebebus 的 multiclass worker 在加载模型/初始化 ONNX 失败时会自动把 `multiclassHealthy` 设为 false，妆效改走 C++ 回退。
+- 当前 release APK 约 33.5MB（此前含 ONNX 原生运行时约 74.8MB）。实测人脸美颜/口红仍生效、推流约 30fps；没有六分类遮挡解析后，唇齿/眼镜边缘的遮挡保护会弱于完整版，后续可再评估自研遮挡或源码裁剪。
 - Bebebus 的 AAR 版本与上游源码 tag 不同：源码 tag 到 3.10.11，GitHub Release 最新 AAR 是 3.10.6。

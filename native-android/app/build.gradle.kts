@@ -59,12 +59,18 @@ android {
             "!modnet_mobilenetv2_int8.onnx",
             "!hair_segmenter.tflite",
             "!selfie_segmenter.tflite",
+            "!selfie_multiclass_256x256_int8.onnx",
         ).joinToString(":")
     }
 
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            // 首版不启用头发/背景/遮挡解析器，不打包 ONNX 原生运行时。
+            // Bebebus 的 multiclass worker 会在推理失败时自动降级，妆效仍有 C++ 回退。
+            excludes += "**/libonnxruntime*.so"
         }
     }
 }
