@@ -47,7 +47,7 @@ cd native-android
 
 `serverUrl` 会写入 BuildConfig，作为首次启动的默认服务器地址；需要切换时，长按登录页的西瓜图标显示/隐藏服务地址。
 
-正式签名不再使用 debug key。一键部署（Docker / 裸机）从项目根目录 `signing/keystore.properties` 读取（模板见 [signing/README.md](../signing/README.md)）；直接运行 Gradle 时也可以使用 `native-android/keystore.properties`（已忽略，不提交）或环境变量，提供以下四项；缺少时 `assembleRelease` 会直接失败：
+正式签名不再使用 debug key。一键部署（Docker / 裸机）第一次构建会通过 `mobile/scripts/build-apk.sh` 自动在项目根目录 `signing/` 生成并持久化签名（模板见 [signing/README.md](../signing/README.md)）；已有签名时把自己的 `signing/keystore.properties` 放进去即可复用。直接运行 Gradle 时也可以使用 `native-android/keystore.properties`（已忽略，不提交）或环境变量，提供以下四项；缺少时 `assembleRelease` 会直接失败：
 
 ```properties
 storeFile=E:/path/to/dxg-release.jks

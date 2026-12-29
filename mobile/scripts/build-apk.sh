@@ -165,7 +165,10 @@ if [ "${APP_BUILD_TARGET:-native}" = "native" ]; then
       || die "正式签名环境变量不完整，需要 NATIVE_RELEASE_STORE_FILE / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD"
   else
     SIGN_PROPS=""
-    [ -f "${NATIVE_SIGNING_PROPERTIES:-}" ] && SIGN_PROPS="$NATIVE_SIGNING_PROPERTIES"
+    if [ -n "${NATIVE_SIGNING_PROPERTIES:-}" ]; then
+      [ -f "$NATIVE_SIGNING_PROPERTIES" ] || die "NATIVE_SIGNING_PROPERTIES 指定的文件不存在：$NATIVE_SIGNING_PROPERTIES"
+      SIGN_PROPS="$NATIVE_SIGNING_PROPERTIES"
+    fi
     if [ -z "$SIGN_PROPS" ] && [ -f "${NATIVE_SIGNING_DIR:-}/keystore.properties" ]; then
       SIGN_PROPS="${NATIVE_SIGNING_DIR}/keystore.properties"
     fi
@@ -175,7 +178,31 @@ if [ "${APP_BUILD_TARGET:-native}" = "native" ]; then
     if [ -z "$SIGN_PROPS" ] && [ -f "$NATIVE_DIR/keystore.properties" ]; then
       SIGN_PROPS="$NATIVE_DIR/keystore.properties"
     fi
-    [ -n "$SIGN_PROPS" ] || die "缺少正式签名：请把 keystore.properties 放到 $PROJECT_DIR/signing/，或设置 NATIVE_RELEASE_* 环境变量"
+    if [ -z "$SIGN_PROPS" ]; then
+      # 新部署开箱即用：没有签名时在持久化目录生成一把并复用；也支持用户自带签名（迁移/多机共用）。
+      SIGN_DIR="${NATIVE_SIGNING_DIR:-$PROJECT_DIR/signing}"
+      mkdir -p "$SIGN_DIR" || die "无法创建正式签名目录：$SIGN_DIR"
+      SIGN_PROPS="$SIGN_DIR/keystore.properties"
+      if [ -f "$SIGN_DIR/dxg-release.jks" ]; then
+        die "发现 $SIGN_DIR/dxg-release.jks 但缺少 $SIGN_PROPS；请恢复签名配置或移除该密钥后重试"
+      fi
+      [ -x "$JDK_DIR/bin/keytool" ] || die "找不到 keytool：$JDK_DIR/bin/keytool，无法自动生成正式签名"
+      SIGN_GEN_PASSWORD="$(openssl rand -hex 24 2>/dev/null || od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+      [ -n "$SIGN_GEN_PASSWORD" ] || die "无法生成签名密码"
+      "$JDK_DIR/bin/keytool" -genkeypair -keystore "$SIGN_DIR/dxg-release.jks" -storetype PKCS12 \
+        -storepass "$SIGN_GEN_PASSWORD" -keypass "$SIGN_GEN_PASSWORD" -alias dxg-release \
+        -keyalg RSA -keysize 4096 -validity 10000 \
+        -dname "CN=Daxigua Live, OU=Mobile, O=Daxigua, L=Shanghai, ST=Shanghai, C=CN" -noprompt >/dev/null 2>&1 \
+        || die "自动生成正式签名失败（$SIGN_DIR/dxg-release.jks）"
+      chmod 600 "$SIGN_DIR/dxg-release.jks" 2>/dev/null || true
+      (
+        umask 077
+        printf 'storeFile=dxg-release.jks\nstorePassword=%s\nkeyAlias=dxg-release\nkeyPassword=%s\n' \
+          "$SIGN_GEN_PASSWORD" "$SIGN_GEN_PASSWORD" > "$SIGN_PROPS"
+      )
+      chmod 600 "$SIGN_PROPS" 2>/dev/null || true
+      log "未检测到正式签名，已自动生成：$SIGN_DIR（请立即备份；丢失后无法再更新同一包名的 App）"
+    fi
     SIGN_STORE_FILE=""; SIGN_STORE_PASSWORD=""; SIGN_KEY_ALIAS=""; SIGN_KEY_PASSWORD=""
     while IFS= read -r __line || [ -n "$__line" ]; do
       __line="${__line%$'\r'}"

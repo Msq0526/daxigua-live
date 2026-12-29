@@ -3,7 +3,7 @@
 #   用镜像里自带的 native-android/ 源码构建正式签名的 release APK，输出到 /out
 #   （= 平台的 /app 下载页数据卷）。
 #
-# 签名密钥由 compose 只读挂载到 /signing，不 COPY 进镜像。
+# 签名密钥由 compose 可写挂载到 /signing，不 COPY 进镜像；首次没有密钥时构建脚本会自动生成。
 #
 # 幂等：App 源码没有变化、且安装包已经在了，就直接退出（几秒）；
 # 所以每次 `docker compose up -d --build` 之后都可以放心跑一遍：
@@ -70,8 +70,7 @@ if [ -f "$APK" ] && [ "$(cat "$OUT/.apk-source-hash" 2>/dev/null || true)" = "$H
 fi
 
 if [ ! -f /signing/keystore.properties ]; then
-  echo "[apk] 缺少 /signing/keystore.properties：请把正式签名配置和 keystore 放入宿主机的 signing/ 目录" >&2
-  exit 1
+  echo "[apk] 尚无正式签名，构建脚本会在 /signing 自动生成并复用（请随后备份宿主机 signing/）"
 fi
 
 echo "[apk] 开始构建原生 dxg_v${VERSION}.apk（首次要下载 Gradle 依赖，约 10~30 分钟）…"

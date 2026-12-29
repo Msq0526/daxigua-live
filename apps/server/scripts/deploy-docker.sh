@@ -629,9 +629,7 @@ fi
 
 echo "── 5. App 安装包（APK）──────────────────────"
 if [ "$DO_APK" = "1" ] && [ ! -f "$PROJECT_DIR/signing/keystore.properties" ]; then
-  echo "   ⚠️ 跳过 APK：未找到 $PROJECT_DIR/signing/keystore.properties"
-  echo "      把正式 keystore 和 keystore.properties 放进 signing/ 后重新执行即可（密钥不会进 Git / 镜像）。"
-  DO_APK=0
+  echo "   未检测到已有正式签名；首次构建会在 signing/ 自动生成并持续复用，无需手工上传。"
 fi
 if [ "$DO_APK" = "1" ]; then
   echo "   首次要构建原生 APK 构建镜像并下载 Gradle 依赖，约 10~40 分钟；App 源码没变则几秒内跳过。"

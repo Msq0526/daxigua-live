@@ -490,5 +490,5 @@ cat <<EOF
            journalctl -u suancaihu-sync -f
   App：    每 ${APP_SYNC_INTERVAL} 小时检测 native-android/ 源码变化并重建 APK → ${SITE_URL}/app
            手动构建：bash apps/server/scripts/app-autosync.sh
-           正式签名：把 keystore 和 keystore.properties 放入 ${PROJECT_DIR}/signing/
+           正式签名：首次自动生成到 ${PROJECT_DIR}/signing/，请备份；也可自带签名
 EOF

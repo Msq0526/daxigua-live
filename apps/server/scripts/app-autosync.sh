@@ -105,13 +105,7 @@ else
   log "首次运行 → 构建首批 APK"
 fi
 
-if [ ! -f "$PROJECT_DIR/signing/keystore.properties" ] \
-  && [ ! -f "$PROJECT_DIR/native-android/keystore.properties" ] \
-  && [ -z "${NATIVE_RELEASE_STORE_FILE:-}" ]; then
-  log "⚠️ 缺少正式签名：请把 keystore.properties 放进 $PROJECT_DIR/signing/，本轮跳过 APK"
-  exit 0
-fi
-
+# 正式签名会在首次构建时由 build-apk.sh 自动生成到 signing/；无需手工上传。
 # ── 5. 站点地址注入（构建时把站点的完整访问地址写进 App 默认配置）──
 # 取 .env 的 APP_BASE_URL（https://域名，不带末尾斜杠）；没配就保持源码默认值。
 APP_SITE_URL="$(grep -E '^APP_BASE_URL=' .env 2>/dev/null | head -1 | cut -d= -f2- | sed 's#/*$##' | tr -d '\r')"

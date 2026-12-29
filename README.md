@@ -107,13 +107,13 @@ pnpm dev:web      # Vite 前端 (:5173, /api 代理到 :3000)
 
 ### Android App
 
-一键部署默认构建 `native-android/` 的原生客户端（Kotlin + Compose，包名 `cn.starlive.app`），需要先准备正式签名：
+一键部署默认构建 `native-android/` 的原生客户端（Kotlin + Compose，包名 `cn.starlive.app`）。**第一次构建会自动生成并持久化正式签名密钥**，不需要手工上传；也可以提前把自己的 keystore 放进 `signing/` 使用：
 
 ```bash
-# 把 keystore 和 keystore.properties 放到项目根目录 signing/（不提交 Git，模板见 signing/README.md）
-# 然后照旧一键部署，会自动准备 JDK 17 / Android SDK 并发布 APK 到 /app
+# 直接一键部署，会自动生成 signing/ 签名、准备 JDK 17 / Android SDK 并发布 APK 到 /app
 bash deploy.sh docker --domain live.example.com --email you@example.com
 # 裸机：bash deploy.sh --domain live.example.com --email you@example.com
+# 自带签名（迁移 / 多机共用）：把 keystore 和 keystore.properties 放到项目根目录 signing/（模板见 signing/README.md）
 ```
 
 只构建原生 APK：
