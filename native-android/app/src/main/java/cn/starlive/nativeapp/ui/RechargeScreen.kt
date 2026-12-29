@@ -65,6 +65,7 @@ import cn.starlive.nativeapp.data.CreatedPayment
 import cn.starlive.nativeapp.data.ManualPayment
 import cn.starlive.nativeapp.data.PaymentOrder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -79,7 +80,8 @@ fun RechargeScreen(vm: AppViewModel) {
     var config by remember { mutableStateOf(JSONObject()) }
     var balance by remember { mutableStateOf(Balance()) }
     var orders by remember { mutableStateOf<List<PaymentOrder>>(emptyList()) }
-    var selectedCoins by remember { mutableIntStateOf(1000) }
+    var selectedCoins by remember { mutableIntStateOf(0) }
+    var customCoins by remember { mutableStateOf("") }
     var creating by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf<ManualPayment?>(null) }
     var gatewayOrder by remember { mutableStateOf<CreatedPayment?>(null) }
@@ -92,6 +94,19 @@ fun RechargeScreen(vm: AppViewModel) {
 
     val rate = config.optInt("coinRatio", 100).takeIf { it > 0 } ?: 100
     val currencyName = config.optString("currencyName", "星币").ifBlank { "星币" }
+    val minCoins = config.optInt("minRechargeCoins", 1).coerceAtLeast(1)
+    val presets = buildList {
+        config.optJSONArray("rechargePresets")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val n = arr.optInt(i, 0)
+                if (n > 0 && n !in this) add(n)
+            }
+        }
+        if (isEmpty()) {
+            add(minCoins)
+            for (n in listOf(50, 100, 1000)) if (n !in this) add(n)
+        }
+    }
 
     BackHandler { vm.openMe() }
 
@@ -99,11 +114,18 @@ fun RechargeScreen(vm: AppViewModel) {
         loading = true
         try {
             providers = vm.api.paymentProviders()
-            config = vm.api.publicConfig()
+            val cfg = vm.api.publicConfig()
+            config = cfg
             balance = vm.api.balance()
             orders = vm.api.paymentOrders()
-            if (provider.isBlank()) {
-                provider = if (providers.contains("manual")) "manual" else providers.firstOrNull().orEmpty()
+            if (selectedCoins <= 0) {
+                selectedCoins = cfg.optInt("minRechargeCoins", 1).coerceAtLeast(1)
+                customCoins = ""
+            }
+            val preferred = listOf("epay", "localpay", "alipay", "wechat", "stripe", "mock")
+                .firstOrNull { providers.contains(it) }
+            if (provider.isBlank() || provider !in providers) {
+                provider = preferred ?: providers.firstOrNull().orEmpty()
             }
         } catch (e: Exception) {
             vm.showMessage(vm.humanError(e))
@@ -113,6 +135,27 @@ fun RechargeScreen(vm: AppViewModel) {
     }
 
     LaunchedEffect(Unit) { loadData() }
+
+    // 网关/本地易支付订单：5 秒自动查单，服务端回调或查单成功都会实时到账。
+    LaunchedEffect(gatewayOrder?.orderId) {
+        val order = gatewayOrder ?: return@LaunchedEffect
+        while (true) {
+            delay(5000)
+            try {
+                val r = vm.api.syncPayment(order.orderId)
+                if (r.optString("status") == "paid") {
+                    vm.showMessage("充值成功，已到账 ${r.optInt("coins")} $currencyName")
+                    balance = vm.api.balance()
+                    orders = vm.api.paymentOrders()
+                    gatewayOrder = null
+                    gatewayQr = null
+                    break
+                }
+            } catch (_: Exception) {
+                // 支付期间网络抖动不打断，下一轮继续查
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -156,10 +199,13 @@ fun RechargeScreen(vm: AppViewModel) {
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            listOf(100, 500, 1000, 2000, 5000).forEach { c ->
+            presets.forEach { c ->
                 FilterChip(
                     selected = selectedCoins == c,
-                    onClick = { selectedCoins = c },
+                    onClick = {
+                        selectedCoins = c
+                        customCoins = ""
+                    },
                     label = { Text("$c", fontSize = 11.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = BrandRed,
@@ -168,12 +214,31 @@ fun RechargeScreen(vm: AppViewModel) {
                 )
             }
         }
+        OutlinedTextField(
+            value = customCoins,
+            onValueChange = { v ->
+                val digits = v.filter { it.isDigit() }.take(8)
+                customCoins = digits
+                selectedCoins = digits.toIntOrNull() ?: 0
+            },
+            label = { Text("自定义数量（最低 $minCoins $currencyName）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        )
         Text(
             text = "应付 ¥${"%.2f".format(selectedCoins.toDouble() / rate)} · 到账 $selectedCoins $currencyName",
-            color = Color(0xFFFBBF24),
+            color = if (selectedCoins < minCoins) Color(0xFFFF6B6B) else Color(0xFFFBBF24),
             fontSize = 12.sp,
             modifier = Modifier.padding(top = 2.dp),
         )
+        if (selectedCoins < minCoins) {
+            Text(
+                text = "最低充值 $minCoins $currencyName（等于一天 VIP 价格）",
+                color = Color(0xFFFFC9CC),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
 
         Text("支付方式", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
         if (providers.isEmpty()) {
@@ -214,6 +279,10 @@ fun RechargeScreen(vm: AppViewModel) {
         Button(
             onClick = {
                 if (creating || provider.isBlank() || providers.isEmpty()) return@Button
+                if (selectedCoins < minCoins) {
+                    vm.showMessage("最低充值 $minCoins $currencyName")
+                    return@Button
+                }
                 creating = true
                 manual = null
                 gatewayOrder = null

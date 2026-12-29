@@ -6,6 +6,7 @@ import { ErrorCode, Keys } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { acquireLock } from "../common/lock";
 import { BizException } from "../common/errors";
+import { rechargePolicy } from "../common/recharge-policy";
 import { q, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import {
@@ -94,6 +95,13 @@ export class WalletService {
       throw new BizException(ErrorCode.INVALID_AMOUNT, `单笔最多充值 ${MAX_ORDER_COINS} 币`);
     }
     const cfg = await this.system.getConfig();
+    const { minRechargeCoins } = rechargePolicy(cfg);
+    if (coinCount < minRechargeCoins) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        `最低充值 ${minRechargeCoins} ${cfg.currency_name ?? "星币"}`,
+      );
+    }
     const rate = Number(cfg.gift_coin_ratio ?? 100) || 100; // 1 元 = rate 币
     const amount = Math.round((coinCount / rate) * 100) / 100; // 元
     if (amount < 0.01) throw new BizException(ErrorCode.INVALID_AMOUNT, "充值金额过小");

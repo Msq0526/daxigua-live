@@ -15,7 +15,7 @@ import { config } from "../config/config";
 
 export const HLS_SHARED_TOKEN_BUCKET_S = 60;
 /** 分片（非播放列表）响应在浏览器 / CDN 的共享缓存时间（秒） */
-export const HLS_SEGMENT_CACHE_SECONDS = 30;
+export const HLS_SEGMENT_CACHE_SECONDS = 60;
 
 function sign(streamPath: string, sb: number): string {
   return createHmac("sha256", config.jwtSecret)

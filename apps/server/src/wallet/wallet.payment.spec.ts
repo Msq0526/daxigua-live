@@ -158,7 +158,11 @@ vi.mock("../payment/payment.service", () => ({
 vi.mock("../system/system.service", () => ({
   SystemService: class {
     getConfig() {
-      return Promise.resolve({ gift_coin_ratio: gateways.ratio, currency_name: "星币" });
+      return Promise.resolve({
+        gift_coin_ratio: gateways.ratio,
+        currency_name: "星币",
+        vip_packages: '[{"days":1,"coins":1}]',
+      });
     }
   },
 }));
@@ -405,6 +409,22 @@ describe("createOrder：下单", () => {
     gateways.ratio = "1000"; // 1 元 = 1000 币：4 币 = 0.004 元
     await expect(svc.createOrder("u_1", 4, "manual")).rejects.toMatchObject({ message: "充值金额过小" });
     await expect(svc.createOrder("u_1", 10, "manual")).resolves.toMatchObject({ amount: 0.01 });
+  });
+
+  it("低于一天 VIP 价格 → 拒绝，且不会写订单", async () => {
+    gateways.ratio = "1";
+    const svcMin = newService();
+    const system = svcMin["system"] as unknown as { getConfig: () => Promise<Record<string, string>> };
+    system.getConfig = () => Promise.resolve({
+      gift_coin_ratio: "1",
+      currency_name: "星币",
+      vip_packages: '[{"days":1,"coins":9}]',
+    });
+    await expect(svcMin.createOrder("u_1", 8, "epay")).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+      message: "最低充值 9 星币",
+    });
+    expect(createPaymentOrder).not.toHaveBeenCalled();
   });
 });
 

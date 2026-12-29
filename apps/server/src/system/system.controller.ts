@@ -3,6 +3,7 @@ import { createHash } from "crypto";
 import { readFileSync, existsSync, statSync } from "fs";
 import path from "path";
 import { parseBackupDomains } from "../common/config-store";
+import { rechargePolicy } from "../common/recharge-policy";
 import { AuthGuard } from "../common/guards";
 import { WEB_DOWNLOADS_DIR } from "../common/web-dist";
 import { config } from "../config/config";
@@ -77,6 +78,7 @@ export class SystemController {
   @Get("config")
   async getPublicConfig() {
     const cfg = await this.system.getConfig();
+    const { minRechargeCoins, rechargePresets } = rechargePolicy(cfg);
     return {
       currencyName: cfg.currency_name ?? "星币",
       currencySymbol: cfg.currency_symbol ?? "SC",
@@ -93,6 +95,8 @@ export class SystemController {
       vipPriceCoins: Number(cfg.vip_price_coins ?? 500) || 500,
       vipDurationHours: Number(cfg.vip_duration_hours ?? 24) || 24,
       vipPackages: parsePackages(cfg.vip_packages, Number(cfg.vip_duration_hours ?? 24) || 24, Number(cfg.vip_price_coins ?? 500) || 500),
+      minRechargeCoins,
+      rechargePresets,
       freeTrialSeconds:
         cfg.free_trial_seconds === undefined ? 180 : Number(cfg.free_trial_seconds) || 0,
       paidRoomEnabled: (cfg.paid_room_enabled ?? "true") !== "false",

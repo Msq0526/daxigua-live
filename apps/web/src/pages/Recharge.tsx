@@ -3,8 +3,6 @@ import { useSearchParams } from "react-router-dom";
 import { get, post, postForm } from "../lib/api";
 import Modal from "../components/Modal";
 
-const PACKAGES = [100, 500, 1000, 5000, 10000];
-const QUICK_ADDS = [1, 5, 10, 50, 100];
 /** 币种单位（西瓜币 XG，1 元 = 1 币，具体倍率以系统配置为准） */
 const CURRENCY_UNIT = "XG";
 
@@ -85,7 +83,9 @@ const fmtTime = (ms: number) =>
 
 export default function Recharge() {
   const [balance, setBalance] = useState<Balance | null>(null);
-  const [coins, setCoins] = useState(500);
+  const [coins, setCoins] = useState(0);
+  const [minCoins, setMinCoins] = useState(1);
+  const [presets, setPresets] = useState<number[]>([1, 50, 100, 1000]);
   const [rate, setRate] = useState(100);
   const [currencyName, setCurrencyName] = useState("西瓜币");
   const [provider, setProvider] = useState("");
@@ -124,20 +124,37 @@ export default function Recharge() {
   useEffect(() => {
     loadBalance();
     loadOrders();
-    get<{ coinRatio: number; currencyName: string }>("/system/config")
+    get<{
+      coinRatio: number;
+      currencyName: string;
+      minRechargeCoins?: number;
+      rechargePresets?: number[];
+    }>("/system/config")
       .then((c) => {
         if (c?.coinRatio) setRate(c.coinRatio);
         if (c?.currencyName) setCurrencyName(c.currencyName);
+        const min = Number(c?.minRechargeCoins ?? 0);
+        if (Number.isFinite(min) && min > 0) {
+          setMinCoins(min);
+          setCoins((cur) => (cur > 0 ? Math.max(cur, min) : min));
+        }
+        if (Array.isArray(c?.rechargePresets) && c.rechargePresets.length > 0) {
+          setPresets(c.rechargePresets.filter((n) => Number.isFinite(n) && n > 0));
+        }
       })
       .catch(() => undefined);
     get<{ providers: string[] }>("/payment/providers")
       .then((r) => {
         setProviders(r.providers);
-        // 默认优先"收款码转账"，其余渠道按后端返回顺序
+        // 自动到账渠道优先（易支付/本地支付接口），收款码人工核对放最后
+        const preferred = ["epay", "localpay", "alipay", "wechat", "stripe", "mock"];
         setProvider((cur) =>
           r.providers.includes(cur)
             ? cur
-            : (r.providers.includes("manual") ? "manual" : (r.providers[0] ?? "")),
+            : (preferred.find((p) => r.providers.includes(p)) ??
+              r.providers.find((p) => p !== "manual") ??
+              r.providers[0] ??
+              ""),
         );
       })
       .catch(() => undefined);
@@ -207,14 +224,14 @@ export default function Recharge() {
       .catch(() => setQrDataUrl(""));
   }, [payResult, manual]);
 
-  // 微信扫码订单：10 秒轮询自动对账（服务端 /payment/order-sync 自带查单+入账）
+  // 网关订单（易支付/本地支付/扫码/表单）：5 秒静默查单；回调到账和主动查单任一成功即入账
   useEffect(() => {
-    if (manual || !gatewayOrder || payResult?.type !== "qrcode") return;
+    if (manual || !gatewayOrder) return;
     const timer = setInterval(() => {
       void syncOrder(gatewayOrder.orderId, { silent: true });
-    }, 10000);
+    }, 5000);
     return () => clearInterval(timer);
-  }, [manual, gatewayOrder, payResult, syncOrder]);
+  }, [manual, gatewayOrder, syncOrder]);
 
   /** 表单类网关（易支付/支付宝）：注入 HTML 后程序化提交跳转 */
   const submitGatewayForm = useCallback(() => {
@@ -235,6 +252,10 @@ export default function Recharge() {
   const onCreate = async () => {
     setError("");
     setMsg(null);
+    if (!Number.isInteger(coins) || coins < minCoins) {
+      setError(`最低充值 ${minCoins} ${currencyName}`);
+      return;
+    }
     setPayResult(null);
     setGatewayOrder(null);
     setManual(null);
@@ -367,8 +388,8 @@ export default function Recharge() {
 
           <div className="field">
             <label>选择金额</label>
-            <div className="grid" style={{ gridTemplateColumns: "repeat(5, 1fr)", gap: 8 }}>
-              {PACKAGES.map((p) => (
+            <div className="grid" style={{ gridTemplateColumns: `repeat(${Math.min(presets.length, 5)}, 1fr)`, gap: 8 }}>
+              {presets.map((p) => (
                 <button
                   key={p}
                   type="button"
@@ -381,30 +402,18 @@ export default function Recharge() {
                 </button>
               ))}
             </div>
-            {/* 快捷加币：+1/+5/+10/+50/+100（coinRatio=1 时即元数） */}
-            <div className="quick-adds">
-              <span className="small muted" style={{ alignSelf: "center" }}>
-                快捷加币
-              </span>
-              {QUICK_ADDS.map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className="chip"
-                  onClick={() => setCoins((c) => (Number.isFinite(c) ? c : 0) + n)}
-                >
-                  +{n}
-                </button>
-              ))}
-            </div>
             <input
               className="input"
               style={{ marginTop: 10 }}
               type="number"
+              min={minCoins}
               placeholder="自定义数量"
               value={coins}
               onChange={(e) => setCoins(Number(e.target.value))}
             />
+            <div className="small muted" style={{ marginTop: 6 }}>
+              最低充值 {minCoins} {currencyName}（等于 1 天 VIP 价格，后台改 VIP 价格会自动调整）
+            </div>
             <div className="small muted" style={{ marginTop: 6 }}>
               按 1 元 = {rate} {currencyName} 结算，本次应付 ¥{(coins / rate).toFixed(2)}
             </div>
