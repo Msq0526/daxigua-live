@@ -15,11 +15,11 @@ interface Msg {
 /** 渠道选择卡文案（与品牌：大西瓜直播 / 西瓜币） */
 const PROVIDER_META: Record<string, { icon: string; label: string; desc: string }> = {
   epay: { icon: "💳", label: "易支付", desc: "快捷支付，秒到账" },
-  localpay: { icon: "💳", label: "易支付（本地接口）", desc: "本机回调接口，安全稳定" },
+  localpay: { icon: "💳", label: "易支付", desc: "快捷支付，自动到账" },
   alipay: { icon: "🅰️", label: "支付宝", desc: "官方扫码 / 跳转支付" },
   wechat: { icon: "🟢", label: "微信支付", desc: "官方扫码支付" },
   manual: { icon: "🧾", label: "收款码", desc: "手动转账备注，人工确认" },
-  mock: { icon: "🧪", label: "沙箱支付", desc: "联调用，支付即时到账" },
+  mock: { icon: "🧪", label: "在线支付", desc: "快捷支付，自动到账" },
   stripe: { icon: "🌍", label: "Stripe", desc: "国际信用卡支付" },
 };
 
@@ -29,7 +29,7 @@ const GATEWAY_NAMES: Record<string, string> = {
   localpay: "易支付收银台",
   alipay: "支付宝收银台",
   stripe: "Stripe 收银台",
-  mock: "沙箱收银台",
+  mock: "在线支付",
 };
 
 const STATUS_TEXT: Record<string, string> = {
@@ -85,6 +85,7 @@ export default function Recharge() {
   const [balance, setBalance] = useState<Balance | null>(null);
   const [coins, setCoins] = useState(0);
   const [minCoins, setMinCoins] = useState(1);
+  const [vipOneDay, setVipOneDay] = useState(0);
   const [presets, setPresets] = useState<number[]>([1, 50, 100, 1000]);
   const [rate, setRate] = useState(100);
   const [currencyName, setCurrencyName] = useState("西瓜币");
@@ -128,19 +129,22 @@ export default function Recharge() {
       coinRatio: number;
       currencyName: string;
       minRechargeCoins?: number;
+      vipOneDayCoins?: number;
       rechargePresets?: number[];
     }>("/system/config")
       .then((c) => {
         if (c?.coinRatio) setRate(c.coinRatio);
         if (c?.currencyName) setCurrencyName(c.currencyName);
         const min = Number(c?.minRechargeCoins ?? 0);
+        const vip = Number(c?.vipOneDayCoins ?? 0);
         if (Number.isFinite(min) && min > 0) {
           setMinCoins(min);
-          setCoins((cur) => (cur > 0 ? Math.max(cur, min) : min));
+          setCoins((cur) => (cur > 0 && cur >= min ? cur : (vip > 0 ? vip : min)));
         }
         if (Array.isArray(c?.rechargePresets) && c.rechargePresets.length > 0) {
           setPresets(c.rechargePresets.filter((n) => Number.isFinite(n) && n > 0));
         }
+        if (Number.isFinite(vip) && vip > 0) setVipOneDay(vip);
       })
       .catch(() => undefined);
     get<{ providers: string[] }>("/payment/providers")
@@ -253,7 +257,7 @@ export default function Recharge() {
     setError("");
     setMsg(null);
     if (!Number.isInteger(coins) || coins < minCoins) {
-      setError(`最低充值 ${minCoins} ${currencyName}`);
+      setError("最低充值 1 元");
       return;
     }
     setPayResult(null);
@@ -398,7 +402,9 @@ export default function Recharge() {
                   onClick={() => setCoins(p)}
                 >
                   <div style={{ fontWeight: 600 }}>{p}</div>
-                  <div className="small muted">{CURRENCY_UNIT}</div>
+                  <div className="small muted">
+                    {vipOneDay > 0 && p === vipOneDay ? "1天VIP" : CURRENCY_UNIT}
+                  </div>
                 </button>
               ))}
             </div>
@@ -407,12 +413,12 @@ export default function Recharge() {
               style={{ marginTop: 10 }}
               type="number"
               min={minCoins}
-              placeholder="自定义数量"
+              placeholder="自定义金额（元）"
               value={coins}
               onChange={(e) => setCoins(Number(e.target.value))}
             />
             <div className="small muted" style={{ marginTop: 6 }}>
-              最低充值 {minCoins} {currencyName}（等于 1 天 VIP 价格，后台改 VIP 价格会自动调整）
+              快捷金额首项为 1 天 VIP 价格（随会员价格自动变化）；自定义可输入 1 元及以上
             </div>
             <div className="small muted" style={{ marginTop: 6 }}>
               按 1 元 = {rate} {currencyName} 结算，本次应付 ¥{(coins / rate).toFixed(2)}
@@ -423,7 +429,7 @@ export default function Recharge() {
             <label>支付方式</label>
             <div className="pay-channels">
               {providers.map((p) => {
-                const meta = PROVIDER_META[p] ?? { icon: "💰", label: p, desc: "" };
+                const meta = PROVIDER_META[p] ?? { icon: "💰", label: "在线支付", desc: "快捷支付，自动到账" };
                 return (
                   <button
                     key={p}

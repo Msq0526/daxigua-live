@@ -361,7 +361,6 @@ export default function ExternalSources() {
                   </div>
                   <div className="small" style={{ color: "var(--text-2)", wordBreak: "break-all" }}>
                     播放地址：{s.playbackUrl}
-                    {s.whepUrl ? ` ｜ WHEP：${s.whepUrl}` : ""}
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>

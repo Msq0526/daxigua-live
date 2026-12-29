@@ -411,20 +411,18 @@ describe("createOrder：下单", () => {
     await expect(svc.createOrder("u_1", 10, "manual")).resolves.toMatchObject({ amount: 0.01 });
   });
 
-  it("低于一天 VIP 价格 → 拒绝，且不会写订单", async () => {
+  it("自定义充值 1 币可以下单；快捷首档是一天 VIP 价但不限制最低充值", async () => {
     gateways.ratio = "1";
-    const svcMin = newService();
-    const system = svcMin["system"] as unknown as { getConfig: () => Promise<Record<string, string>> };
+    const svcCustom = newService();
+    const system = svcCustom["system"] as unknown as { getConfig: () => Promise<Record<string, string>> };
     system.getConfig = () => Promise.resolve({
       gift_coin_ratio: "1",
       currency_name: "星币",
       vip_packages: '[{"days":1,"coins":9}]',
     });
-    await expect(svcMin.createOrder("u_1", 8, "epay")).rejects.toMatchObject({
-      code: ErrorCode.INVALID_AMOUNT,
-      message: "最低充值 9 星币",
+    await expect(svcCustom.createOrder("u_1", 1, "epay")).resolves.toMatchObject({
+      coins: 1,
     });
-    expect(createPaymentOrder).not.toHaveBeenCalled();
   });
 });
 

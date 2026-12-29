@@ -262,8 +262,13 @@ export class RoomsService {
     const hostBusy = busyView(roomId, await findActiveCallOfRoom(roomId).catch(() => undefined));
 
     // 是否下发 WebRTC(WHEP) 播放地址：后台「功能开关」可运行时切换（默认 .env 的 WEBRTC_PLAYBACK_ENABLED）。
-    // 关掉后网页 / App 只走 HLS —— HLS 分片能被 CDN 跨观众缓存，WebRTC 媒体直连源站不能走 CDN。
-    const webrtcEnabled = await isWebrtcPlaybackEnabled();
+    // 大流量房间（在线人数达到 WEBRTC_MAX_VIEWERS）只下发 HLS，让 CDN 承担观众流量；
+    // 小房间保留 WHEP 低延迟补充。0 表示不限制。
+    const webrtcGloballyEnabled = await isWebrtcPlaybackEnabled();
+    const viewerNow = Number((counts as { viewerCount?: number }).viewerCount ?? 0);
+    const webrtcEnabled =
+      webrtcGloballyEnabled &&
+      (config.webrtcMaxViewers <= 0 || viewerNow < config.webrtcMaxViewers);
 
     const result: Record<string, unknown> = {
       ...room,
@@ -430,9 +435,15 @@ export class RoomsService {
         pricePerMinCoins: rest.pricePerMinCoins,
         // 导入频道的标签名（没打标签的不带这个字段）
         ...(tagNames.get(_roomId)?.length ? { tags: tagNames.get(_roomId) } : {}),
-        whepUrl: mixOn
-          ? buildWhepUrl(mixStreamKey(_roomId), webrtcEnabled)
-          : buildWhepUrl(rm.playbackId as string, webrtcEnabled),
+        whepUrl: (() => {
+          const viewers = Number(countsMap.get(_roomId)?.viewerCount ?? 0);
+          const allowed =
+            webrtcEnabled &&
+            (config.webrtcMaxViewers <= 0 || viewers < config.webrtcMaxViewers);
+          return mixOn
+            ? buildWhepUrl(mixStreamKey(_roomId), allowed)
+            : buildWhepUrl(rm.playbackId as string, allowed);
+        })(),
         ...(mixOn ? { playbackUrl: mixPlaybackUrl(_roomId), mixActive: true } : {}),
         ...(countsMap.get(_roomId) ?? { viewerCount: 0, registeredCount: 0, guestCount: 0 }),
       };

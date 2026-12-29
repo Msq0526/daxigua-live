@@ -520,7 +520,12 @@ export class VodUploadProcessor implements OnModuleInit, OnApplicationShutdown {
   ): Promise<{ code: number | null; signal: string | null; stdout: string; stderr: string; missing: boolean; timedOut: boolean }> {
     return new Promise((resolve) => {
       // 标准输出一律接管道：ffprobe 的结果打在标准输出上（即使不要进度也要读）
-      const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+      // 生产环境设置 VOD_FFMPEG_NICE 后让 VOD 的 ffmpeg/ffprobe 低优先级运行，直播高峰时先保推流和转封装。
+      const niceLevel = Number(process.env.VOD_FFMPEG_NICE ?? "");
+      const useNice = process.platform === "linux" && Number.isFinite(niceLevel) && niceLevel > 0;
+      const child = useNice
+        ? spawn("nice", ["-n", String(Math.trunc(niceLevel)), bin, ...args], { stdio: ["ignore", "pipe", "pipe"] })
+        : spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
       const set = this.children.get(id) ?? new Set<ChildProcess>();
       set.add(child);
       this.children.set(id, set);

@@ -130,6 +130,11 @@ export const config = {
   // 是否下发 WHEP 地址（默认开）。WebRTC 媒体走 UDP 直连源站、不能走 CDN；
   // 设 WEBRTC_PLAYBACK_ENABLED=false 可强制客户端走 HLS（可被 CDN 缓存）
   webrtcPlaybackEnabled: env("WEBRTC_PLAYBACK_ENABLED", "true") !== "false",
+  // 在线观众超过该值时不再下发 WHEP，让新观众走可被 CDN 缓存的 HLS；0 表示不限制。
+  webrtcMaxViewers: (() => {
+    const n = Number(env("WEBRTC_MAX_VIEWERS", "50"));
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 50;
+  })(),
   mediamtxApi: env("MEDIAMTX_API", "http://localhost:9997"),
   mediamtxAuthHook: env("MEDIAMTX_AUTH_HOOK", "http://localhost:3000/api/stream/hook"),
   muxTokenId: env("MUX_TOKEN_ID", ""),

@@ -100,6 +100,8 @@ services:
       <<: *app-env
       HOST: 0.0.0.0
       PORT: "3000"
+      # VOD ffmpeg 的 nice 值：值越大越让出 CPU；直播高峰时转码不会和推流抢满 CPU
+      VOD_FFMPEG_NICE: "${VOD_FFMPEG_NICE:-10}"
       # ── MediaMTX 的覆盖项。环境变量名 = MTX_ + 配置项名原样大写（webrtcAdditionalHosts → MTX_WEBRTCADDITIONALHOSTS），
       #    中间不额外加下划线；写错了不会报错，只会被静默忽略 ──
       # 鉴权回调带共享密钥（MediaMTX 以 Basic 认证头转发给后端）
@@ -269,6 +271,8 @@ services:
     restart: unless-stopped
     profiles: ["sync"]
     init: true
+    # 同步机器人/Chromium 的优先级低于直播服务，CPU 紧张时先让直播跑
+    cpu_shares: 256
     shm_size: 1gb
     # 让容器能用 host.docker.internal 访问宿主机（出站代理写的是 127.0.0.1 时，入口脚本会自动换成它）
     extra_hosts:

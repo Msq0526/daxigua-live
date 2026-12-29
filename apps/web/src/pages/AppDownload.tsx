@@ -8,11 +8,11 @@ const APK_NAME_PREFIX = "/downloads/dxg_v";
  * 页面加载后会向服务端问「当前最新安装包是哪个版本」——以服务器上实际存在的文件为准，
  * 这样构建脚本换了版本号以后，下载页不需要跟着手动改，跳转地址也永远是真实文件。
  */
-const FALLBACK_VERSION = "1.7.0";
+const FALLBACK_VERSION = "2.0.1";
 /** 更新日期（发版时同步修改，仅兜底展示用；优先用接口返回的文件修改时间） */
-const UPDATED_AT = "2026-12-23";
+const UPDATED_AT = "2026-12-29";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以接口/HEAD 实测值为准） */
-const FALLBACK_SIZE = 43016137;
+const FALLBACK_SIZE = 33595207;
 
 const GRADIENT = "linear-gradient(135deg,#f97316 0%,#e6a23c 45%,#f43f5e 100%)";
 
@@ -23,8 +23,8 @@ function fmtSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-const FEATURES = [
-  { icon: "🍉", title: "瓜友圈", desc: "发布标题 + 文字 + 图片动态，支持点赞、评论和举报" },
+const FEATURES: Array<{ icon: string; title: string; desc: string; featureKey?: string }> = [
+  { icon: "🍉", title: "瓜友圈", desc: "发布标题 + 文字 + 图片动态，支持点赞、评论和举报", featureKey: "moments" },
   { icon: "🛡️", title: "私密通话防录屏", desc: "通话页开启系统级防截屏防录屏；Web 端画面带溯源水印" },
   { icon: "🔁", title: "线路自动切换", desc: "主线路打不开时 App 自动换到备用线路，不用重新安装" },
   { icon: "📞", title: "私密通话", desc: "一对一视频通话，画面只有你们两人可见，可自选是否开麦 / 开摄像头" },
@@ -51,6 +51,7 @@ export default function AppDownload() {
   const [apkSize, setApkSize] = useState<number | null>(null);
   /** 服务端给的更新时间（毫秒），格式化成 YYYY-MM-DD 展示；拿不到用兜底日期 */
   const [updatedAt, setUpdatedAt] = useState(UPDATED_AT);
+  const [momentsEnabled, setMomentsEnabled] = useState(false);
 
   // 问服务端当前最新安装包是哪一个版本（不写死版本号：发版只改构建脚本，页面自动跟上）
   useEffect(() => {
@@ -64,6 +65,15 @@ export default function AppDownload() {
         if (typeof info.updatedAt === "number" && info.updatedAt > 0) {
           setUpdatedAt(new Date(info.updatedAt).toISOString().slice(0, 10));
         }
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/system/features")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (body?.data?.momentsEnabled === true) setMomentsEnabled(true);
       })
       .catch(() => undefined);
   }, []);
@@ -121,7 +131,7 @@ export default function AppDownload() {
 
       {/* Feature 卡 */}
       <div className="grid grid-3" style={{ marginTop: 20, gap: 14 }}>
-        {FEATURES.map((f) => (
+        {FEATURES.filter((f) => f.featureKey !== "moments" || momentsEnabled).map((f) => (
           <div className="card card-hover" key={f.title}>
             <div className="feature-icon">{f.icon}</div>
             <h3 style={{ fontSize: 16 }}>{f.title}</h3>
