@@ -255,12 +255,13 @@ if [ "${APP_BUILD_TARGET:-native}" = "native" ]; then
     trap restore_native_wrapper EXIT
   fi
 
-  GRADLE_ARGS=(:app:assembleRelease --no-daemon)
+  GRADLE_ARGS=(:app:assembleRelease --no-daemon --console=plain)
   [ -n "$APP_SITE_URL" ] && GRADLE_ARGS+=("-PserverUrl=$APP_SITE_URL")
   [ -n "${GRADLE_INIT_SCRIPT:-}" ] && GRADLE_ARGS+=(--init-script "$GRADLE_INIT_SCRIPT")
+  # Gradle 输出既写入日志文件，也实时透传到终端/Docker 日志，避免看起来“卡住”。
   GRADLE_LOG="$CACHE_DIR/gradle-native-last.log"
-  if (cd "$NATIVE_DIR" && bash ./gradlew "${GRADLE_ARGS[@]}" > "$GRADLE_LOG" 2>&1); then
-    tail -3 "$GRADLE_LOG"
+  if (cd "$NATIVE_DIR" && bash ./gradlew "${GRADLE_ARGS[@]}" 2>&1 | tee "$GRADLE_LOG"); then
+    log "原生 Gradle 构建完成"
   else
     sed -n '/^\* What went wrong:/,/^\* Try:/p' "$GRADLE_LOG" | head -60 >&2
     tail -4 "$GRADLE_LOG" >&2
