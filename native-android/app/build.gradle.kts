@@ -111,6 +111,7 @@ dependencies {
     implementation(files("libs/live-beauty-3.10.6.aar"))
     implementation("com.google.mediapipe:tasks-vision:0.10.35")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

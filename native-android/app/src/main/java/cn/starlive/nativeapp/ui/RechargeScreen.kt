@@ -1,9 +1,12 @@
 package cn.starlive.nativeapp.ui
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -51,8 +54,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import cn.starlive.nativeapp.AppViewModel
 import cn.starlive.nativeapp.data.Balance
+import cn.starlive.nativeapp.data.CreatedPayment
 import cn.starlive.nativeapp.data.ManualPayment
 import cn.starlive.nativeapp.data.PaymentOrder
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +82,9 @@ fun RechargeScreen(vm: AppViewModel) {
     var selectedCoins by remember { mutableIntStateOf(1000) }
     var creating by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf<ManualPayment?>(null) }
+    var gatewayOrder by remember { mutableStateOf<CreatedPayment?>(null) }
+    var gatewayQr by remember { mutableStateOf<ImageBitmap?>(null) }
+    var formHtml by remember { mutableStateOf<String?>(null) }
     var claimTarget by remember { mutableStateOf<PaymentOrder?>(null) }
     var claimText by remember { mutableStateOf("") }
     var busyOrder by remember { mutableStateOf("") }
@@ -204,6 +216,9 @@ fun RechargeScreen(vm: AppViewModel) {
                 if (creating || provider.isBlank() || providers.isEmpty()) return@Button
                 creating = true
                 manual = null
+                gatewayOrder = null
+                gatewayQr = null
+                formHtml = null
                 scope.launch {
                     try {
                         val created = vm.api.createPaymentOrder(selectedCoins, provider)
@@ -219,13 +234,26 @@ fun RechargeScreen(vm: AppViewModel) {
                                 tip = p.optString("tip", config.optString("manualPayTip")),
                                 currencyName = p.optString("currencyName", currencyName),
                             )
-                        } else if (created.payType == "url" && created.payPayload.isNotBlank()) {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(created.payPayload)))
-                            }
-                            vm.showMessage("已创建订单，请在浏览器完成支付")
                         } else {
-                            vm.showMessage("已创建订单 ${created.orderId}，该支付方式请按渠道提示完成支付")
+                            gatewayOrder = created
+                            when (created.payType) {
+                                "url" -> {
+                                    if (created.payPayload.isNotBlank()) {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(created.payPayload)))
+                                        }
+                                    }
+                                    vm.showMessage("已创建订单，请在浏览器完成支付")
+                                }
+                                "form" -> {
+                                    formHtml = created.payPayload
+                                }
+                                "qrcode" -> {
+                                    gatewayQr = runCatching { makeQrBitmap(created.payPayload) }.getOrNull()
+                                    if (gatewayQr == null) vm.showMessage("二维码生成失败，请重试或使用订单同步")
+                                }
+                                else -> vm.showMessage("已创建订单 ${created.orderId}，该支付方式请按渠道提示完成支付")
+                            }
                         }
                         orders = vm.api.paymentOrders()
                         balance = vm.api.balance()
@@ -245,6 +273,100 @@ fun RechargeScreen(vm: AppViewModel) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
             } else {
                 Text("创建订单", color = Color.White, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        gatewayOrder?.let { created ->
+            if (provider != "manual") {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = AppSurface),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("${providerLabel(provider)} 收银台", color = AppText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "应付 ¥${"%.2f".format(created.amount)} · 到账 ${created.coins} ${currencyName}",
+                            color = Color(0xFFFBBF24),
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        when {
+                            created.payType == "qrcode" && gatewayQr != null -> {
+                                Image(
+                                    bitmap = gatewayQr!!,
+                                    contentDescription = "支付二维码",
+                                    modifier = Modifier.size(200.dp).padding(top = 8.dp),
+                                )
+                                Text("请使用${providerLabel(provider)}扫码支付", color = AppText, fontSize = 12.sp)
+                                Text(
+                                    text = "支付完成后点击下方「同步订单」；二维码可能约 1 分钟刷新。",
+                                    color = AppMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            }
+                            created.payType == "form" -> {
+                                Text(
+                                    text = "支付表单已打开；完成后关闭表单并点击「同步订单」。",
+                                    color = AppMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
+                            created.payType == "qrcode" -> {
+                                Text("二维码生成失败，请重试或使用订单同步。", color = Color(0xFFFBBF24), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                            }
+                        }
+                        if (created.payType == "url") {
+                            Text(
+                                text = "已在浏览器打开支付页；完成后返回此页点击「同步订单」。",
+                                color = AppMuted,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
+                        Text("订单 ${created.orderId}", color = AppMuted.copy(alpha = 0.75f), fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            TextButton(onClick = {
+                                if (busyOrder.isNotBlank()) return@TextButton
+                                busyOrder = created.orderId
+                                scope.launch {
+                                    try {
+                                        val r = vm.api.syncPayment(created.orderId)
+                                        if (r.optString("status") == "paid") {
+                                            vm.showMessage("充值成功，已到账 ${r.optInt("coins")} $currencyName")
+                                            balance = vm.api.balance()
+                                            gatewayOrder = null
+                                            gatewayQr = null
+                                        } else {
+                                            vm.showMessage("订单还未到账，请完成支付后再试")
+                                        }
+                                        orders = vm.api.paymentOrders()
+                                    } catch (e: Exception) {
+                                        vm.showMessage(vm.humanError(e))
+                                    } finally {
+                                        busyOrder = ""
+                                    }
+                                }
+                            }, enabled = busyOrder.isBlank()) {
+                                Text(if (busyOrder.isNotBlank()) "同步中…" else "同步订单", color = BrandBlue, fontSize = 12.sp)
+                            }
+                            TextButton(onClick = {
+                                if (busyOrder.isBlank()) {
+                                    gatewayOrder = null
+                                    gatewayQr = null
+                                    formHtml = null
+                                }
+                            }) {
+                                Text("关闭", color = AppMuted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -410,6 +532,42 @@ fun RechargeScreen(vm: AppViewModel) {
         )
     }
 
+    formHtml?.let { html ->
+        Dialog(
+            onDismissRequest = { formHtml = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().height(620.dp),
+                color = AppBg,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("支付收银台", color = AppText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { formHtml = null }) {
+                            Text("关闭", color = AppMuted)
+                        }
+                    }
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                webViewClient = WebViewClient()
+                                loadDataWithBaseURL(vm.api.serverUrl, html, "text/html", "utf-8", null)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
     claimTarget?.let { order ->
         AlertDialog(
             onDismissRequest = { if (busyOrder.isBlank()) claimTarget = null },
@@ -499,6 +657,21 @@ private fun QrImage(url: String, baseUrl: String, label: String) {
         }
         Text(label, color = AppMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
     }
+}
+
+private fun makeQrBitmap(text: String, size: Int = 600): ImageBitmap? {
+    if (text.isBlank()) return null
+    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+    val pixels = IntArray(size * size)
+    for (y in 0 until size) {
+        val offset = y * size
+        for (x in 0 until size) {
+            pixels[offset + x] = if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+        }
+    }
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    bitmap.setPixels(pixels, 0, size, 0, 0, size, size)
+    return bitmap.asImageBitmap()
 }
 
 private fun providerLabel(id: String): String = when (id) {
