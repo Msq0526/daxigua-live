@@ -269,6 +269,41 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun redpacketList(roomId: String): List<Redpacket> = withContext(Dispatchers.IO) {
+        val arr = request("/redpacket/list?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            Redpacket(
+                id = o.optString("id"),
+                roomId = o.optString("roomId"),
+                senderId = o.optString("senderId"),
+                total = o.optInt("total", 0),
+                count = o.optInt("count", 0),
+                mode = o.optString("mode", "random"),
+                claimed = o.optInt("claimed", 0),
+                expired = o.optBoolean("expired", false),
+                empty = o.optBoolean("empty", false),
+                refunded = o.optBoolean("refunded", false),
+            )
+        }
+    }
+
+    suspend fun createRedpacket(roomId: String, total: Int, count: Int, mode: String): String =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("roomId", roomId)
+                .put("total", total)
+                .put("count", count)
+                .put("mode", mode)
+            request("/redpacket/create", "POST", body, auth = true)
+                .optJSONObject("data")?.optString("id").orEmpty()
+        }
+
+    suspend fun claimRedpacket(id: String): Int = withContext(Dispatchers.IO) {
+        request("/redpacket/claim", "POST", JSONObject().put("redpacketId", id), auth = true)
+            .optJSONObject("data")?.optInt("amount", 0) ?: 0
+    }
+
     suspend fun roomRank(metric: String, period: String): JSONArray = withContext(Dispatchers.IO) {
         request("/rank/rooms?metric=$metric&period=$period", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
     }

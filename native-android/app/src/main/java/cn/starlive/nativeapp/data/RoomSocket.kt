@@ -17,6 +17,7 @@ class RoomSocket(
     private val onConnected: () -> Unit,
     private val onDanmaku: (Danmaku) -> Unit,
     private val onGift: (GiftEvent) -> Unit,
+    private val onRedpacketMessage: (Danmaku) -> Unit,
     private val onPresence: (viewerCount: Int) -> Unit,
     private val onRoomStatus: (String) -> Unit,
     private val onKicked: (String) -> Unit,
@@ -77,6 +78,32 @@ class RoomSocket(
                             fromName = o.optString("fromName"),
                             giftName = o.optString("giftName"),
                             count = o.optInt("count", 1),
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("redpacket.created") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onRedpacketMessage(
+                        Danmaku(
+                            id = "rp-created-${o.optString("id")}",
+                            name = "红包",
+                            content = "🧧 有人发了一个红包（${o.optInt("total", 0)} 币 / ${o.optInt("count", 0)} 个）",
+                            ts = o.optLong("ts"),
+                        ),
+                    )
+                }
+            }
+            s.on("redpacket.claimed") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onRedpacketMessage(
+                        Danmaku(
+                            id = "rp-claimed-${o.optString("redpacketId")}-${o.optLong("ts")}",
+                            name = "红包",
+                            content = "🧧 ${o.optString("userName", "观众")} 抢到 ${o.optInt("amount", 0)} 币",
                             ts = o.optLong("ts"),
                         ),
                     )

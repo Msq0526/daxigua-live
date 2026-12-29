@@ -52,6 +52,7 @@ import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.Danmaku
 import cn.starlive.nativeapp.data.Gift
 import cn.starlive.nativeapp.data.GiftEvent
+import cn.starlive.nativeapp.data.Redpacket
 import cn.starlive.nativeapp.data.Room
 import cn.starlive.nativeapp.data.RoomSocket
 import cn.starlive.nativeapp.rtc.RtcEnvironment
@@ -85,6 +86,11 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var gifts by remember { mutableStateOf<List<Gift>>(emptyList()) }
     var giftOpen by remember { mutableStateOf(false) }
     var sendingGift by remember { mutableStateOf(false) }
+    var redpackets by remember { mutableStateOf<List<Redpacket>>(emptyList()) }
+    var redpacketOpen by remember { mutableStateOf(false) }
+    var redpacketSending by remember { mutableStateOf(false) }
+    var redpacketClaiming by remember { mutableStateOf("") }
+    var redpacketVersion by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -145,6 +151,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 }
             },
             onGift = { g -> mainHandler.post { addGift(g) } },
+            onRedpacketMessage = { d ->
+                mainHandler.post {
+                    messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
+                    if (redpacketOpen) redpacketVersion++
+                }
+            },
             onPresence = { count -> mainHandler.post { viewerCount = count } },
             onRoomStatus = { status -> mainHandler.post { liveStatus = status } },
             onKicked = { reason ->
@@ -266,6 +278,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         runCatching { vm.api.giftList() }.onSuccess { gifts = it }
     }
 
+    LaunchedEffect(redpacketOpen, redpacketVersion) {
+        if (redpacketOpen) {
+            runCatching { vm.api.redpacketList(roomId) }.onSuccess { redpackets = it }
+        }
+    }
+
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             runCatching { listState.animateScrollToItem(messages.size - 1) }
@@ -368,6 +386,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 fontSize = 11.sp,
                 modifier = Modifier.weight(1f),
             )
+            TextButton(onClick = {
+                redpacketOpen = true
+                redpacketVersion++
+            }, enabled = !blocked) {
+                Text("🧧 红包", color = if (blocked) AppMuted else BrandRed, fontSize = 12.sp)
+            }
             TextButton(onClick = { giftOpen = true }, enabled = !blocked) {
                 Text("🎁 礼物", color = if (blocked) AppMuted else BrandBlue, fontSize = 12.sp)
             }
@@ -451,6 +475,47 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                             vm.showMessage(vm.humanError(e))
                         } finally {
                             sendingGift = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    if (redpacketOpen) {
+        RedpacketPanel(
+            packets = redpackets,
+            sending = redpacketSending,
+            claimingId = redpacketClaiming,
+            onDismiss = { if (redpacketClaiming.isBlank() && !redpacketSending) redpacketOpen = false },
+            onCreate = { total, count, mode ->
+                if (!redpacketSending) {
+                    redpacketSending = true
+                    scope.launch {
+                        try {
+                            vm.api.createRedpacket(roomId, total, count, mode)
+                            vm.showMessage("红包已发送")
+                            redpacketVersion++
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            redpacketSending = false
+                        }
+                    }
+                }
+            },
+            onClaim = { packet ->
+                if (redpacketClaiming.isBlank()) {
+                    redpacketClaiming = packet.id
+                    scope.launch {
+                        try {
+                            val amount = vm.api.claimRedpacket(packet.id)
+                            vm.showMessage("抢到 $amount 星币")
+                            redpacketVersion++
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            redpacketClaiming = ""
                         }
                     }
                 }

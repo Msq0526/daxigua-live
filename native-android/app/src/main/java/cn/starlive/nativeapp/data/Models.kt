@@ -75,6 +75,19 @@ data class GiftEvent(
     val ts: Long = 0L,
 )
 
+data class Redpacket(
+    val id: String = "",
+    val roomId: String = "",
+    val senderId: String = "",
+    val total: Int = 0,
+    val count: Int = 0,
+    val mode: String = "random",
+    val claimed: Int = 0,
+    val expired: Boolean = false,
+    val empty: Boolean = false,
+    val refunded: Boolean = false,
+)
+
 data class PaymentOrder(
     val orderId: String = "",
     val amount: Double = 0.0,
