@@ -173,6 +173,59 @@ class ApiClient(private val prefs: AppPrefs) {
         AuthResult(me, token)
     }
 
+    suspend fun publicConfig(): JSONObject = withContext(Dispatchers.IO) {
+        request("/system/config", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun paymentProviders(): List<String> = withContext(Dispatchers.IO) {
+        val arr = request("/payment/providers", "GET", null, auth = false)
+            .optJSONObject("data")?.optJSONArray("providers") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+    }
+
+    suspend fun createPaymentOrder(coins: Int, provider: String): CreatedPayment =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("coins", coins).put("provider", provider)
+            val d = request("/payment/create-order", "POST", body, auth = true)
+                .optJSONObject("data") ?: JSONObject()
+            val payResult = d.optJSONObject("payResult")
+            CreatedPayment(
+                orderId = d.optString("orderId"),
+                amount = d.optDouble("amount", 0.0),
+                coins = d.optInt("coins", coins),
+                remarkCode = d.optString("remarkCode"),
+                payType = payResult?.optString("type").orEmpty(),
+                payPayload = payResult?.optString("payload").orEmpty(),
+            )
+        }
+
+    suspend fun paymentOrders(limit: Int = 20): List<PaymentOrder> = withContext(Dispatchers.IO) {
+        val arr = request("/payment/orders?limit=$limit", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            PaymentOrder(
+                orderId = o.optString("orderId"),
+                amount = o.optDouble("amount", 0.0),
+                coins = o.optInt("coins", 0),
+                provider = o.optString("provider"),
+                status = o.optString("status", "pending"),
+                remarkCode = o.optString("remarkCode"),
+                createdAt = o.optLong("createdAt", 0L),
+            )
+        }
+    }
+
+    suspend fun claimPayment(orderId: String, payerNote: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("orderId", orderId)
+        if (payerNote.isNotBlank()) body.put("payerNote", payerNote)
+        request("/payment/claim", "POST", body, auth = true)
+    }
+
+    suspend fun syncPayment(orderId: String): JSONObject = withContext(Dispatchers.IO) {
+        request("/payment/order-sync", "POST", JSONObject().put("orderId", orderId), auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
     suspend fun giftList(): List<Gift> = withContext(Dispatchers.IO) {
         val root = request("/gift/list", "GET", null, auth = false)
         val arr = root.optJSONArray("data") ?: JSONArray()

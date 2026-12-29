@@ -17,6 +17,7 @@ sealed interface AppScreen {
     data object Register : AppScreen
     data object Home : AppScreen
     data object Me : AppScreen
+    data object Recharge : AppScreen
     data class Broadcast(val roomId: String? = null) : AppScreen
     data class Watch(val roomId: String) : AppScreen
 }
@@ -187,6 +188,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openMe() {
         _screen.value = AppScreen.Me
+    }
+
+    fun openRecharge() {
+        _screen.value = AppScreen.Recharge
     }
 
     fun openBroadcast() {

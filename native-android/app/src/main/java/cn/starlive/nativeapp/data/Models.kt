@@ -74,6 +74,36 @@ data class GiftEvent(
     val ts: Long = 0L,
 )
 
+data class PaymentOrder(
+    val orderId: String = "",
+    val amount: Double = 0.0,
+    val coins: Int = 0,
+    val provider: String = "",
+    val status: String = "pending",
+    val remarkCode: String = "",
+    val createdAt: Long = 0L,
+)
+
+data class CreatedPayment(
+    val orderId: String = "",
+    val amount: Double = 0.0,
+    val coins: Int = 0,
+    val remarkCode: String = "",
+    val payType: String = "",
+    val payPayload: String = "",
+)
+
+data class ManualPayment(
+    val orderId: String = "",
+    val remarkCode: String = "",
+    val amount: Double = 0.0,
+    val coins: Int = 0,
+    val qrAlipay: String = "",
+    val qrWechat: String = "",
+    val tip: String = "",
+    val currencyName: String = "星币",
+)
+
 data class Balance(
     val coins: Int = 0,
     val totalRecharged: Int = 0,
