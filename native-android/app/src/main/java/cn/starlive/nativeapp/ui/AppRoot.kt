@@ -99,7 +99,7 @@ private fun BootSplash() {
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "原生客户端启动中…",
+            text = "正在加载…",
             color = AppMuted,
             fontSize = 13.sp,
             modifier = Modifier.padding(top = 8.dp),

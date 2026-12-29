@@ -30,15 +30,15 @@ class ApiClient(private val prefs: AppPrefs) {
     val serverUrl: String get() = prefs.serverUrl
 
     fun updateServerUrl(url: String) {
-        prefs.serverUrl = normalizeServerUrl(url) ?: error("服务器地址不合法")
+        prefs.serverUrl = normalizeServerUrl(url) ?: error("地址格式不正确")
     }
 
     /** 登录；成功后保存 token 和完整用户资料（登录接口本身不带 permissions）。 */
     suspend fun login(account: String, password: String): AuthResult = withContext(Dispatchers.IO) {
         val body = JSONObject().put("account", account).put("password", password)
         val root = request("/auth/login", "POST", body, auth = false)
-        val data = root.optJSONObject("data") ?: throw ApiException(-1, "登录返回数据异常")
-        val token = data.optString("token").ifBlank { throw ApiException(-1, "登录未返回 token") }
+        val data = root.optJSONObject("data") ?: throw ApiException(-1, "登录失败，请稍后重试")
+        val token = data.optString("token").ifBlank { throw ApiException(-1, "登录失败，请稍后重试") }
         prefs.token = token
         val loginUser = data.optJSONObject("user")?.toUser() ?: User()
         val me = me() ?: loginUser
@@ -95,7 +95,7 @@ class ApiClient(private val prefs: AppPrefs) {
                 "/room/get?roomId=${enc(roomId)}&password=${enc(password)}"
             }
             val root = request(q, "GET", null, auth = true)
-            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "房间数据异常")
+            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "直播间加载失败，请稍后重试")
         }
 
     suspend fun createRoom(title: String, announcement: String = "", isPublic: Boolean = true): Room =
@@ -105,7 +105,7 @@ class ApiClient(private val prefs: AppPrefs) {
                 .put("isPublic", isPublic)
                 .put("announcement", announcement)
             val root = request("/room/create", "POST", body, auth = true)
-            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "创建房间返回异常")
+            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "创建直播间失败，请稍后重试")
         }
 
     suspend fun recentDanmaku(roomId: String): List<Danmaku> = withContext(Dispatchers.IO) {
@@ -165,8 +165,8 @@ class ApiClient(private val prefs: AppPrefs) {
         if (!emailCode.isNullOrBlank()) body.put("emailCode", emailCode)
         if (!inviteCode.isNullOrBlank()) body.put("inviteCode", inviteCode)
         val root = request("/auth/register", "POST", body, auth = false)
-        val data = root.optJSONObject("data") ?: throw ApiException(-1, "注册返回异常")
-        val token = data.optString("token").ifBlank { throw ApiException(-1, "注册未返回 token") }
+        val data = root.optJSONObject("data") ?: throw ApiException(-1, "注册失败，请稍后重试")
+        val token = data.optString("token").ifBlank { throw ApiException(-1, "注册失败，请稍后重试") }
         prefs.token = token
         val me = me() ?: data.optJSONObject("user")?.toUser() ?: User()
         prefs.userJson = me.toJson().toString()
@@ -203,7 +203,7 @@ class ApiClient(private val prefs: AppPrefs) {
             if (avatarUrl != null) body.put("avatarUrl", avatarUrl)
             val root = request("/auth/profile-update", "POST", body, auth = true)
             val user = root.optJSONObject("data")?.optJSONObject("user")?.toUser()
-                ?: throw ApiException(-1, "资料更新返回异常")
+                ?: throw ApiException(-1, "资料保存失败，请稍后重试")
             prefs.userJson = user.toJson().toString()
             user
         }
@@ -514,7 +514,7 @@ class ApiClient(private val prefs: AppPrefs) {
             http.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw ApiException(resp.code, "流媒体信令失败（HTTP ${resp.code}）")
+                    throw ApiException(resp.code, "直播连接失败，请稍后重试")
                 }
                 text to resp.header("Location")
             }
@@ -564,12 +564,12 @@ class ApiClient(private val prefs: AppPrefs) {
             val root = try {
                 if (text.isBlank()) JSONObject() else JSONObject(text)
             } catch (_: Exception) {
-                throw ApiException(resp.code, "服务器返回格式错误（HTTP ${resp.code}）")
+                throw ApiException(resp.code, "服务暂时不可用，请稍后重试")
             }
             if (!resp.isSuccessful && !(allow402 && resp.code == 402)) {
                 throw ApiException(
                     root.optInt("code", resp.code).takeIf { it != 0 } ?: resp.code,
-                    root.optString("message", "请求失败（HTTP ${resp.code}）"),
+                    root.optString("message", "服务暂时不可用，请稍后重试"),
                 )
             }
             return root

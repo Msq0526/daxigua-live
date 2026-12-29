@@ -1,4 +1,4 @@
-package cn.starlive.nativeapp.ui
+﻿package cn.starlive.nativeapp.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
@@ -235,7 +235,7 @@ fun MomentsScreen(vm: AppViewModel) {
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(150.dp),
                     )
                     Text(
-                        text = "发布后进入待审核，审核通过后才会出现在广场。图片上传后续补。",
+                        text = "发布后进入待审核，审核通过后才会出现在广场。",
                         color = AppMuted,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(top = 6.dp),
@@ -284,3 +284,4 @@ private fun formatMomentTime(ms: Long): String {
     if (ms <= 0L) return ""
     return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
 }
+

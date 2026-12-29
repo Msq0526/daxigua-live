@@ -43,7 +43,6 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun RegisterScreen(vm: AppViewModel) {
-    var server by rememberSaveable { mutableStateOf(vm.initialServer) }
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var password2 by remember { mutableStateOf("") }
@@ -98,7 +97,7 @@ fun RegisterScreen(vm: AppViewModel) {
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = if (registrationEnabled) "注册后会直接登录；当前服务端：${server}" else "当前站点暂未开放注册",
+            text = if (registrationEnabled) "注册成功后将自动登录" else "当前暂未开放注册",
             color = AppMuted,
             fontSize = 12.sp,
             modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
@@ -106,7 +105,7 @@ fun RegisterScreen(vm: AppViewModel) {
 
         if (!registrationEnabled) {
             Text(
-                text = "管理员关闭了注册入口，请联系站长或稍后再试。",
+                text = "当前暂未开放注册，请稍后再试。",
                 color = Color(0xFFFBBF24),
                 fontSize = 13.sp,
             )
@@ -114,19 +113,6 @@ fun RegisterScreen(vm: AppViewModel) {
             return@Column
         }
 
-        OutlinedTextField(
-            value = server,
-            onValueChange = { server = it.trim() },
-            label = { Text("服务器地址") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Uri,
-                imeAction = ImeAction.Next,
-                autoCorrectEnabled = false,
-            ),
-        )
-        Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = username,
             onValueChange = { username = it.trim() },
@@ -179,12 +165,7 @@ fun RegisterScreen(vm: AppViewModel) {
                         scope.launch {
                             try {
                                 val root = vm.api.sendEmailCode(email)
-                                val d = root.optJSONObject("data")
-                                val devCode = d?.optString("devCode").orEmpty()
-                                vm.showMessage(
-                                    if (devCode.isNotBlank()) "开发模式验证码：$devCode"
-                                    else "验证码已发送，请查收邮箱",
-                                )
+                                vm.showMessage("验证码已发送，请查收邮箱")
                                 cooldown = 60
                             } catch (e: Exception) {
                                 vm.showMessage(vm.humanError(e))
@@ -265,7 +246,7 @@ fun RegisterScreen(vm: AppViewModel) {
                     email = email,
                     emailCode = emailCode,
                     inviteCode = inviteCode,
-                    serverUrl = server,
+                    serverUrl = vm.api.serverUrl,
                 ) { busy = false }
             },
             modifier = Modifier.fillMaxWidth().height(50.dp),

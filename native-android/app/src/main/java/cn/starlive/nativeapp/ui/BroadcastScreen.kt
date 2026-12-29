@@ -220,14 +220,13 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                 Text(
                     text = if (live) {
                         val label = when (connection) {
-                            "connected", "completed", "live" -> "已连接"
+                            "connected", "completed", "live" -> "直播中"
                             "failed" -> "连接失败"
                             "connecting", "checking" -> "连接中"
-                            "new" -> "准备中"
-                            else -> connection
+                            else -> "准备中"
                         }
-                        "推流状态：$label"
-                    } else if (connecting) "连接中…" else "原生推流 · 人脸美颜",
+                        "直播状态：$label"
+                    } else if (connecting) "连接中…" else "准备开播",
                     color = Color(0xFF9CA3AF),
                     fontSize = 11.sp,
                 )

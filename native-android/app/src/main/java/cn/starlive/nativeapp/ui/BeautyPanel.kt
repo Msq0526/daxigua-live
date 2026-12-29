@@ -44,7 +44,7 @@ fun BeautyPanel(state: BeautyState, onChange: (BeautyState) -> Unit, onClose: ()
         ) {
             Column(Modifier.weight(1f)) {
                 Text("美颜", color = AppText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("人脸美颜 · 妆效 · 滤镜（其余功能已关闭）", color = AppMuted, fontSize = 11.sp)
+                Text("人脸美颜 · 妆效 · 滤镜", color = AppMuted, fontSize = 11.sp)
             }
             Switch(
                 checked = state.enabled,

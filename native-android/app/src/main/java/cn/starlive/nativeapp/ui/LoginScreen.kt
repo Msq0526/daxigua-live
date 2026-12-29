@@ -1,5 +1,6 @@
 package cn.starlive.nativeapp.ui
 
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +27,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -40,6 +42,7 @@ fun LoginScreen(vm: AppViewModel) {
     var account by rememberSaveable { mutableStateOf(vm.lastAccount) }
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var showServer by rememberSaveable { mutableStateOf(false) }
 
     fun submit() {
         if (busy) return
@@ -62,6 +65,9 @@ fun LoginScreen(vm: AppViewModel) {
         Text(
             text = "🍉",
             fontSize = 46.sp,
+            modifier = Modifier.pointerInput(Unit) {
+                detectTapGestures(onLongPress = { showServer = !showServer })
+            },
         )
         Text(
             text = "大西瓜直播",
@@ -70,33 +76,29 @@ fun LoginScreen(vm: AppViewModel) {
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "Kotlin + Compose 原生客户端",
+            text = "一起看直播",
             color = AppMuted,
             fontSize = 13.sp,
             modifier = Modifier.padding(top = 6.dp),
         )
         Spacer(Modifier.height(30.dp))
 
-        OutlinedTextField(
-            value = server,
-            onValueChange = { server = it.trim() },
-            label = { Text("服务器地址") },
-            placeholder = { Text("http://192.168.1.100:3000") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Uri,
-                imeAction = ImeAction.Next,
-                autoCorrectEnabled = false,
-            ),
-        )
-        Text(
-            text = "运行时修改服务器地址，同一个 APK 可连不同站点。",
-            color = AppMuted,
-            fontSize = 11.sp,
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp),
-        )
-        Spacer(Modifier.height(12.dp))
+        if (showServer) {
+            OutlinedTextField(
+                value = server,
+                onValueChange = { server = it.trim() },
+                label = { Text("服务地址") },
+                placeholder = { Text("https://your-server.com") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                    autoCorrectEnabled = false,
+                ),
+            )
+            Spacer(Modifier.height(12.dp))
+        }
         OutlinedTextField(
             value = account,
             onValueChange = { account = it.trim() },
@@ -144,13 +146,6 @@ fun LoginScreen(vm: AppViewModel) {
         TextButton(onClick = { vm.openRegister() }) {
             Text("没有账号？注册新账号", color = BrandBlue, fontSize = 13.sp)
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "充值、礼物、付费与私密通话等完整功能后续页面继续迁移；\n当前原生版优先保证登录/注册、开播、观看、聊天和 Bebebus 人脸美颜。",
-            color = AppMuted,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(bottom = 32.dp),
-        )
+        Spacer(Modifier.height(32.dp))
     }
 }

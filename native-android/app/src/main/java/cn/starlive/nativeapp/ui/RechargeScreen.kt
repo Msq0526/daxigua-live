@@ -1,4 +1,4 @@
-package cn.starlive.nativeapp.ui
+﻿package cn.starlive.nativeapp.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
@@ -143,7 +143,7 @@ fun RechargeScreen(vm: AppViewModel) {
                     Text(currencyName, color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
                 }
                 Text(
-                    text = "1 元 = $rate $currencyName，实际以服务端费率为准。",
+                    text = "1 元 = $rate $currencyName",
                     color = AppMuted,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(top = 2.dp),
@@ -185,7 +185,7 @@ fun RechargeScreen(vm: AppViewModel) {
                 Column(Modifier.padding(14.dp)) {
                     Text("暂时没有可用的充值渠道", color = Color(0xFFFBBF24), fontSize = 13.sp)
                     Text(
-                        text = "请到网页端充值，或联系管理员在后台配置收款码/支付网关。",
+                        text = "暂时无法充值，请稍后再试或联系客服。",
                         color = AppMuted,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(top = 4.dp),
@@ -250,7 +250,7 @@ fun RechargeScreen(vm: AppViewModel) {
                                 }
                                 "qrcode" -> {
                                     gatewayQr = runCatching { makeQrBitmap(created.payPayload) }.getOrNull()
-                                    if (gatewayQr == null) vm.showMessage("二维码生成失败，请重试或使用订单同步")
+                                    if (gatewayQr == null) vm.showMessage("二维码生成失败，请重试")
                                 }
                                 else -> vm.showMessage("已创建订单 ${created.orderId}，该支付方式请按渠道提示完成支付")
                             }
@@ -300,7 +300,7 @@ fun RechargeScreen(vm: AppViewModel) {
                                 )
                                 Text("请使用${providerLabel(provider)}扫码支付", color = AppText, fontSize = 12.sp)
                                 Text(
-                                    text = "支付完成后点击下方「同步订单」；二维码可能约 1 分钟刷新。",
+                                    text = "支付完成后点击下方「刷新到账」。",
                                     color = AppMuted,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(top = 2.dp),
@@ -308,19 +308,19 @@ fun RechargeScreen(vm: AppViewModel) {
                             }
                             created.payType == "form" -> {
                                 Text(
-                                    text = "支付表单已打开；完成后关闭表单并点击「同步订单」。",
+                                    text = "支付表单已打开；完成后关闭表单并点击「刷新到账」。",
                                     color = AppMuted,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(top = 8.dp),
                                 )
                             }
                             created.payType == "qrcode" -> {
-                                Text("二维码生成失败，请重试或使用订单同步。", color = Color(0xFFFBBF24), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                                Text("二维码生成失败，请重试。", color = Color(0xFFFBBF24), fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
                             }
                         }
                         if (created.payType == "url") {
                             Text(
-                                text = "已在浏览器打开支付页；完成后返回此页点击「同步订单」。",
+                                text = "已在浏览器打开支付页；完成后返回此页点击「刷新到账」。",
                                 color = AppMuted,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(top = 8.dp),
@@ -353,7 +353,7 @@ fun RechargeScreen(vm: AppViewModel) {
                                     }
                                 }
                             }, enabled = busyOrder.isBlank()) {
-                                Text(if (busyOrder.isNotBlank()) "同步中…" else "同步订单", color = BrandBlue, fontSize = 12.sp)
+                                Text(if (busyOrder.isNotBlank()) "刷新中…" else "刷新到账", color = BrandBlue, fontSize = 12.sp)
                             }
                             TextButton(onClick = {
                                 if (busyOrder.isBlank()) {
@@ -392,7 +392,7 @@ fun RechargeScreen(vm: AppViewModel) {
                         modifier = Modifier.padding(top = 4.dp),
                     )
                     Text(
-                        text = "请在转账备注里填写上面这串备注码，到账后由管理员确认。",
+                        text = "请在转账备注里填写上面这串备注码，到账后将自动确认。",
                         color = AppMuted,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(top = 4.dp),
@@ -431,7 +431,7 @@ fun RechargeScreen(vm: AppViewModel) {
                             scope.launch {
                                 try {
                                     vm.api.claimPayment(info.orderId, claimText)
-                                    vm.showMessage("已提交，等待管理员核对到账")
+                                    vm.showMessage("已提交，等待到账确认")
                                     manual = null
                                     claimText = ""
                                     orders = vm.api.paymentOrders()
@@ -509,7 +509,7 @@ fun RechargeScreen(vm: AppViewModel) {
                                 },
                                 enabled = busyOrder.isBlank(),
                             ) {
-                                Text("同步订单", color = BrandBlue, fontSize = 11.sp)
+                                Text("刷新到账", color = BrandBlue, fontSize = 11.sp)
                             }
                         }
                     }
@@ -525,7 +525,7 @@ fun RechargeScreen(vm: AppViewModel) {
 
         Spacer(Modifier.height(18.dp))
         Text(
-            text = "充值订单为异步到账；收款码渠道需管理员核对，支付网关渠道可点击同步订单。",
+            text = "到账可能略有延迟；如已支付但未到账，可点击订单的刷新到账。",
             color = AppMuted,
             fontSize = 11.sp,
             modifier = Modifier.padding(bottom = 30.dp),
@@ -593,7 +593,7 @@ fun RechargeScreen(vm: AppViewModel) {
                         scope.launch {
                             try {
                                 vm.api.claimPayment(order.orderId, claimText)
-                                vm.showMessage("已提交，等待管理员核对到账")
+                                vm.showMessage("已提交，等待到账确认")
                                 claimTarget = null
                                 claimText = ""
                                 orders = vm.api.paymentOrders()
@@ -677,11 +677,11 @@ private fun makeQrBitmap(text: String, size: Int = 600): ImageBitmap? {
 private fun providerLabel(id: String): String = when (id) {
     "manual" -> "收款码"
     "epay" -> "易支付"
-    "localpay" -> "本地易支付"
+    "localpay" -> "易支付"
     "alipay" -> "支付宝"
     "wechat" -> "微信支付"
     "stripe" -> "Stripe"
-    "mock" -> "测试支付"
+    "mock" -> "在线支付"
     else -> id
 }
 
@@ -694,3 +694,4 @@ private fun orderStatusLabel(status: String): String = when (status) {
     "expired" -> "已过期"
     else -> status
 }
+

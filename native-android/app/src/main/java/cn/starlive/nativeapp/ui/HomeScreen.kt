@@ -70,7 +70,7 @@ fun HomeScreen(vm: AppViewModel) {
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = user?.let { "${it.name.ifBlank { it.username }} · ${vm.api.serverUrl}" } ?: vm.api.serverUrl,
+                    text = user?.let { it.name.ifBlank { it.username } }.orEmpty(),
                     color = AppMuted,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -103,7 +103,7 @@ fun HomeScreen(vm: AppViewModel) {
 
         if (user?.canBroadcast != true) {
             Text(
-                text = "当前账号没有开播权限（管理员/审核在 Web 后台审批）。观众模式仍可看直播。",
+                text = "当前账号暂未开通直播权限，仍可观看直播。",
                 color = Color(0xFFFBBF24),
                 fontSize = 11.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),

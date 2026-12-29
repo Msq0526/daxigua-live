@@ -144,12 +144,6 @@ fun MeScreen(vm: AppViewModel) {
                             modifier = Modifier.padding(top = 3.dp),
                         )
                     }
-                    Text(
-                        text = "UID ${user?.id.orEmpty()} · ${vm.api.serverUrl}",
-                        color = AppMuted.copy(alpha = 0.75f),
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
                 }
             }
         }
@@ -211,7 +205,7 @@ fun MeScreen(vm: AppViewModel) {
                     modifier = Modifier.padding(top = 2.dp),
                 )
                 Text(
-                    text = "充值、订单与提现页面正在迁移，当前可先查看余额。",
+                    text = "余额可用于送礼、红包、抽奖、会员和付费直播。",
                     color = AppMuted.copy(alpha = 0.8f),
                     fontSize = 11.sp,
                     modifier = Modifier.padding(top = 6.dp),
@@ -228,7 +222,7 @@ fun MeScreen(vm: AppViewModel) {
                 Text("👑 会员", color = AppText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     text = when {
-                        !vip.enabled -> "本站暂未开启会员功能"
+                        !vip.enabled -> "会员功能暂未开放"
                         vip.active && vip.permanent -> "永久会员，已开通"
                         vip.active -> "会员有效至 ${formatTime(vip.expiresAt)}"
                         else -> "尚未开通会员"
@@ -299,19 +293,6 @@ fun MeScreen(vm: AppViewModel) {
             }
         }
 
-        Spacer(Modifier.height(18.dp))
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = AppSurface,
-            shape = RoundedCornerShape(14.dp),
-        ) {
-            Column(Modifier.padding(14.dp)) {
-                Text("服务器", color = AppMuted, fontSize = 11.sp)
-                Text(vm.api.serverUrl, color = AppText, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
-                Spacer(Modifier.height(6.dp))
-                Text("注册时填写的邀请码、邮箱等信息以服务端账号为准。", color = AppMuted, fontSize = 11.sp)
-            }
-        }
         Spacer(Modifier.height(18.dp))
         Button(
             onClick = { vm.logout() },

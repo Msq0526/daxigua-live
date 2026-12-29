@@ -84,7 +84,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun login(account: String, password: String, serverUrl: String, onDone: () -> Unit) {
         val normalized = api.normalizeServerUrl(serverUrl)
         if (normalized == null) {
-            _message.value = "服务器地址不合法（不能使用 localhost/127.0.0.1）"
+            _message.value = "地址格式不正确"
             onDone()
             return
         }
@@ -128,7 +128,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val normalized = api.normalizeServerUrl(serverUrl)
         if (normalized == null) {
-            _message.value = "服务器地址不合法（不能使用 localhost/127.0.0.1）"
+            _message.value = "地址格式不正确"
             onDone()
             return
         }
@@ -278,7 +278,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun humanError(e: Throwable): String = when (e) {
-        is ApiException -> e.message?.ifBlank { "请求失败（${e.code}）" } ?: "请求失败"
-        else -> e.message?.ifBlank { "操作失败，请重试" } ?: "操作失败，请重试"
+        is ApiException -> e.message?.ifBlank { "操作失败，请稍后重试" } ?: "操作失败，请稍后重试"
+        else -> "网络异常，请稍后重试"
     }
 }

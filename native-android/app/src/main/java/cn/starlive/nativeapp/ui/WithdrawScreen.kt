@@ -232,7 +232,7 @@ fun WithdrawScreen(vm: AppViewModel) {
 
         Spacer(Modifier.height(18.dp))
         Text(
-            text = "提现受最低金额、手续费、充值冷却和每日限额规则限制；失败时按服务端提示处理。审核进度请到网页端查看。",
+            text = "提现申请提交后请耐心等待审核，结果以实际到账为准。",
             color = AppMuted,
             fontSize = 11.sp,
             modifier = Modifier.padding(bottom = 30.dp),

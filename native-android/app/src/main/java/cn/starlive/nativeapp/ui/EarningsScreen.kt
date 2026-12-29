@@ -100,7 +100,7 @@ fun EarningsScreen(vm: AppViewModel) {
                     Text("星币 · 共 $totalCount 件礼物", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
                 }
                 Text(
-                    text = "主播收益和充值余额分开记账；实际可提现金额以余额和审核规则为准。",
+                    text = "礼物收益会进入余额，可在余额中查看和提现。",
                     color = AppMuted,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(top = 4.dp),

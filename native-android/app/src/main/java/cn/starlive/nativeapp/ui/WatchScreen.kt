@@ -171,7 +171,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(err: PlaybackException) {
-                error = "播放出错：${err.errorCodeName}"
+                error = "播放出错，请稍后重试"
             }
         }
         player.addListener(listener)
@@ -238,7 +238,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             mediaUrl = vm.api.playbackUrlFor(loaded, loaded.playSid)
             whepUrl = if (loaded.roomType != "redirect") vm.api.whepUrlFor(loaded, loaded.playSid) else null
             hlsMode = whepUrl == null
-            if (mediaUrl == null && whepUrl == null) error = "该直播间没有可播放地址"
+            if (mediaUrl == null && whepUrl == null) error = "暂时无法播放"
             loading = false
 
             while (true) {
@@ -251,7 +251,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                         whepPlayer.stop()
                         error = when (auth.deniedReason) {
                             "insufficient_balance" -> "余额不足，无法继续观看"
-                            "site_trial_expired" -> "全站试看已结束"
+                            "site_trial_expired" -> "试看已结束"
                             else -> "试看已结束或余额不足"
                         }
                     } else {
@@ -304,7 +304,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             loading = false
             whepPlayer.stop()
             whepFailed = true
-            error = "WHEP 连接失败，已切换 HLS"
+            error = ""
         }
     }
 
