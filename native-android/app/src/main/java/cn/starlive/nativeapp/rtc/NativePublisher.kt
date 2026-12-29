@@ -103,7 +103,16 @@ class NativePublisher(
             track.addSink(renderer)
 
             capturer.initialize(helper, context, source.capturerObserver)
-            capturer.startCapture(640, 480, 30)
+            // 低内存/少核设备降低美颜前的采集分辨率与帧率，减少 Bebebus + I420 转换的 CPU 压力；
+            // 高配设备保持 640x480@30。
+            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val lightDevice = activityManager?.isLowRamDevice == true ||
+                Runtime.getRuntime().availableProcessors() <= 4
+            capturer.startCapture(
+                if (lightDevice) 480 else 640,
+                if (lightDevice) 360 else 480,
+                if (lightDevice) 24 else 30,
+            )
 
             pc.addTransceiver(
                 audioTrk,

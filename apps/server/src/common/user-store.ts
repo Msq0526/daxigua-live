@@ -22,6 +22,8 @@ export interface UserRecord {
   roleId?: string | null;
   isSuperAdmin?: boolean;
   createdAt?: string;
+  /** 注册时填写的邀请码（归属上级邀请人）；没填为空 */
+  inviteCode?: string;
   /** 登录令牌版本：签发 JWT 时写入，版本变化即旧 token 全部失效 */
   tokenVersion: number;
 }
@@ -41,6 +43,7 @@ interface UserRow {
   role_id: string | null;
   is_super_admin: number;
   created_at: string | number;
+  invite_code?: string | null;
   token_version?: number | string | null;
 }
 
@@ -58,6 +61,7 @@ function rowToRecord(r: UserRow): UserRecord {
     roleId: r.role_id,
     isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
     createdAt: String(r.created_at),
+    inviteCode: r.invite_code ?? undefined,
     tokenVersion: Number(r.token_version ?? 0),
   };
 }

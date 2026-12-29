@@ -10,6 +10,11 @@ interface Order {
   userId: string;
   userName?: string;
   username?: string;
+  inviteCode?: string;
+  hasInviter?: boolean;
+  inviterId?: string;
+  inviterName?: string;
+  inviterUsername?: string;
   amount: number;
   coins: number;
   provider: string;
@@ -138,6 +143,9 @@ export default function AdminOrders() {
         o.userId.toLowerCase().includes(kw) ||
         (o.userName ?? "").toLowerCase().includes(kw) ||
         (o.username ?? "").toLowerCase().includes(kw) ||
+        (o.inviteCode ?? "").toLowerCase().includes(kw) ||
+        (o.inviterName ?? "").toLowerCase().includes(kw) ||
+        (o.inviterUsername ?? "").toLowerCase().includes(kw) ||
         (o.remarkCode ?? "").toLowerCase().includes(kw) ||
         (o.tradeNo ?? "").toLowerCase().includes(kw) ||
         (o.payerNote ?? "").toLowerCase().includes(kw),
@@ -225,6 +233,10 @@ export default function AdminOrders() {
                   "用户ID",
                   "金额(元)",
                   "币数",
+                  "邀请码",
+                  "上级邀请人",
+                  "上级用户名",
+                  "上级ID",
                   "通道",
                   "状态",
                   "备注码",
@@ -241,6 +253,10 @@ export default function AdminOrders() {
                   o.userId,
                   o.amount,
                   o.coins,
+                  o.inviteCode ?? "",
+                  o.inviterName ?? "",
+                  o.inviterUsername ?? "",
+                  o.inviterId ?? "",
                   PROVIDER_LABEL[o.provider] ?? o.provider,
                   STATUS_LABEL[o.status]?.text ?? o.status,
                   o.remarkCode ?? "",
@@ -259,12 +275,13 @@ export default function AdminOrders() {
       </div>
       {error && <div className="alert alert-error">{error}</div>}
       <div className="table-wrap">
-        <table className="table" style={{ minWidth: 1180 }}>
+        <table className="table" style={{ minWidth: 1360 }}>
           <thead>
             {/* 这一列列数多：表头和状态、时间都不折行，窄屏幕上整张表横向滚动 */}
             <tr style={{ whiteSpace: "nowrap" }}>
               <th>订单号</th>
               <th>用户</th>
+              <th>上级邀请人 / 邀请码</th>
               <th>金额</th>
               <th>币数</th>
               <th>通道 / 网关交易号</th>
@@ -279,7 +296,7 @@ export default function AdminOrders() {
           <tbody>
             {shown.length === 0 && (
               <tr>
-                <td className="table-empty" colSpan={11}>
+                <td className="table-empty" colSpan={12}>
                   暂无订单
                 </td>
               </tr>
@@ -292,7 +309,22 @@ export default function AdminOrders() {
                     {fmtOrderNo(o)}
                   </td>
                   <td style={{ maxWidth: 180, whiteSpace: "normal", overflowWrap: "anywhere" }}>
-                    {o.userName || o.username || "-"}
+                    <div>{o.userName || o.username || "-"}</div>
+                    {o.username && <div className="muted small">@{o.username}</div>}
+                  </td>
+                  <td style={{ maxWidth: 200, whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                    {o.inviterName || o.inviterUsername || o.inviterId ? (
+                      <>
+                        <div>{o.inviterName || o.inviterUsername || "-"}</div>
+                        {o.inviterUsername && <div className="muted small">@{o.inviterUsername}</div>}
+                        {o.inviterId && <div className="muted small">{o.inviterId}</div>}
+                      </>
+                    ) : o.hasInviter ? (
+                      <span>有邀请码，上级账号已不存在</span>
+                    ) : (
+                      <span className="muted">无上级邀请人</span>
+                    )}
+                    {o.inviteCode && <div className="small">邀请码：{o.inviteCode}</div>}
                   </td>
                   <td>¥{o.amount}</td>
                   <td>⭐ {o.coins}</td>

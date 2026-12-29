@@ -992,9 +992,26 @@ export class AdminService {
       ),
     ];
     const users = await getUsersByIds(ids);
+    // 充值用户注册时使用的邀请码 → 邀请码创建人（上级邀请人）
+    const usedInviteCodes = [
+      ...new Set(
+        [...users.values()]
+          .map((u) => u.inviteCode)
+          .filter((c): c is string => typeof c === "string" && c.length > 0),
+      ),
+    ];
+    const inviteRows = await Promise.all(usedInviteCodes.map((c) => getInviteCode(c)));
+    const codeToInviter = new Map<string, string>();
+    for (const inv of inviteRows) {
+      if (inv?.createdBy) codeToInviter.set(inv.code, inv.createdBy);
+    }
+    const inviterUsers = await getUsersByIds([...new Set(codeToInviter.values())]);
     return rows.map((o) => {
       const u = users.get(o.userId);
       const reviewer = users.get(o.reviewedBy ?? "");
+      const inviteCode = u?.inviteCode ?? "";
+      const inviterId = inviteCode ? (codeToInviter.get(inviteCode) ?? "") : "";
+      const inviter = inviterId ? inviterUsers.get(inviterId) : undefined;
       return {
         id: o.orderId,
         // 后台看的短订单号：YYYYMMDD-HHMMSS-XXX（内部 ID 不动——网关的 out_trade_no 有长度限制）
@@ -1002,6 +1019,12 @@ export class AdminService {
         userId: o.userId,
         userName: u?.name ?? "",
         username: u?.username ?? "",
+        // 充值账号的上级邀请归属：hasInviter=false 表示注册时没填邀请码
+        inviteCode,
+        hasInviter: inviteCode.length > 0,
+        inviterId,
+        inviterName: inviter?.name ?? "",
+        inviterUsername: inviter?.username ?? "",
         amount: o.amount,
         coins: o.coins,
         provider: o.provider,
