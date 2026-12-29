@@ -269,6 +269,10 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun giftEarnings(days: Int = 14): JSONObject = withContext(Dispatchers.IO) {
+        request("/gift/earnings?days=$days", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+    }
+
     suspend fun giftList(): List<Gift> = withContext(Dispatchers.IO) {
         val root = request("/gift/list", "GET", null, auth = false)
         val arr = root.optJSONArray("data") ?: JSONArray()

@@ -158,6 +158,11 @@ fun MeScreen(vm: AppViewModel) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
+            if (user?.canBroadcast == true) {
+                TextButton(onClick = { vm.openEarnings() }) {
+                    Text("主播收益", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                }
+            }
             TextButton(onClick = {
                 nameText = user?.name.orEmpty()
                 emailText = user?.email.orEmpty()
