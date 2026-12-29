@@ -59,6 +59,7 @@ fun AppRoot(vm: AppViewModel) {
                 AppScreen.Recharge -> RechargeScreen(vm)
                 AppScreen.Withdraw -> WithdrawScreen(vm)
                 AppScreen.Earnings -> EarningsScreen(vm)
+                AppScreen.Rank -> RankScreen(vm)
                 is AppScreen.Broadcast -> BroadcastScreen(vm, current.roomId)
                 is AppScreen.Watch -> WatchScreen(vm, current.roomId)
             }

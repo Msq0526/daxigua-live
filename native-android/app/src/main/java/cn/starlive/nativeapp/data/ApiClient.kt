@@ -269,6 +269,18 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
+    suspend fun roomRank(metric: String, period: String): JSONArray = withContext(Dispatchers.IO) {
+        request("/rank/rooms?metric=$metric&period=$period", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+    }
+
+    suspend fun userRank(metric: String, period: String): JSONArray = withContext(Dispatchers.IO) {
+        request("/rank/users?metric=$metric&period=$period", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+    }
+
+    suspend fun vipRank(): JSONArray = withContext(Dispatchers.IO) {
+        request("/rank/vip", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+    }
+
     suspend fun giftEarnings(days: Int = 14): JSONObject = withContext(Dispatchers.IO) {
         request("/gift/earnings?days=$days", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
     }
