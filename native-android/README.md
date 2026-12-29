@@ -1,12 +1,12 @@
 # 原生 Android 客户端（Kotlin + Compose）
 
-这是 `daxigua-live` Android 端的原生重构版本，与旧 `mobile/` React Native 客户端并行开发，暂不替换旧工程。
+这是 `daxigua-live` Android 端的原生重构版本。正式包沿用旧包名 `cn.starlive.app`，版本 `2.0.0` / versionCode `15`，作为旧 RN 版的替代；旧 `mobile/` React Native 工程仍保留在仓库中作为备选和回退，但同一设备上不能同时安装两个 `cn.starlive.app`。
 
 ## 当前范围
 
 已完成：
 
-- 账号密码登录、服务器地址切换、本地 token 加密存储
+- 账号密码登录、本地 token 加密存储；登录页默认隐藏服务地址，长按西瓜图标可显示/隐藏
 - 注册（按 `/system/features` 自动显示邮箱验证码/邀请码；支持发送邮箱验证码）、注册成功自动登录
 - 个人中心：用户资料、余额、累计充值/提现、VIP 状态与会员套餐购买
 - 个人资料编辑（昵称/邮箱/头像 URL）与修改密码（改密后自动保存服务端下发的新 token，当前设备不掉线）
@@ -34,7 +34,7 @@
 - 头像上传（需要服务端上传接口，目前只支持填 URL）
 - 连麦、私密通话
 - 影视、管理后台
-- 礼物特效、通知与前后台推流
+- 通知与前后台推流
 
 ## 构建
 
@@ -45,7 +45,18 @@ cd native-android
 .\gradlew.bat :app:assembleRelease -PserverUrl=http://<你的服务器>:3000
 ```
 
-`serverUrl` 会写入 BuildConfig，作为首次启动的默认服务器地址；用户仍可在登录页修改。正式发布前请替换 `signingConfigs` 中的 debug 签名。
+`serverUrl` 会写入 BuildConfig，作为首次启动的默认服务器地址；需要切换时，长按登录页的西瓜图标显示/隐藏服务地址。
+
+正式签名不再使用 debug key。`native-android/keystore.properties`（已忽略，不提交）或环境变量提供以下四项；缺少时 `assembleRelease` 会直接失败：
+
+```properties
+storeFile=E:/path/to/dxg-release.jks
+storePassword=<keystore 密码>
+keyAlias=<key alias>
+keyPassword=<key 密码>
+```
+
+对应的环境变量是 `NATIVE_RELEASE_STORE_FILE`、`NATIVE_RELEASE_STORE_PASSWORD`、`NATIVE_RELEASE_KEY_ALIAS`、`NATIVE_RELEASE_KEY_PASSWORD`。keystore 和密码必须离线备份，不能提交到 Git；丢失后无法继续更新同一 App。旧 RN 发布包曾使用公开的 debug keystore 签名，切换到正式签名后旧用户需要卸载旧版再安装本包。
 
 ## Bebebus 说明
 

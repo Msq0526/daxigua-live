@@ -1,3 +1,5 @@
+import java.util.Properties
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -5,7 +7,36 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appId = providers.gradleProperty("appId").orElse("cn.starlive.nativeapp").get()
+val appId = providers.gradleProperty("appId").orElse("cn.starlive.app").get()
+
+// 正式签名从本地 native-android/keystore.properties 或环境变量读取；
+// 密钥和密码不进入仓库。没有配置时 release 构建直接失败，绝不回退 debug 签名。
+val localSigningProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun signingValue(propertyName: String, envName: String): String =
+    (System.getenv(envName) ?: localSigningProperties.getProperty(propertyName) ?: "").trim()
+
+val releaseStoreFile = signingValue("storeFile", "NATIVE_RELEASE_STORE_FILE")
+val releaseStorePassword = signingValue("storePassword", "NATIVE_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = signingValue("keyAlias", "NATIVE_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = signingValue("keyPassword", "NATIVE_RELEASE_KEY_PASSWORD")
+val hasReleaseSigning = listOf(
+    releaseStoreFile,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { it.isNotBlank() }
+
+if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) } && !hasReleaseSigning) {
+    throw GradleException(
+        "缺少正式签名配置：请创建 native-android/keystore.properties，" +
+            "或设置 NATIVE_RELEASE_STORE_FILE / NATIVE_RELEASE_STORE_PASSWORD / " +
+            "NATIVE_RELEASE_KEY_ALIAS / NATIVE_RELEASE_KEY_PASSWORD。",
+    )
+}
 
 android {
     namespace = "cn.starlive.nativeapp"
@@ -16,12 +47,23 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = 15
-        versionName = "2.0.0-native"
+        versionName = "2.0.0"
         val defaultServer = providers.gradleProperty("serverUrl").orElse("").get()
             .replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServer\"")
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -33,8 +75,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            // 测试阶段先用 debug 签名，方便直接 adb install；正式发布前替换成生产签名。
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
