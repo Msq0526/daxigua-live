@@ -7,6 +7,7 @@ import cn.starlive.nativeapp.data.ApiClient
 import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.AppPrefs
 import cn.starlive.nativeapp.data.Room
+import cn.starlive.nativeapp.data.SystemFeatures
 import cn.starlive.nativeapp.data.User
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +23,7 @@ sealed interface AppScreen {
     data object Earnings : AppScreen
     data object Rank : AppScreen
     data object Moments : AppScreen
+    data object Vod : AppScreen
     data class Broadcast(val roomId: String? = null) : AppScreen
     data class Watch(val roomId: String) : AppScreen
 }
@@ -45,11 +47,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _message = MutableStateFlow<String?>(null)
     val message = _message.asStateFlow()
 
+    private val _features = MutableStateFlow(SystemFeatures())
+    val features = _features.asStateFlow()
+
     val initialServer: String get() = prefs.serverUrl
     val lastAccount: String get() = prefs.lastAccount
 
     init {
+        viewModelScope.launch { refreshFeaturesInternal() }
         viewModelScope.launch { boot() }
+    }
+
+    private suspend fun refreshFeaturesInternal() {
+        val f = runCatching { api.systemFeatures() }.getOrNull() ?: return
+        _features.value = f
+    }
+
+    fun refreshFeatures() {
+        viewModelScope.launch { refreshFeaturesInternal() }
     }
 
     private suspend fun boot() {
@@ -84,7 +99,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun login(account: String, password: String, serverUrl: String, onDone: () -> Unit) {
         val normalized = api.normalizeServerUrl(serverUrl)
         if (normalized == null) {
-            _message.value = "地址格式不正确"
+            _message.value = "地址格式不正确；公网服务器必须使用 https://"
             onDone()
             return
         }
@@ -128,7 +143,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val normalized = api.normalizeServerUrl(serverUrl)
         if (normalized == null) {
-            _message.value = "地址格式不正确"
+            _message.value = "地址格式不正确；公网服务器必须使用 https://"
             onDone()
             return
         }
@@ -255,6 +270,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openMoments() {
         _screen.value = AppScreen.Moments
+    }
+
+    fun openVod() {
+        _screen.value = AppScreen.Vod
     }
 
     fun openBroadcast() {

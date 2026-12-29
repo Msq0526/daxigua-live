@@ -34,6 +34,19 @@ fun AppRoot(vm: AppViewModel) {
     val booting by vm.booting.collectAsStateWithLifecycle()
     val screen by vm.screen.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
+    val features by vm.features.collectAsStateWithLifecycle()
+
+    LaunchedEffect(screen) {
+        if (screen is AppScreen.Home) vm.refreshFeatures()
+    }
+
+    // 后台关闭的功能即使有历史入口也不允许停留在对应页面。
+    LaunchedEffect(screen, features) {
+        when {
+            screen is AppScreen.Moments && !features.momentsEnabled -> vm.goHome()
+            screen is AppScreen.Vod && !features.vodEnabled -> vm.goHome()
+        }
+    }
 
     LaunchedEffect(message) {
         if (message != null) {
@@ -51,18 +64,32 @@ fun AppRoot(vm: AppViewModel) {
         if (booting) {
             BootSplash()
         } else {
-            when (val current = screen) {
-                AppScreen.Login -> LoginScreen(vm)
-                AppScreen.Register -> RegisterScreen(vm)
-                AppScreen.Home -> HomeScreen(vm)
-                AppScreen.Me -> MeScreen(vm)
-                AppScreen.Recharge -> RechargeScreen(vm)
-                AppScreen.Withdraw -> WithdrawScreen(vm)
-                AppScreen.Earnings -> EarningsScreen(vm)
-                AppScreen.Rank -> RankScreen(vm)
-                AppScreen.Moments -> MomentsScreen(vm)
-                is AppScreen.Broadcast -> BroadcastScreen(vm, current.roomId)
-                is AppScreen.Watch -> WatchScreen(vm, current.roomId)
+            val current = screen
+            val showMainNav = current is AppScreen.Home ||
+                current is AppScreen.Vod ||
+                current is AppScreen.Moments ||
+                current is AppScreen.Rank ||
+                current is AppScreen.Me
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) {
+                    when (current) {
+                        AppScreen.Login -> LoginScreen(vm)
+                        AppScreen.Register -> RegisterScreen(vm)
+                        AppScreen.Home -> HomeScreen(vm)
+                        AppScreen.Me -> MeScreen(vm)
+                        AppScreen.Recharge -> RechargeScreen(vm)
+                        AppScreen.Withdraw -> WithdrawScreen(vm)
+                        AppScreen.Earnings -> EarningsScreen(vm)
+                        AppScreen.Rank -> RankScreen(vm)
+                        AppScreen.Moments -> MomentsScreen(vm)
+                        AppScreen.Vod -> VodScreen(vm)
+                        is AppScreen.Broadcast -> BroadcastScreen(vm, current.roomId)
+                        is AppScreen.Watch -> WatchScreen(vm, current.roomId)
+                    }
+                }
+                if (showMainNav) {
+                    AppBottomNav(vm, current, features)
+                }
             }
         }
         message?.let { text ->

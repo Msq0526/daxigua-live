@@ -30,7 +30,7 @@ class ApiClient(private val prefs: AppPrefs) {
     val serverUrl: String get() = prefs.serverUrl
 
     fun updateServerUrl(url: String) {
-        prefs.serverUrl = normalizeServerUrl(url) ?: error("地址格式不正确")
+        prefs.serverUrl = normalizeServerUrl(url) ?: error("地址格式不正确；公网服务器必须使用 https://")
     }
 
     /** 登录；成功后保存 token 和完整用户资料（登录接口本身不带 permissions）。 */
@@ -147,6 +147,55 @@ class ApiClient(private val prefs: AppPrefs) {
     /** 站内画质配置接口，注册时按 RN 端同样判断邮箱验证、邀请码是否开启。 */
     suspend fun features(): JSONObject = withContext(Dispatchers.IO) {
         request("/system/features", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun systemFeatures(): SystemFeatures = withContext(Dispatchers.IO) {
+        val f = features()
+        SystemFeatures(
+            vodEnabled = f.optBoolean("vodEnabled", false),
+            momentsEnabled = f.optBoolean("momentsEnabled", false),
+            paidRoomEnabled = f.optBoolean("paidRoomEnabled", false),
+            webrtcPlaybackEnabled = f.optBoolean("webrtcPlaybackEnabled", true),
+        )
+    }
+
+    suspend fun vodList(tag: String? = null): List<VodCard> = withContext(Dispatchers.IO) {
+        val path = if (tag.isNullOrBlank()) "/vod/list" else "/vod/list?tag=${enc(tag)}"
+        val root = request(path, "GET", null, auth = true)
+        val arr = root.optJSONArray("data") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val cover = o.optString("cover").ifBlank { null }
+                add(
+                    VodCard(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        cover = cover,
+                        category = o.optString("category"),
+                        playCount = o.optInt("playCount", 0),
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun vodTags(): List<VodTag> = withContext(Dispatchers.IO) {
+        val root = request("/vod/tags", "GET", null, auth = true)
+        val arr = root.optJSONArray("data") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(VodTag(id = o.optString("id"), name = o.optString("name"), count = o.optInt("count", 0)))
+            }
+        }
+    }
+
+    suspend fun vodPlayUrl(id: String): String = withContext(Dispatchers.IO) {
+        val root = request("/vod/${enc(id)}/play", "GET", null, auth = true)
+        val url = root.optJSONObject("data")?.optString("playUrl").orEmpty()
+        if (url.isBlank()) throw ApiException(-1, "播放地址获取失败")
+        normalizeMediaUrl(url) ?: url
     }
 
     suspend fun sendEmailCode(email: String) = withContext(Dispatchers.IO) {
@@ -488,7 +537,11 @@ class ApiClient(private val prefs: AppPrefs) {
     fun normalizeServerUrl(input: String): String? {
         var s = input.trim()
         if (s.isEmpty()) return null
-        if (!Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(s)) s = "http://$s"
+        if (!Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            // 未写协议时：局域网/测试地址补 http，公网域名默认 https。
+            val host = s.substringBefore("/").substringBefore(":").lowercase()
+            s = if (isLocalOrPrivateHost(host)) "http://$s" else "https://$s"
+        }
         return try {
             val u = URI(s)
             val scheme = u.scheme?.lowercase() ?: return null
@@ -496,11 +549,23 @@ class ApiClient(private val prefs: AppPrefs) {
             if (scheme != "http" && scheme != "https") return null
             if (host == "localhost" || host == "127.0.0.1") return null
             if (host.isEmpty()) return null
+            // 公网地址必须使用 HTTPS；只允许局域网/本机测试地址走 HTTP，避免登录密码和 token 明文传输。
+            if (scheme == "http" && !isLocalOrPrivateHost(host)) return null
             val port = if (u.port > 0) ":${u.port}" else ""
             "$scheme://$host$port"
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun isLocalOrPrivateHost(host: String): Boolean {
+        val h = host.lowercase()
+        if (h == "10.0.2.2" || h.endsWith(".local") || h.endsWith(".lan")) return true
+        val ip = h.split(".").map { it.toIntOrNull() ?: return false }
+        if (ip.size != 4 || ip.any { it !in 0..255 }) return false
+        return ip[0] == 10 ||
+            (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 172 && ip[1] in 16..31)
     }
 
     /** 直接 POST 原始 SDP 到 WHIP/WHEP 地址；返回 answer 和 Location。 */

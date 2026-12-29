@@ -51,6 +51,7 @@ fun HomeScreen(vm: AppViewModel) {
     LaunchedEffect(Unit) {
         while (true) {
             vm.refreshRooms()
+            vm.refreshFeatures()
             delay(8000)
         }
     }
@@ -86,18 +87,6 @@ fun HomeScreen(vm: AppViewModel) {
                 ) {
                     Text("开播", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
-            }
-            TextButton(onClick = { vm.openMoments() }) {
-                Text("瓜圈", color = Color(0xFF4ADE80))
-            }
-            TextButton(onClick = { vm.openRank() }) {
-                Text("排行", color = Color(0xFFFBBF24))
-            }
-            TextButton(onClick = { vm.openMe() }) {
-                Text("我的", color = BrandBlue)
-            }
-            TextButton(onClick = { vm.logout() }) {
-                Text("退出", color = AppMuted)
             }
         }
 

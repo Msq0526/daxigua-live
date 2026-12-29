@@ -142,4 +142,25 @@ data class VipStatus(
     val packages: List<VipPackage> = emptyList(),
 )
 
+data class SystemFeatures(
+    val vodEnabled: Boolean = false,
+    val momentsEnabled: Boolean = false,
+    val paidRoomEnabled: Boolean = false,
+    val webrtcPlaybackEnabled: Boolean = true,
+)
+
+data class VodCard(
+    val id: String = "",
+    val name: String = "",
+    val cover: String? = null,
+    val category: String = "",
+    val playCount: Int = 0,
+)
+
+data class VodTag(
+    val id: String = "",
+    val name: String = "",
+    val count: Int = 0,
+)
+
 class ApiException(val code: Int, message: String) : Exception(message)

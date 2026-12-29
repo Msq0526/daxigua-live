@@ -2,6 +2,7 @@ package cn.starlive.nativeapp.ui
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -61,10 +62,12 @@ import cn.starlive.nativeapp.data.GiftEvent
 import cn.starlive.nativeapp.data.Redpacket
 import cn.starlive.nativeapp.data.Room
 import cn.starlive.nativeapp.data.RoomSocket
+import cn.starlive.nativeapp.data.WatchAuthorization
 import cn.starlive.nativeapp.rtc.RtcEnvironment
 import cn.starlive.nativeapp.rtc.WhepPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.webrtc.SurfaceViewRenderer
 
@@ -115,6 +118,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var whepUrl by remember { mutableStateOf<String?>(null) }
     var hlsMode by remember { mutableStateOf(false) }
     var whepFailed by remember { mutableStateOf(false) }
+    var whepConnected by remember { mutableStateOf(false) }
+    var whepAttempt by remember { mutableIntStateOf(0) }
+    var hlsReloadSeq by remember { mutableIntStateOf(0) }
+    var playerErrorSeq by remember { mutableIntStateOf(0) }
+    var playerRetries by remember { mutableIntStateOf(0) }
+    var trialDeadlineMs by remember { mutableStateOf<Long?>(null) }
     var error by remember { mutableStateOf("") }
     var blocked by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
@@ -143,7 +152,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val whepPlayer = remember {
-        WhepPlayer(context, vm.api) { mainHandler.post { whepFailed = true } }
+        WhepPlayer(
+            context = context,
+            api = vm.api,
+            onFailed = { mainHandler.post { whepFailed = true } },
+            onConnected = { mainHandler.post { whepConnected = true } },
+        )
     }
     val whepRenderer = remember {
         RtcEnvironment.ensure(context)
@@ -166,18 +180,94 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         giftBannerSeq += 1
     }
 
+    fun applyAuthorization(auth: WatchAuthorization) {
+        if (auth.denied) {
+            blocked = true
+            trialDeadlineMs = null
+            loading = false
+            player.stop()
+            whepPlayer.stop()
+            error = when (auth.deniedReason) {
+                "insufficient_balance" -> "余额不足，无法继续观看"
+                "site_trial_expired", "trial_expired" -> "试看已结束，开通会员后可继续观看"
+                else -> "试看已结束或余额不足"
+            }
+            return
+        }
+        trialDeadlineMs = if (auth.mode == "trial" && auth.remainingSeconds != null) {
+            System.currentTimeMillis() + auth.remainingSeconds * 1000L
+        } else {
+            null
+        }
+        if (!auth.playSid.isNullOrBlank() && auth.playSid != playSid) {
+            playSid = auth.playSid
+            val loaded = room
+            if (loaded != null) {
+                mediaUrl = vm.api.playbackUrlFor(loaded, playSid)
+                whepUrl = if (loaded.roomType != "redirect") {
+                    vm.api.whepUrlFor(loaded, playSid)
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
     BackHandler { vm.goHome() }
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlayerError(err: PlaybackException) {
-                error = "播放出错，请稍后重试"
+                if (!blocked && hlsMode) {
+                    Log.w("WatchScreen", "HLS error code=${err.errorCodeName} retry=$playerRetries")
+                    playerErrorSeq += 1
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    error = ""
+                    playerRetries = 0
+                    loading = false
+                }
             }
         }
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)
             player.release()
+        }
+    }
+
+    // 播放器错误不再立刻把用户挡在外面：先刷新播放凭据并自动重连几次。
+    LaunchedEffect(playerErrorSeq) {
+        if (playerErrorSeq == 0 || blocked) return@LaunchedEffect
+        if (playerRetries >= 3) {
+            loading = false
+            error = "播放出错，请稍后重试"
+            return@LaunchedEffect
+        }
+        playerRetries += 1
+        error = ""
+        loading = true
+        delay(1200)
+        try {
+            val auth = vm.api.watchHeartbeat(roomId, playSid)
+            applyAuthorization(auth)
+            if (blocked) return@LaunchedEffect
+            if (hlsMode) {
+                hlsReloadSeq += 1
+            } else {
+                whepFailed = false
+                whepAttempt += 1
+            }
+        } catch (e: Exception) {
+            loading = false
+            if (e is ApiException && e.code == 401) {
+                vm.logout()
+            } else {
+                error = vm.humanError(e)
+            }
         }
     }
 
@@ -242,24 +332,17 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             loading = false
 
             while (true) {
-                if (!blocked) {
-                    runCatching { vm.api.roomHeartbeat(roomId) }
-                    val auth = vm.api.watchHeartbeat(roomId, playSid)
-                    if (auth.denied) {
-                        blocked = true
-                        player.stop()
-                        whepPlayer.stop()
-                        error = when (auth.deniedReason) {
-                            "insufficient_balance" -> "余额不足，无法继续观看"
-                            "site_trial_expired" -> "试看已结束"
-                            else -> "试看已结束或余额不足"
-                        }
-                    } else {
-                        if (!auth.playSid.isNullOrBlank() && auth.playSid != playSid) {
-                            playSid = auth.playSid
-                            mediaUrl = vm.api.playbackUrlFor(loaded, playSid)
-                            whepUrl = if (loaded.roomType != "redirect") vm.api.whepUrlFor(loaded, playSid) else null
-                        }
+                try {
+                    if (!blocked) {
+                        runCatching { vm.api.roomHeartbeat(roomId) }
+                        val auth = vm.api.watchHeartbeat(roomId, playSid)
+                        applyAuthorization(auth)
+                    }
+                } catch (e: Exception) {
+                    // 单次心跳失败不能终止整个观看会话；否则 playSid 过期后会表现为 HLS 播放错误。
+                    if (e is ApiException && e.code == 401) {
+                        vm.logout()
+                        break
                     }
                 }
                 delay(10_000)
@@ -286,20 +369,30 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
-    LaunchedEffect(whepUrl, hlsMode) {
+    LaunchedEffect(whepUrl, hlsMode, whepAttempt) {
         val url = whepUrl
         if (hlsMode || url.isNullOrBlank()) {
             whepPlayer.stop()
             return@LaunchedEffect
         }
         loading = true
+        whepConnected = false
         try {
             // 先让 SurfaceViewRenderer 挂到窗口上，再开始 WHEP。
             kotlinx.coroutines.delay(250)
             whepPlayer.start(url, whepRenderer)
-            loading = false
-            error = ""
-            runCatching { player.stop() }
+            // WebRTC 在部分网络下会黑屏到 ICE 超时（约 30 秒）。最多等 7 秒，连不上就立刻走 HLS。
+            withTimeoutOrNull(7000) {
+                while (!whepConnected && !whepFailed) delay(150)
+            }
+            if (whepConnected && !whepFailed) {
+                loading = false
+                error = ""
+                runCatching { player.stop() }
+            } else {
+                whepPlayer.stop()
+                whepFailed = true
+            }
         } catch (e: Exception) {
             loading = false
             whepPlayer.stop()
@@ -315,13 +408,17 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
-    LaunchedEffect(hlsMode, mediaUrl) {
+    LaunchedEffect(hlsMode, mediaUrl, hlsReloadSeq) {
         if (!hlsMode) {
             runCatching { player.stop() }
             return@LaunchedEffect
         }
         val url = mediaUrl
-        if (url.isNullOrBlank()) return@LaunchedEffect
+        if (url.isNullOrBlank()) {
+            loading = false
+            if (error.isBlank()) error = "暂时无法播放"
+            return@LaunchedEffect
+        }
         runCatching {
             player.setMediaItem(MediaItem.fromUri(url))
             player.prepare()
@@ -418,6 +515,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 gift = giftBanner,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
             )
+            trialDeadlineMs?.let { deadline ->
+                TrialBadge(
+                    deadlineMs = deadline,
+                    modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 10.dp),
+                )
+            }
             if (error.isNotBlank()) {
                 Surface(
                     color = Color(0xAA000000),
@@ -668,6 +771,32 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     }
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun TrialBadge(deadlineMs: Long, modifier: Modifier = Modifier) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(deadlineMs) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val remaining = ((deadlineMs - now) / 1000L).coerceAtLeast(0L).toInt()
+    val m = remaining / 60
+    val s = remaining % 60
+    Surface(
+        color = if (remaining <= 30) Color(0xCCB91C1C) else Color(0x99000000),
+        shape = RoundedCornerShape(20.dp),
+        modifier = modifier,
+    ) {
+        Text(
+            text = if (remaining > 0) "试看剩余 %02d:%02d".format(m, s) else "试看即将结束",
+            color = Color.White,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
 }

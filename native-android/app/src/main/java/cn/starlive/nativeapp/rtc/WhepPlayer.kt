@@ -28,6 +28,7 @@ class WhepPlayer(
     private val context: Context,
     private val api: ApiClient,
     private val onFailed: (String) -> Unit,
+    private val onConnected: () -> Unit = {},
 ) {
     private var peerConnection: PeerConnection? = null
     private var videoTrack: VideoTrack? = null
@@ -105,6 +106,9 @@ class WhepPlayer(
         }
 
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+            if (!stopping && newState == PeerConnection.PeerConnectionState.CONNECTED) {
+                onConnected()
+            }
             if (!stopping && (newState == PeerConnection.PeerConnectionState.FAILED ||
                     newState == PeerConnection.PeerConnectionState.CLOSED)) {
                 onFailed("WHEP 连接失败")

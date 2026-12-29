@@ -1,4 +1,4 @@
-﻿package cn.starlive.nativeapp.ui
+package cn.starlive.nativeapp.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
@@ -557,6 +557,9 @@ fun RechargeScreen(vm: AppViewModel) {
                             WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 webViewClient = WebViewClient()
                                 loadDataWithBaseURL(vm.api.serverUrl, html, "text/html", "utf-8", null)
                             }

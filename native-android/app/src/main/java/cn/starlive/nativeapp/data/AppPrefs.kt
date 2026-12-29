@@ -8,15 +8,17 @@ import cn.starlive.nativeapp.BuildConfig
 
 /**
  * 原生客户端本地存储。
- * - token 放 Android Keystore 加密的 SharedPreferences；Keystore 不可用时退回普通私有存储，保证还能登录。
- * - 服务器地址、上次账号、用户缓存放普通私有存储。
+ * - token 只放 Android Keystore 加密的 SharedPreferences；Keystore 不可用时仅保存在本次进程内存，
+ *   不再退回明文 SharedPreferences。
+ * - 服务器地址、上次账号、用户缓存放普通私有存储（不含 token/密码）。
  */
 class AppPrefs(context: Context) {
     private val appContext = context.applicationContext
     private val plain: SharedPreferences =
         appContext.getSharedPreferences("starlive_native", Context.MODE_PRIVATE)
+    private var memoryToken: String? = null
 
-    private val secure: SharedPreferences by lazy {
+    private val secure: SharedPreferences? by lazy {
         try {
             val masterKey = MasterKey.Builder(appContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -29,7 +31,7 @@ class AppPrefs(context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
         } catch (_: Exception) {
-            plain
+            null
         }
     }
 
@@ -43,10 +45,20 @@ class AppPrefs(context: Context) {
         }
 
     var token: String?
-        get() = secure.getString(KEY_TOKEN, null)
+        get() = secure?.getString(KEY_TOKEN, null) ?: memoryToken
         set(value) {
-            if (value.isNullOrBlank()) secure.edit().remove(KEY_TOKEN).apply()
-            else secure.edit().putString(KEY_TOKEN, value).apply()
+            val store = secure
+            if (store == null) {
+                memoryToken = value
+                return
+            }
+            if (value.isNullOrBlank()) {
+                memoryToken = null
+                store.edit().remove(KEY_TOKEN).apply()
+            } else {
+                memoryToken = null
+                store.edit().putString(KEY_TOKEN, value).apply()
+            }
         }
 
     var userJson: String?
