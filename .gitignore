@@ -37,7 +37,7 @@ Thumbs.db
 # Runtime data
 recordings/
 videos/
-data/
+/data/
 
 # Redis 本地数据
 *.rdb

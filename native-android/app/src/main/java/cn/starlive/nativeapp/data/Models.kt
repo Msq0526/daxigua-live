@@ -1,0 +1,63 @@
+package cn.starlive.nativeapp.data
+
+data class User(
+    val id: String = "",
+    val name: String = "",
+    val username: String = "",
+    val avatarUrl: String? = null,
+    val isSuperAdmin: Boolean = false,
+    val permissions: List<String> = emptyList(),
+    val levelBadge: String = "",
+    val banned: Boolean = false,
+    val muted: Boolean = false,
+) {
+    val canBroadcast: Boolean
+        get() = !isSuperAdmin && permissions.contains("broadcast")
+}
+
+data class Room(
+    val id: String,
+    val title: String = "",
+    val ownerId: String = "",
+    val isPublic: Boolean = true,
+    val status: String = "idle",
+    val announcement: String = "",
+    val roomType: String = "normal",
+    val playbackUrl: String? = null,
+    val whepUrl: String? = null,
+    val streamId: String? = null,
+    val streamKey: String? = null,
+    val publishToken: String? = null,
+    val playSid: String? = null,
+    val whipUrl: String? = null,
+    val viewerCount: Int = 0,
+    val registeredCount: Int = 0,
+    val guestCount: Int = 0,
+    val isPaid: Boolean = false,
+    val pricePerMinCoins: Int = 0,
+    val banned: Boolean = false,
+    val watchDenied: String? = null,
+    val createdAt: Long = 0L,
+) {
+    val isLive: Boolean get() = status == "active" || status == "connected"
+}
+
+data class AuthResult(val user: User, val token: String)
+
+data class WatchAuthorization(
+    val mode: String = "trial",
+    val remainingSeconds: Int? = null,
+    val watchedSeconds: Int? = null,
+    val playSid: String? = null,
+    val deniedReason: String? = null,
+    val denied: Boolean = false,
+)
+
+data class Danmaku(
+    val id: String = "",
+    val name: String = "",
+    val content: String = "",
+    val ts: Long = 0L,
+)
+
+class ApiException(val code: Int, message: String) : Exception(message)

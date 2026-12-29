@@ -1,0 +1,395 @@
+package cn.starlive.nativeapp.data
+
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * 现有 NestJS 服务的 API 客户端。保持和 RN 端同一套 /api 协议：
+ * 成功响应 {code:0,message:"ok",data}; 鉴权使用 Authorization: Bearer <JWT>。
+ */
+class ApiClient(private val prefs: AppPrefs) {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val sdpMedia = "application/sdp".toMediaType()
+
+    val serverUrl: String get() = prefs.serverUrl
+
+    fun updateServerUrl(url: String) {
+        prefs.serverUrl = normalizeServerUrl(url) ?: error("服务器地址不合法")
+    }
+
+    /** 登录；成功后保存 token 和完整用户资料（登录接口本身不带 permissions）。 */
+    suspend fun login(account: String, password: String): AuthResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("account", account).put("password", password)
+        val root = request("/auth/login", "POST", body, auth = false)
+        val data = root.optJSONObject("data") ?: throw ApiException(-1, "登录返回数据异常")
+        val token = data.optString("token").ifBlank { throw ApiException(-1, "登录未返回 token") }
+        prefs.token = token
+        val loginUser = data.optJSONObject("user")?.toUser() ?: User()
+        val me = me() ?: loginUser
+        prefs.userJson = me.toJson().toString()
+        prefs.lastAccount = account
+        AuthResult(me, token)
+    }
+
+    suspend fun me(): User? = withContext(Dispatchers.IO) {
+        val token = prefs.token ?: return@withContext null
+        try {
+            val root = request("/auth/me", "GET", null, auth = true)
+            val user = root.optJSONObject("data")?.optJSONObject("user")
+            if (user == null) {
+                prefs.token = null
+                prefs.userJson = null
+                null
+            } else {
+                user.toUser()
+            }
+        } catch (e: ApiException) {
+            if (e.code == 401) {
+                prefs.token = null
+                prefs.userJson = null
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
+    fun cachedUser(): User? = prefs.userJson?.let {
+        runCatching { JSONObject(it).toUser() }.getOrNull()
+    }
+
+    fun encodeUser(user: User): String = user.toJson().toString()
+
+    suspend fun plaza(): List<Room> = withContext(Dispatchers.IO) {
+        val root = request("/room/plaza", "GET", null, auth = true)
+        val arr = root.optJSONObject("data")?.optJSONArray("rooms")
+        arr?.toRoomList() ?: emptyList()
+    }
+
+    suspend fun myRooms(): List<Room> = withContext(Dispatchers.IO) {
+        val root = request("/room/list?mine=true", "GET", null, auth = true)
+        root.optJSONArray("data")?.toRoomList() ?: emptyList()
+    }
+
+    suspend fun getRoom(roomId: String, password: String? = null): Room =
+        withContext(Dispatchers.IO) {
+            val q = if (password.isNullOrEmpty()) {
+                "/room/get?roomId=${enc(roomId)}"
+            } else {
+                "/room/get?roomId=${enc(roomId)}&password=${enc(password)}"
+            }
+            val root = request(q, "GET", null, auth = true)
+            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "房间数据异常")
+        }
+
+    suspend fun createRoom(title: String, announcement: String = "", isPublic: Boolean = true): Room =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("title", title)
+                .put("isPublic", isPublic)
+                .put("announcement", announcement)
+            val root = request("/room/create", "POST", body, auth = true)
+            root.optJSONObject("data")?.toRoom() ?: throw ApiException(-1, "创建房间返回异常")
+        }
+
+    suspend fun recentDanmaku(roomId: String): List<Danmaku> = withContext(Dispatchers.IO) {
+        val root = request("/danmaku/recent?roomId=${enc(roomId)}", "GET", null, auth = true)
+        val arr = root.optJSONArray("data")
+        arr?.toDanmakuList() ?: emptyList()
+    }
+
+    suspend fun sendDanmaku(roomId: String, content: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("roomId", roomId).put("content", content)
+        request("/danmaku/send", "POST", body, auth = true)
+    }
+
+    suspend fun roomHeartbeat(roomId: String) = withContext(Dispatchers.IO) {
+        request("/room/${enc(roomId)}/heartbeat", "POST", JSONObject(), auth = true)
+    }
+
+    suspend fun watchHeartbeat(roomId: String, sid: String?): WatchAuthorization =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("roomId", roomId)
+            if (!sid.isNullOrBlank()) body.put("sid", sid)
+            val result = requestRaw("/watch/heartbeat", "POST", body, auth = true, allow402 = true)
+            val code = result.optInt("code", 0)
+            val data = result.optJSONObject("data") ?: JSONObject()
+            if (code == 402) {
+                WatchAuthorization(denied = true, deniedReason = data.optString("reason", "trial_expired"))
+            } else if (code != 0) {
+                throw ApiException(code, result.optString("message", "观看心跳失败"))
+            } else {
+                WatchAuthorization(
+                    mode = data.optString("mode", "trial"),
+                    remainingSeconds = data.optInt("remainingSeconds", -1).takeIf { it >= 0 },
+                    watchedSeconds = data.optInt("watchedSeconds", -1).takeIf { it >= 0 },
+                    playSid = data.optString("playSid").takeIf { it.isNotBlank() },
+                )
+            }
+        }
+
+    /** 站内画质配置接口，注册时按 RN 端同样判断邮箱验证、邀请码是否开启。 */
+    suspend fun features(): JSONObject = withContext(Dispatchers.IO) {
+        request("/system/features", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun sendEmailCode(email: String) = withContext(Dispatchers.IO) {
+        request("/auth/send-code", "POST", JSONObject().put("email", email), auth = false)
+    }
+
+    suspend fun register(
+        username: String,
+        password: String,
+        email: String? = null,
+        emailCode: String? = null,
+        inviteCode: String? = null,
+    ): AuthResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("username", username).put("password", password)
+        if (!email.isNullOrBlank()) body.put("email", email)
+        if (!emailCode.isNullOrBlank()) body.put("emailCode", emailCode)
+        if (!inviteCode.isNullOrBlank()) body.put("inviteCode", inviteCode)
+        val root = request("/auth/register", "POST", body, auth = false)
+        val data = root.optJSONObject("data") ?: throw ApiException(-1, "注册返回异常")
+        val token = data.optString("token").ifBlank { throw ApiException(-1, "注册未返回 token") }
+        prefs.token = token
+        val me = me() ?: data.optJSONObject("user")?.toUser() ?: User()
+        prefs.userJson = me.toJson().toString()
+        AuthResult(me, token)
+    }
+
+    fun whipUrlFor(room: Room): String? {
+        val normalized = normalizeMediaUrl(room.whipUrl)
+        if (!normalized.isNullOrBlank()) return normalized
+        val key = room.streamKey ?: return null
+        val token = room.publishToken ?: return null
+        val scheme = mediaScheme()
+        val host = mediaHost()
+        val port = 8889
+        return "$scheme://$host:$port/$key/whip?tok=${enc(token)}"
+    }
+
+    fun whepUrlFor(room: Room, sid: String? = room.playSid): String? {
+        val normalized = normalizeMediaUrl(room.whepUrl) ?: return null
+        return withPlayToken(normalized, sid)
+    }
+
+    fun playbackUrlFor(room: Room, sid: String? = room.playSid): String? {
+        val normalized = normalizeMediaUrl(room.playbackUrl) ?: return null
+        return withPlayToken(normalized, sid)
+    }
+
+    /**
+     * 把服务端配置里返回的 localhost/127.0.0.1 流媒体地址改成手机实际能访问的站点主机。
+     * 端口保留（流媒体通常是 8189/3000），协议沿用当前站点协议。
+     */
+    fun normalizeMediaUrl(input: String?): String? {
+        if (input.isNullOrBlank()) return null
+        if (input.startsWith("/")) return serverUrl.trimEnd('/') + input
+        return try {
+            val u = URI(input)
+            val host = u.host?.lowercase()
+            if (host == null || (host != "localhost" && host != "127.0.0.1")) {
+                return input
+            }
+            val site = URI(serverUrl)
+            val scheme = site.scheme ?: "http"
+            val siteHost = site.host ?: return input
+            val port = if (u.port > 0) u.port else site.port
+            val rebuilt = URI(scheme, null, siteHost, port, u.path, u.query, null)
+            rebuilt.toString()
+        } catch (_: Exception) {
+            input
+        }
+    }
+
+    fun withPlayToken(url: String?, sid: String?): String? {
+        if (url.isNullOrBlank() || sid.isNullOrBlank()) return url
+        if (Regex("[?&]tok=").containsMatchIn(url)) return url
+        return url + (if (url.contains("?")) "&" else "?") + "tok=" + enc(sid)
+    }
+
+    fun mediaHost(): String = URI(serverUrl).host ?: serverUrl.removePrefix("http://").removePrefix("https://")
+        .substringBefore(":")
+
+    fun mediaScheme(): String = URI(serverUrl).scheme ?: "http"
+
+    fun normalizeServerUrl(input: String): String? {
+        var s = input.trim()
+        if (s.isEmpty()) return null
+        if (!Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(s)) s = "http://$s"
+        return try {
+            val u = URI(s)
+            val scheme = u.scheme?.lowercase() ?: return null
+            val host = u.host?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            if (host == "localhost" || host == "127.0.0.1") return null
+            if (host.isEmpty()) return null
+            val port = if (u.port > 0) ":${u.port}" else ""
+            "$scheme://$host$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 直接 POST 原始 SDP 到 WHIP/WHEP 地址；返回 answer 和 Location。 */
+    suspend fun sdpExchange(url: String, offerSdp: String): Pair<String, String?> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(url)
+                .post(offerSdp.toRequestBody(sdpMedia))
+                .header("Accept", "application/sdp")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw ApiException(resp.code, "流媒体信令失败（HTTP ${resp.code}）")
+                }
+                text to resp.header("Location")
+            }
+        }
+
+    suspend fun deleteSession(location: String?) = withContext(Dispatchers.IO) {
+        if (location.isNullOrBlank()) return@withContext
+        runCatching {
+            val req = Request.Builder().url(location).delete().build()
+            http.newCall(req).execute().close()
+        }
+    }
+
+    private suspend fun request(
+        path: String,
+        method: String,
+        body: JSONObject?,
+        auth: Boolean,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val root = requestRaw(path, method, body, auth)
+        val code = root.optInt("code", 0)
+        if (code != 0) throw ApiException(code, root.optString("message", "请求失败"))
+        root
+    }
+
+    private fun requestRaw(
+        path: String,
+        method: String,
+        body: JSONObject?,
+        auth: Boolean,
+        allow402: Boolean = false,
+    ): JSONObject {
+        val builder = Request.Builder().url(serverUrl.trimEnd('/') + "/api" + path)
+        builder.header("Accept", "application/json")
+        if (auth) {
+            prefs.token?.let { builder.header("Authorization", "Bearer $it") }
+        }
+        val requestBody = body?.toString()?.toRequestBody(jsonMedia)
+        when (method) {
+            "GET" -> builder.get()
+            "POST" -> builder.post(requestBody ?: "{}".toRequestBody(jsonMedia))
+            "DELETE" -> builder.delete()
+            else -> builder.method(method, requestBody)
+        }
+        http.newCall(builder.build()).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            val root = try {
+                if (text.isBlank()) JSONObject() else JSONObject(text)
+            } catch (_: Exception) {
+                throw ApiException(resp.code, "服务器返回格式错误（HTTP ${resp.code}）")
+            }
+            if (!resp.isSuccessful && !(allow402 && resp.code == 402)) {
+                throw ApiException(
+                    root.optInt("code", resp.code).takeIf { it != 0 } ?: resp.code,
+                    root.optString("message", "请求失败（HTTP ${resp.code}）"),
+                )
+            }
+            return root
+        }
+    }
+
+    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private fun JSONArray?.toRoomList(): List<Room> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { i -> optJSONObject(i)?.toRoom() }
+    }
+
+    private fun JSONArray.toDanmakuList(): List<Danmaku> {
+        return (0 until length()).mapNotNull { i ->
+            val o = optJSONObject(i) ?: return@mapNotNull null
+            Danmaku(
+                id = o.optString("id"),
+                name = o.optString("name"),
+                content = o.optString("content"),
+                ts = o.optLong("ts"),
+            )
+        }
+    }
+
+    private fun JSONObject.toUser(): User {
+        val perms = mutableListOf<String>()
+        optJSONArray("permissions")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(perms::add)
+        }
+        return User(
+            id = optString("id"),
+            name = optString("name", optString("username")),
+            username = optString("username"),
+            avatarUrl = optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+            isSuperAdmin = optBoolean("isSuperAdmin", false),
+            permissions = perms,
+            levelBadge = optString("levelBadge"),
+            banned = optBoolean("banned", false),
+            muted = optBoolean("muted", false),
+        )
+    }
+
+    private fun JSONObject.toRoom(): Room = Room(
+        id = optString("id"),
+        title = optString("title"),
+        ownerId = optString("ownerId"),
+        isPublic = optBoolean("isPublic", true),
+        status = optString("status", "idle"),
+        announcement = optString("announcement"),
+        roomType = optString("roomType", "normal"),
+        playbackUrl = optString("playbackUrl").takeIf { it.isNotBlank() && it != "null" },
+        whepUrl = optString("whepUrl").takeIf { it.isNotBlank() && it != "null" },
+        streamId = optString("streamId").takeIf { it.isNotBlank() && it != "null" },
+        streamKey = optString("streamKey").takeIf { it.isNotBlank() && it != "null" },
+        publishToken = optString("publishToken").takeIf { it.isNotBlank() && it != "null" },
+        playSid = optString("playSid").takeIf { it.isNotBlank() && it != "null" },
+        whipUrl = optString("whipUrl").takeIf { it.isNotBlank() && it != "null" },
+        viewerCount = optInt("viewerCount"),
+        registeredCount = optInt("registeredCount"),
+        guestCount = optInt("guestCount"),
+        isPaid = optBoolean("isPaid", false),
+        pricePerMinCoins = optInt("pricePerMinCoins"),
+        banned = optBoolean("banned", false),
+        watchDenied = optString("watchDenied").takeIf { it.isNotBlank() && it != "null" },
+        createdAt = optLong("createdAt"),
+    )
+
+    private fun User.toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("username", username)
+        .put("avatarUrl", avatarUrl ?: "")
+        .put("isSuperAdmin", isSuperAdmin)
+        .put("permissions", JSONArray(permissions))
+        .put("levelBadge", levelBadge)
+        .put("banned", banned)
+        .put("muted", muted)
+}

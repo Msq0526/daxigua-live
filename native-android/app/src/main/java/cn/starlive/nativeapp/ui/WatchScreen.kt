@@ -1,5 +1,7 @@
 package cn.starlive.nativeapp.ui
 
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -49,18 +51,26 @@ import cn.starlive.nativeapp.AppViewModel
 import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.Danmaku
 import cn.starlive.nativeapp.data.Room
+import cn.starlive.nativeapp.data.RoomSocket
+import cn.starlive.nativeapp.rtc.RtcEnvironment
+import cn.starlive.nativeapp.rtc.WhepPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.webrtc.SurfaceViewRenderer
 
 @Composable
 fun WatchScreen(vm: AppViewModel, roomId: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val me by vm.user.collectAsStateWithLifecycle()
     val player = remember {
         ExoPlayer.Builder(context).build().apply { playWhenReady = true }
     }
     var room by remember { mutableStateOf<Room?>(null) }
     var playSid by remember { mutableStateOf<String?>(null) }
     var mediaUrl by remember { mutableStateOf<String?>(null) }
+    var whepUrl by remember { mutableStateOf<String?>(null) }
+    var hlsMode by remember { mutableStateOf(false) }
+    var whepFailed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var blocked by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
@@ -68,8 +78,22 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var chatText by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var liveStatus by remember { mutableStateOf("") }
+    var viewerCount by remember { mutableStateOf(0) }
+    var socketConnected by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val whepPlayer = remember {
+        WhepPlayer(context, vm.api) { mainHandler.post { whepFailed = true } }
+    }
+    val whepRenderer = remember {
+        RtcEnvironment.ensure(context)
+        SurfaceViewRenderer(context).apply {
+            init(RtcEnvironment.eglBase.eglBaseContext, null)
+            setEnableHardwareScaler(true)
+            setMirror(false)
+        }
+    }
 
     BackHandler { vm.goHome() }
 
@@ -86,14 +110,51 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
+    DisposableEffect(whepRenderer) {
+        onDispose {
+            whepPlayer.stop()
+            whepRenderer.release()
+        }
+    }
+
+    DisposableEffect(roomId) {
+        val socket = RoomSocket(
+            serverUrl = vm.api.serverUrl,
+            token = vm.prefs.token,
+            roomId = roomId,
+            viewerUserId = me?.id,
+            onConnected = { mainHandler.post { socketConnected = true } },
+            onDanmaku = { d ->
+                mainHandler.post {
+                    messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
+                }
+            },
+            onPresence = { count -> mainHandler.post { viewerCount = count } },
+            onRoomStatus = { status -> mainHandler.post { liveStatus = status } },
+            onKicked = { reason ->
+                mainHandler.post {
+                    error = reason
+                    player.stop()
+                    whepPlayer.stop()
+                }
+            },
+            onError = { message -> mainHandler.post { if (error.isBlank()) error = message } },
+        )
+        socket.connect()
+        onDispose { socket.close() }
+    }
+
     LaunchedEffect(roomId) {
         try {
             val loaded = vm.api.getRoom(roomId)
             room = loaded
             playSid = loaded.playSid
             liveStatus = loaded.status
+            viewerCount = loaded.viewerCount
             mediaUrl = vm.api.playbackUrlFor(loaded, loaded.playSid)
-            if (mediaUrl == null) error = "该直播间没有可播放地址"
+            whepUrl = if (loaded.roomType != "redirect") vm.api.whepUrlFor(loaded, loaded.playSid) else null
+            hlsMode = whepUrl == null
+            if (mediaUrl == null && whepUrl == null) error = "该直播间没有可播放地址"
             loading = false
 
             while (true) {
@@ -103,6 +164,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     if (auth.denied) {
                         blocked = true
                         player.stop()
+                        whepPlayer.stop()
                         error = when (auth.deniedReason) {
                             "insufficient_balance" -> "余额不足，无法继续观看"
                             "site_trial_expired" -> "全站试看已结束"
@@ -112,6 +174,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                         if (!auth.playSid.isNullOrBlank() && auth.playSid != playSid) {
                             playSid = auth.playSid
                             mediaUrl = vm.api.playbackUrlFor(loaded, playSid)
+                            whepUrl = if (loaded.roomType != "redirect") vm.api.whepUrlFor(loaded, playSid) else null
                         }
                     }
                 }
@@ -139,7 +202,40 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
-    LaunchedEffect(mediaUrl) {
+    LaunchedEffect(whepUrl, hlsMode) {
+        val url = whepUrl
+        if (hlsMode || url.isNullOrBlank()) {
+            whepPlayer.stop()
+            return@LaunchedEffect
+        }
+        loading = true
+        try {
+            // 先让 SurfaceViewRenderer 挂到窗口上，再开始 WHEP。
+            kotlinx.coroutines.delay(250)
+            whepPlayer.start(url, whepRenderer)
+            loading = false
+            error = ""
+            runCatching { player.stop() }
+        } catch (e: Exception) {
+            loading = false
+            whepPlayer.stop()
+            whepFailed = true
+            error = "WHEP 连接失败，已切换 HLS"
+        }
+    }
+
+    LaunchedEffect(whepFailed) {
+        if (whepFailed) {
+            whepPlayer.stop()
+            hlsMode = true
+        }
+    }
+
+    LaunchedEffect(hlsMode, mediaUrl) {
+        if (!hlsMode) {
+            runCatching { player.stop() }
+            return@LaunchedEffect
+        }
         val url = mediaUrl
         if (url.isNullOrBlank()) return@LaunchedEffect
         runCatching {
@@ -147,6 +243,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             player.prepare()
             player.play()
         }
+        loading = false
     }
 
     LaunchedEffect(messages.size) {
@@ -175,7 +272,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "👀 ${room?.viewerCount ?: 0}  ·  ${if (liveStatus == "active") "直播中" else liveStatus.ifBlank { "加载中" }}",
+                    text = "👀 $viewerCount  ·  ${if (liveStatus == "active") "直播中" else liveStatus.ifBlank { "加载中" }}",
                     color = AppMuted,
                     fontSize = 11.sp,
                 )
@@ -185,20 +282,28 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(250.dp)
+                .height(300.dp)
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        this.player = player
-                        useController = true
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            if (!hlsMode) {
+                AndroidView(
+                    factory = { whepRenderer },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (hlsMode) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player
+                            useController = true
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             if (loading) {
                 CircularProgressIndicator(color = BrandRed)
             }
@@ -223,7 +328,13 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (blocked) "已暂停（付费/试看限制）" else if (room?.isPaid == true) "付费直播 ${room?.pricePerMinCoins} 币/分钟" else "弹幕",
+                text = if (blocked) {
+                    "已暂停（付费/试看限制）"
+                } else if (room?.isPaid == true) {
+                    "付费直播 ${room?.pricePerMinCoins} 币/分钟"
+                } else {
+                    if (socketConnected) "弹幕 · 实时" else "弹幕 · 连接中"
+                },
                 color = AppMuted,
                 fontSize = 11.sp,
             )
