@@ -116,7 +116,7 @@ data class ManualPayment(
     val qrAlipay: String = "",
     val qrWechat: String = "",
     val tip: String = "",
-    val currencyName: String = "星币",
+    val currencyName: String = "西瓜币",
 )
 
 data class Balance(

@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { ErrorCode, Keys, type GiftDefinition, type GiftMessage } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { cached } from "../common/cache";
+import { getBizConfig } from "../common/config-store";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { acquireLock } from "../common/lock";
@@ -73,7 +74,8 @@ export class GiftService {
     try {
       const balance = await getBalance(input.userId);
       if (balance.coins < total) {
-        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+        const currency = (await getBizConfig()).currency_name || "星币";
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, `${currency}余额不足`);
       }
       const rewardId = genId("rw_");
 

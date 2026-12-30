@@ -73,6 +73,8 @@ interface VipConfig {
   /** 会员档位（后台配置的价格），价格展示以它为准 */
   vipPackages?: VipPackageView[];
   freeTrialSeconds?: number;
+  /** 后台自定义的货币名称 */
+  currencyName?: string;
 }
 
 export default function Room() {
@@ -1354,7 +1356,13 @@ export default function Room() {
 
           {/* 功能栏：礼物 / 连麦 / 私密通话 / 互动 / 贡献榜 / 推流信息 */}
           <RoomDock items={dockItems} active={dockPanel} onToggle={toggleDock} onClose={closeDock}>
-            {dockPanel === "gift" && <GiftPanel gifts={gifts} onSend={onSendGift} />}
+            {dockPanel === "gift" && (
+              <GiftPanel
+                gifts={gifts}
+                currencyName={vipCfg?.currencyName || "西瓜币"}
+                onSend={onSendGift}
+              />
+            )}
             {dockPanel === "mic" && (
               <MicPanel
                 mic={mic}

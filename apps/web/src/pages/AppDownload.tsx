@@ -8,11 +8,11 @@ const APK_NAME_PREFIX = "/downloads/dxg_v";
  * 页面加载后会向服务端问「当前最新安装包是哪个版本」——以服务器上实际存在的文件为准，
  * 这样构建脚本换了版本号以后，下载页不需要跟着手动改，跳转地址也永远是真实文件。
  */
-const FALLBACK_VERSION = "2.0.2";
+const FALLBACK_VERSION = "2.0.3";
 /** 更新日期（发版时同步修改，仅兜底展示用；优先用接口返回的文件修改时间） */
 const UPDATED_AT = "2026-12-29";
 /** 源 APK 字节数（构建产物复制，用于展示文件大小；加载时以接口/HEAD 实测值为准） */
-const FALLBACK_SIZE = 33595783;
+const FALLBACK_SIZE = 33612167;
 
 const GRADIENT = "linear-gradient(135deg,#f97316 0%,#e6a23c 45%,#f43f5e 100%)";
 

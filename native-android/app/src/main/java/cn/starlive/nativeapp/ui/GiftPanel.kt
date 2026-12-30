@@ -40,6 +40,7 @@ import cn.starlive.nativeapp.data.Gift
 @Composable
 fun GiftPanel(
     gifts: List<Gift>,
+    currencyName: String,
     sending: Boolean,
     onDismiss: () -> Unit,
     onSend: (Gift, Int) -> Unit,
@@ -85,7 +86,7 @@ fun GiftPanel(
                                 ) {
                                     Text(giftEmoji(gift.id), fontSize = 26.sp)
                                     Text(gift.name, color = AppText, fontSize = 12.sp, maxLines = 1)
-                                    Text("${gift.price} 星币", color = AppMuted, fontSize = 10.sp)
+                                    Text("${gift.price} $currencyName", color = AppMuted, fontSize = 10.sp)
                                 }
                             }
                         }
@@ -111,7 +112,7 @@ fun GiftPanel(
                     }
                     val gift = selected
                     Text(
-                        text = if (gift != null) "合计 ${gift.price * count} 星币" else "请选择礼物",
+                        text = if (gift != null) "合计 ${gift.price * count} $currencyName" else "请选择礼物",
                         color = Color(0xFFFBBF24),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 4.dp),

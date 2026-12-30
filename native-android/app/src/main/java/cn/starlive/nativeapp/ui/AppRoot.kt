@@ -36,6 +36,13 @@ fun AppRoot(vm: AppViewModel) {
     val message by vm.message.collectAsStateWithLifecycle()
     val features by vm.features.collectAsStateWithLifecycle()
     val updateUi by vm.updateUi.collectAsStateWithLifecycle()
+    val showCustomerService = !booting && (
+        screen is AppScreen.Home ||
+            screen is AppScreen.Vod ||
+            screen is AppScreen.Moments ||
+            screen is AppScreen.Rank ||
+            screen is AppScreen.Me
+        )
 
     LaunchedEffect(screen) {
         if (screen is AppScreen.Home) vm.refreshFeatures()
@@ -109,6 +116,14 @@ fun AppRoot(vm: AppViewModel) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
+        }
+        if (showCustomerService) {
+            CustomerServiceBall(
+                vm = vm,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 84.dp),
+            )
         }
         updateUi?.let { ui ->
             UpdateDialog(

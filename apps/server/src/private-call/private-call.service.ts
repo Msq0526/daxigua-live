@@ -403,7 +403,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         escrowed = false;
       } catch (e) {
         if ((e as Error & { code?: string }).code === "INSUFFICIENT_BALANCE") {
-          throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+          const currency = (await this.system.getConfig()).currency_name || "星币";
+          throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, `${currency}余额不足`);
         }
         // 冻结成功但建单失败：立刻把刚冻结的钱解冻回去，不能让用户的钱悬空
         if (escrowed) {

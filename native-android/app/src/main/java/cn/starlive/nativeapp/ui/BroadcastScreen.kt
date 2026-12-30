@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.starlive.nativeapp.AppViewModel
 import cn.starlive.nativeapp.beauty.BeautyState
 import cn.starlive.nativeapp.data.Room
@@ -63,6 +64,7 @@ import org.webrtc.SurfaceViewRenderer
 fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val currencyName by vm.currencyName.collectAsStateWithLifecycle()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val beauty = remember { BeautyState.load(vm.prefs) }
 
@@ -413,7 +415,7 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                     OutlinedTextField(
                         value = paidPrice,
                         onValueChange = { paidPrice = it.filter { ch -> ch.isDigit() }.take(4) },
-                        label = { Text("每分钟价格（星币）") },
+                        label = { Text("每分钟价格（$currencyName）") },
                         singleLine = true,
                         enabled = paidEnabled,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -426,7 +428,7 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                     if (savingPaid) return@TextButton
                     val price = paidPrice.toIntOrNull()
                     if (paidEnabled && (price == null || price !in 1..1000)) {
-                        vm.showMessage("付费价格需在 1-1000 星币/分钟之间")
+                        vm.showMessage("付费价格需在 1-1000 $currencyName/分钟之间")
                         return@TextButton
                     }
                     val room = selectedRoom ?: return@TextButton
@@ -438,7 +440,7 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                                 isPaid = paidEnabled,
                                 pricePerMinCoins = if (paidEnabled) price ?: 1 else 0,
                             )
-                            vm.showMessage(if (paidEnabled) "已开启付费直播：${price ?: 1} 星币/分钟" else "已关闭付费直播")
+                            vm.showMessage(if (paidEnabled) "已开启付费直播：${price ?: 1} $currencyName/分钟" else "已关闭付费直播")
                             paidOpen = false
                         } catch (e: Exception) {
                             vm.showMessage(vm.humanError(e))

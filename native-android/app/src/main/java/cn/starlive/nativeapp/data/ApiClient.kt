@@ -321,6 +321,15 @@ class ApiClient(private val prefs: AppPrefs) {
         request("/system/config", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
     }
 
+    /** 客服自定义二维码；未上传时返回 null。 */
+    suspend fun customerServiceQr(): ByteArray? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(serverUrl.trimEnd('/') + "/api/cs/qr").get().build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful || resp.code == 204) return@withContext null
+            resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     suspend fun paymentProviders(): List<String> = withContext(Dispatchers.IO) {
         val arr = request("/payment/providers", "GET", null, auth = false)
             .optJSONObject("data")?.optJSONArray("providers") ?: JSONArray()

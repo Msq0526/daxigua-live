@@ -109,6 +109,7 @@ private fun GiftBanner(gift: GiftEvent?, modifier: Modifier = Modifier) {
 fun WatchScreen(vm: AppViewModel, roomId: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val me by vm.user.collectAsStateWithLifecycle()
+    val currencyName by vm.currencyName.collectAsStateWithLifecycle()
     val player = remember {
         ExoPlayer.Builder(context).build().apply { playWhenReady = true }
     }
@@ -643,6 +644,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     if (giftOpen) {
         GiftPanel(
             gifts = gifts,
+            currencyName = currencyName,
             sending = sendingGift,
             onDismiss = { if (!sendingGift) giftOpen = false },
             onSend = { gift, count ->
@@ -761,7 +763,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     scope.launch {
                         try {
                             val amount = vm.api.claimRedpacket(packet.id)
-                            vm.showMessage("抢到 $amount 星币")
+                            vm.showMessage("抢到 $amount $currencyName")
                             redpacketVersion++
                         } catch (e: Exception) {
                             vm.showMessage(vm.humanError(e))

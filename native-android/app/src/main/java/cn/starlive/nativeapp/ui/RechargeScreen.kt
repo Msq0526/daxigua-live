@@ -93,9 +93,8 @@ fun RechargeScreen(vm: AppViewModel) {
     var loading by remember { mutableStateOf(true) }
 
     val rate = config.optInt("coinRatio", 100).takeIf { it > 0 } ?: 100
-    val currencyName = config.optString("currencyName", "星币").ifBlank { "星币" }
-    val minCoins = config.optInt("minRechargeCoins", 1).coerceAtLeast(1)
-    val vipOneDay = config.optInt("vipOneDayCoins", 0)
+    val currencyName = config.optString("currencyName", "西瓜币").ifBlank { "西瓜币" }
+    val minCoins = config.optInt("minRechargeCoins", 10).coerceAtLeast(1)
     val presets = buildList {
         config.optJSONArray("rechargePresets")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -120,7 +119,7 @@ fun RechargeScreen(vm: AppViewModel) {
             balance = vm.api.balance()
             orders = vm.api.paymentOrders()
             if (selectedCoins <= 0) {
-                selectedCoins = cfg.optInt("vipOneDayCoins", cfg.optInt("minRechargeCoins", 1)).coerceAtLeast(1)
+                selectedCoins = cfg.optInt("minRechargeCoins", 10).coerceAtLeast(10)
                 customCoins = ""
             }
             val preferred = listOf("epay", "localpay", "alipay", "wechat", "stripe", "mock")
@@ -207,14 +206,7 @@ fun RechargeScreen(vm: AppViewModel) {
                         selectedCoins = c
                         customCoins = ""
                     },
-                    label = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("$c", fontSize = 11.sp)
-                            if (vipOneDay > 0 && c == vipOneDay) {
-                                Text("1天VIP", fontSize = 8.sp)
-                            }
-                        }
-                    },
+                    label = { Text("$c", fontSize = 11.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = BrandRed,
                         selectedLabelColor = Color.White,
@@ -229,7 +221,7 @@ fun RechargeScreen(vm: AppViewModel) {
                 customCoins = digits
                 selectedCoins = digits.toIntOrNull() ?: 0
             },
-            label = { Text("自定义数量（最低 1 元）") },
+            label = { Text("自定义数量（最低 10 元）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         )
@@ -241,7 +233,7 @@ fun RechargeScreen(vm: AppViewModel) {
         )
         if (selectedCoins < minCoins) {
             Text(
-                text = "自定义充值最低 1 元；快捷金额首项为 1 天 VIP 价格",
+                text = "自定义充值最低 10 元；快捷金额 10 / 50 / 100 / 1000",
                 color = Color(0xFFFFC9CC),
                 fontSize = 11.sp,
                 modifier = Modifier.padding(top = 2.dp),
@@ -288,7 +280,7 @@ fun RechargeScreen(vm: AppViewModel) {
             onClick = {
                 if (creating || provider.isBlank() || providers.isEmpty()) return@Button
                 if (selectedCoins < minCoins) {
-                    vm.showMessage("最低充值 1 元")
+                    vm.showMessage("最低充值 10 元")
                     return@Button
                 }
                 creating = true

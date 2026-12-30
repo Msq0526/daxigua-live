@@ -406,22 +406,26 @@ describe("createOrder：下单", () => {
   });
 
   it("换算下来不到 1 分钱 → 充值金额过小", async () => {
-    gateways.ratio = "1000"; // 1 元 = 1000 币：4 币 = 0.004 元
-    await expect(svc.createOrder("u_1", 4, "manual")).rejects.toMatchObject({ message: "充值金额过小" });
-    await expect(svc.createOrder("u_1", 10, "manual")).resolves.toMatchObject({ amount: 0.01 });
+    gateways.ratio = "4000"; // 1 元 = 4000 币：10 币 = 0.0025 元（仍满足最低 10 币）
+    await expect(svc.createOrder("u_1", 10, "manual")).rejects.toMatchObject({ message: "充值金额过小" });
+    await expect(svc.createOrder("u_1", 40, "manual")).resolves.toMatchObject({ amount: 0.01 });
   });
 
-  it("自定义充值 1 币可以下单；快捷首档是一天 VIP 价但不限制最低充值", async () => {
+  it("上游最低 10 元：1 元被拒绝，10 元可下单", async () => {
     gateways.ratio = "1";
-    const svcCustom = newService();
-    const system = svcCustom["system"] as unknown as { getConfig: () => Promise<Record<string, string>> };
+    const svcMin = newService();
+    const system = svcMin["system"] as unknown as { getConfig: () => Promise<Record<string, string>> };
     system.getConfig = () => Promise.resolve({
       gift_coin_ratio: "1",
       currency_name: "星币",
       vip_packages: '[{"days":1,"coins":9}]',
     });
-    await expect(svcCustom.createOrder("u_1", 1, "epay")).resolves.toMatchObject({
-      coins: 1,
+    await expect(svcMin.createOrder("u_1", 1, "epay")).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+      message: "最低充值 10 星币",
+    });
+    await expect(svcMin.createOrder("u_1", 10, "epay")).resolves.toMatchObject({
+      coins: 10,
     });
   });
 });

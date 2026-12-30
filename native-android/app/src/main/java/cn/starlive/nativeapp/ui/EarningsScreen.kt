@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.starlive.nativeapp.AppViewModel
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -39,6 +40,7 @@ import org.json.JSONObject
 
 @Composable
 fun EarningsScreen(vm: AppViewModel) {
+    val currencyName by vm.currencyName.collectAsStateWithLifecycle()
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
@@ -97,7 +99,7 @@ fun EarningsScreen(vm: AppViewModel) {
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text("$totalCoins", color = Color(0xFFFBBF24), fontSize = 30.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(5.dp))
-                    Text("星币 · 共 $totalCount 件礼物", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
+                    Text("$currencyName · 共 $totalCount 件礼物", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
                 }
                 Text(
                     text = "礼物收益会进入余额，可在余额中查看和提现。",

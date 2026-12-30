@@ -57,6 +57,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _features = MutableStateFlow(SystemFeatures())
     val features = _features.asStateFlow()
 
+    /** 后台自定义的货币名称（如西瓜币）；各页面统一读这个，避免写死「星币」。 */
+    private val _currencyName = MutableStateFlow("西瓜币")
+    val currencyName = _currencyName.asStateFlow()
+
     private val _updateUi = MutableStateFlow<AppUpdateUi?>(null)
     val updateUi = _updateUi.asStateFlow()
 
@@ -67,7 +71,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch { refreshFeaturesInternal() }
+        viewModelScope.launch { refreshPublicConfigInternal() }
         viewModelScope.launch { boot() }
+    }
+
+    private suspend fun refreshPublicConfigInternal() {
+        val cfg = runCatching { api.publicConfig() }.getOrNull() ?: return
+        val name = cfg.optString("currencyName").trim()
+        if (name.isNotEmpty()) _currencyName.value = name
     }
 
     private suspend fun refreshFeaturesInternal() {
@@ -130,6 +141,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _screen.value = AppScreen.Home
                 _message.value = null
                 refreshRoomsInternal()
+                refreshPublicConfigInternal()
                 checkForUpdate(silent = true)
             } catch (e: Exception) {
                 _message.value = humanError(e)
@@ -187,6 +199,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _screen.value = AppScreen.Home
                 _message.value = "注册成功，已自动登录"
                 refreshRoomsInternal()
+                refreshPublicConfigInternal()
                 checkForUpdate(silent = true)
             } catch (e: Exception) {
                 _message.value = humanError(e)

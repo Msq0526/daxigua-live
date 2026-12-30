@@ -55,7 +55,7 @@ fun WithdrawScreen(vm: AppViewModel) {
     var savingAccount by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
 
-    val currency = config.optString("currencyName", "星币").ifBlank { "星币" }
+    val currency = config.optString("currencyName", "西瓜币").ifBlank { "西瓜币" }
     val rate = config.optInt("coinRatio", 100).coerceAtLeast(1)
     val minWithdraw = config.optInt("minWithdrawal", 10).coerceAtLeast(1)
     val feeRate = config.optInt("withdrawalFee", 20).coerceIn(0, 100)

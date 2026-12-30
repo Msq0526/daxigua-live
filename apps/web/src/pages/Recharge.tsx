@@ -3,8 +3,6 @@ import { useSearchParams } from "react-router-dom";
 import { get, post, postForm } from "../lib/api";
 import Modal from "../components/Modal";
 
-/** 币种单位（西瓜币 XG，1 元 = 1 币，具体倍率以系统配置为准） */
-const CURRENCY_UNIT = "XG";
 
 type MsgKind = "success" | "warn" | "error";
 interface Msg {
@@ -84,9 +82,8 @@ const fmtTime = (ms: number) =>
 export default function Recharge() {
   const [balance, setBalance] = useState<Balance | null>(null);
   const [coins, setCoins] = useState(0);
-  const [minCoins, setMinCoins] = useState(1);
-  const [vipOneDay, setVipOneDay] = useState(0);
-  const [presets, setPresets] = useState<number[]>([1, 50, 100, 1000]);
+  const [minCoins, setMinCoins] = useState(10);
+  const [presets, setPresets] = useState<number[]>([10, 50, 100, 1000]);
   const [rate, setRate] = useState(100);
   const [currencyName, setCurrencyName] = useState("西瓜币");
   const [provider, setProvider] = useState("");
@@ -129,22 +126,19 @@ export default function Recharge() {
       coinRatio: number;
       currencyName: string;
       minRechargeCoins?: number;
-      vipOneDayCoins?: number;
       rechargePresets?: number[];
     }>("/system/config")
       .then((c) => {
         if (c?.coinRatio) setRate(c.coinRatio);
         if (c?.currencyName) setCurrencyName(c.currencyName);
         const min = Number(c?.minRechargeCoins ?? 0);
-        const vip = Number(c?.vipOneDayCoins ?? 0);
         if (Number.isFinite(min) && min > 0) {
           setMinCoins(min);
-          setCoins((cur) => (cur > 0 && cur >= min ? cur : (vip > 0 ? vip : min)));
+          setCoins((cur) => (cur > 0 && cur >= min ? cur : min));
         }
         if (Array.isArray(c?.rechargePresets) && c.rechargePresets.length > 0) {
           setPresets(c.rechargePresets.filter((n) => Number.isFinite(n) && n > 0));
         }
-        if (Number.isFinite(vip) && vip > 0) setVipOneDay(vip);
       })
       .catch(() => undefined);
     get<{ providers: string[] }>("/payment/providers")
@@ -257,7 +251,7 @@ export default function Recharge() {
     setError("");
     setMsg(null);
     if (!Number.isInteger(coins) || coins < minCoins) {
-      setError("最低充值 1 元");
+      setError("最低充值 10 元");
       return;
     }
     setPayResult(null);
@@ -377,7 +371,7 @@ export default function Recharge() {
           </span>
           <div className="balance-num">
             ⭐ {balance?.coins ?? 0}
-            <span className="balance-unit">{CURRENCY_UNIT}</span>
+            <span className="balance-unit">{currencyName}</span>
           </div>
         </div>
 
@@ -402,9 +396,7 @@ export default function Recharge() {
                   onClick={() => setCoins(p)}
                 >
                   <div style={{ fontWeight: 600 }}>{p}</div>
-                  <div className="small muted">
-                    {vipOneDay > 0 && p === vipOneDay ? "1天VIP" : CURRENCY_UNIT}
-                  </div>
+                  <div className="small muted">{currencyName}</div>
                 </button>
               ))}
             </div>
@@ -418,7 +410,7 @@ export default function Recharge() {
               onChange={(e) => setCoins(Number(e.target.value))}
             />
             <div className="small muted" style={{ marginTop: 6 }}>
-              快捷金额首项为 1 天 VIP 价格（随会员价格自动变化）；自定义可输入 1 元及以上
+              快捷金额 10 / 50 / 100 / 1000；自定义金额最低 10 元
             </div>
             <div className="small muted" style={{ marginTop: 6 }}>
               按 1 元 = {rate} {currencyName} 结算，本次应付 ¥{(coins / rate).toFixed(2)}

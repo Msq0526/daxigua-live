@@ -55,6 +55,7 @@ import java.util.Locale
 @Composable
 fun MeScreen(vm: AppViewModel) {
     val user by vm.user.collectAsStateWithLifecycle()
+    val currencyName by vm.currencyName.collectAsStateWithLifecycle()
     var balance by remember { mutableStateOf(Balance()) }
     var vip by remember { mutableStateOf(VipStatus()) }
     var loading by remember { mutableStateOf(true) }
@@ -212,7 +213,7 @@ fun MeScreen(vm: AppViewModel) {
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text("${balance.coins}", color = Color(0xFFFBBF24), fontSize = 30.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(5.dp))
-                    Text("星币", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
+                    Text(currencyName, color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
                 }
                 Text(
                     text = "累计充值 ${balance.totalRecharged} 币 · 累计提现 ${balance.totalWithdrawn} 币",
@@ -267,7 +268,7 @@ fun MeScreen(vm: AppViewModel) {
                                     fontSize = 13.sp,
                                 )
                                 Text(
-                                    text = "${pkg.coins} 星币",
+                                    text = "${pkg.coins} $currencyName",
                                     color = AppMuted,
                                     fontSize = 11.sp,
                                 )

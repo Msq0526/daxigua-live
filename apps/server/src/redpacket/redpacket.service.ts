@@ -2,6 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@ne
 import { createHash } from "crypto";
 import { ErrorCode, type Redpacket, type RedpacketMode } from "@starlive/shared";
 import { genId } from "../common/audit";
+import { getBizConfig } from "../common/config-store";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
 import { q, q1, tx } from "../common/mysql";
@@ -109,7 +110,8 @@ export class RedpacketService implements OnModuleDestroy, OnModuleInit {
         [total, now, input.senderId, total],
       );
       if (Number((res as { affectedRows?: number }).affectedRows ?? 0) === 0) {
-        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, "星币余额不足");
+        const currency = (await getBizConfig()).currency_name || "星币";
+        throw new BizException(ErrorCode.INSUFFICIENT_BALANCE, `${currency}余额不足`);
       }
       const balRow = (await conn.query("SELECT coins FROM wallets WHERE user_id = ? LIMIT 1", [
         input.senderId,

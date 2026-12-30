@@ -24,9 +24,11 @@ const GIFT_EMOJI: Record<string, string> = {
 
 function GiftPanel({
   gifts,
+  currencyName,
   onSend,
 }: {
   gifts: GiftDefinition[];
+  currencyName: string;
   onSend: (giftId: string, count: number) => void;
 }) {
   const [count, setCount] = useState(1);
@@ -46,7 +48,7 @@ function GiftPanel({
           >
             <div className="gift-emoji">{g.icon ?? GIFT_EMOJI[g.id] ?? "🎁"}</div>
             <div className="small">{g.name}</div>
-            <div className="small muted">{g.price} SC</div>
+            <div className="small muted">{g.price} {currencyName}</div>
           </button>
         ))}
       </div>
