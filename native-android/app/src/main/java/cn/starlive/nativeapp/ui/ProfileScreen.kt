@@ -49,6 +49,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ProfileScreen(vm: AppViewModel) {
     val user by vm.user.collectAsState()
+    val features by vm.features.collectAsState()
     val scope = rememberCoroutineScope()
     var coins by remember { mutableStateOf<Int?>(null) }
     var app by remember { mutableStateOf<BroadcastApplication?>(null) }
@@ -389,7 +390,12 @@ fun ProfileScreen(vm: AppViewModel) {
                     androidx.compose.material3.OutlinedTextField(
                         value = newPassword,
                         onValueChange = { newPassword = it },
-                        label = { Text("新密码（至少 6 位）") },
+                        label = {
+                            Text(
+                                if (features.passwordPolicyEnabled) "新密码（至少 10 位，含大小写字母、数字、符号）"
+                                else "新密码（至少 6 位）",
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     )

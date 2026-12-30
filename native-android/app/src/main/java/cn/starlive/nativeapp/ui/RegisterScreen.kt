@@ -39,6 +39,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.starlive.nativeapp.AppViewModel
+import cn.starlive.nativeapp.data.PASSWORD_POLICY_HINT
+import cn.starlive.nativeapp.data.passwordMeetsPolicy
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,6 +54,7 @@ fun RegisterScreen(vm: AppViewModel) {
     var registrationEnabled by remember { mutableStateOf(true) }
     var emailRequired by remember { mutableStateOf(true) }
     var inviteEnabled by remember { mutableStateOf(true) }
+    var passwordPolicyEnabled by remember { mutableStateOf(false) }
     var cooldown by remember { mutableIntStateOf(0) }
     var sendingCode by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -65,6 +68,7 @@ fun RegisterScreen(vm: AppViewModel) {
             registrationEnabled = f.optBoolean("registrationEnabled", true)
             emailRequired = f.optBoolean("emailVerifyRequired", true)
             inviteEnabled = f.optBoolean("inviteCodeEnabled", true)
+            passwordPolicyEnabled = f.optBoolean("passwordPolicyEnabled", false)
         }
     }
 
@@ -203,7 +207,9 @@ fun RegisterScreen(vm: AppViewModel) {
         OutlinedTextField(
             value = password,
             onValueChange = { password = it },
-            label = { Text("密码（至少 6 位）") },
+            label = {
+                Text(if (passwordPolicyEnabled) "密码（至少 10 位，含大小写字母、数字、符号）" else "密码（至少 6 位）")
+            },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
@@ -213,6 +219,14 @@ fun RegisterScreen(vm: AppViewModel) {
                 autoCorrectEnabled = false,
             ),
         )
+        if (passwordPolicyEnabled) {
+            Text(
+                text = "需满足：$PASSWORD_POLICY_HINT",
+                color = AppMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
         Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = password2,
@@ -233,6 +247,13 @@ fun RegisterScreen(vm: AppViewModel) {
                 if (busy) return@Button
                 if (password != password2) {
                     vm.showMessage("两次输入的密码不一致")
+                    return@Button
+                }
+                val weak = if (passwordPolicyEnabled) !passwordMeetsPolicy(password) else password.length < 6
+                if (weak) {
+                    vm.showMessage(
+                        if (passwordPolicyEnabled) "密码需满足：$PASSWORD_POLICY_HINT" else "密码至少 6 位",
+                    )
                     return@Button
                 }
                 if (emailRequired && (email.isBlank() || emailCode.isBlank())) {

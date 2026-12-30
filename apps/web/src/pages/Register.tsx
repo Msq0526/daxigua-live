@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { PASSWORD_POLICY_HINT, passwordMeetsPolicy } from "@starlive/shared";
 import { useAuth } from "../context/AuthContext";
 import { get, post } from "../lib/api";
 
@@ -22,6 +23,7 @@ export default function Register() {
   // 邀请码一栏（选填）：后台的功能开关管；老版本服务器不下发这一项 → 不出这一栏（它也记不了邀请码）。
   // 从邀请链接进来（/register?invite=码）时先填好
   const [inviteOn, setInviteOn] = useState(false);
+  const [passwordPolicyOn, setPasswordPolicyOn] = useState(false);
   const [inviteCode, setInviteCode] = useState(() => search.get("invite")?.trim().slice(0, 32) ?? "");
   // 从带邀请码的链接进来：邀请码自动填入且不可修改；不带邀请码进来时仍是选填可改
   const [inviteLocked, setInviteLocked] = useState(() => !!search.get("invite")?.trim());
@@ -34,11 +36,17 @@ export default function Register() {
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    get<{ registrationEnabled: boolean; emailVerifyRequired?: boolean; inviteCodeEnabled?: boolean }>("/system/features")
+    get<{
+      registrationEnabled: boolean;
+      emailVerifyRequired?: boolean;
+      inviteCodeEnabled?: boolean;
+      passwordPolicyEnabled?: boolean;
+    }>("/system/features")
       .then((f) => {
         setRegOpen(f.registrationEnabled !== false);
         setNeedVerify(f.emailVerifyRequired !== false);
         setInviteOn(f.inviteCodeEnabled === true);
+        setPasswordPolicyOn(f.passwordPolicyEnabled === true);
       })
       .catch(() => undefined);
   }, []);
@@ -96,6 +104,10 @@ export default function Register() {
     setBusy(true);
     setError("");
     try {
+      if (passwordPolicyOn ? !passwordMeetsPolicy(password) : password.length < 6) {
+        setError(passwordPolicyOn ? `密码需满足：${PASSWORD_POLICY_HINT}` : "密码至少 6 位");
+        return;
+      }
       // 不需要邮箱验证时邮箱和验证码都不传（服务端只要用户名和密码）；邀请码一栏没开时也不传
       await register(
         username,
@@ -194,7 +206,9 @@ export default function Register() {
             </>
           )}
           <div className="field">
-            <label>密码（至少 6 位）</label>
+            <label>
+              {passwordPolicyOn ? "密码（至少 10 位，含大小写字母、数字、特殊符号）" : "密码（至少 6 位）"}
+            </label>
             <input
               className="input"
               type="password"
@@ -204,6 +218,11 @@ export default function Register() {
               onChange={(e) => setPassword(e.target.value)}
               required
             />
+            {passwordPolicyOn && (
+              <p className="small muted" style={{ margin: "6px 0 0" }}>
+                需同时包含：大写字母、小写字母、数字、特殊符号；至少 10 位。
+              </p>
+            )}
           </div>
           {inviteOn && (
             <div className="field">

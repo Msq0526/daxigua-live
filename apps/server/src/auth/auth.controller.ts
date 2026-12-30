@@ -132,6 +132,26 @@ export class AuthController {
     return { ok: true, token: r.token };
   }
 
+  /**
+   * 密码强度不达标时的强制改密入口：用账号 + 旧密码 + 新密码完成改密并直接登录。
+   * 与登录共用同一 IP 限流桶，避免被拿来暴力枚举密码。
+   */
+  @Post("password-force-change")
+  async passwordForceChange(
+    @Req() req: Request,
+    @Body() body: { account?: string; oldPassword?: string; newPassword?: string },
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await assertRateLimit(`login:${clientIp(req)}`, 10, 60, "登录尝试太频繁，请稍后再试");
+    const r = await this.auth.forceChangePassword({
+      account: body.account ?? "",
+      oldPassword: body.oldPassword ?? "",
+      newPassword: body.newPassword ?? "",
+    });
+    setSessionCookie(res, r.token);
+    return { user: r.user, token: r.token };
+  }
+
   /** 游客身份：签名 ID 写入 HttpOnly Cookie（已有有效身份则沿用；新签按 IP 限频——游客换身份只能走这里） */
   @Post("guest")
   async guest(@Req() req: Request, @Res({ passthrough: true }) res: Response) {

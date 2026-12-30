@@ -63,6 +63,23 @@ describe("/system/features 的 vodEnabled（影视库开关）", () => {
   });
 });
 
+describe("/system/features 的 passwordPolicyEnabled（密码强度策略开关）", () => {
+  afterEach(() => {
+    mocks.hgetall.mockReset();
+    mocks.hgetall.mockImplementation(async () => ({}));
+  });
+
+  it("默认关闭（不影响老账号 / 老客户端），后台明确打开才生效", async () => {
+    expect((await new SystemService().getFeatures()).passwordPolicyEnabled).toBe(false);
+    mocks.hgetall.mockImplementation(async () => ({ passwordPolicyEnabled: "true" }));
+    expect((await new SystemService().getFeatures()).passwordPolicyEnabled).toBe(true);
+    mocks.hgetall.mockImplementation(async () => ({ passwordPolicyEnabled: "1" }));
+    expect((await new SystemService().getFeatures()).passwordPolicyEnabled).toBe(true);
+    mocks.hgetall.mockImplementation(async () => ({ passwordPolicyEnabled: "yes" }));
+    expect((await new SystemService().getFeatures()).passwordPolicyEnabled).toBe(false);
+  });
+});
+
 describe("/system/features 的 momentsEnabled（瓜友圈开关）", () => {
   afterEach(() => {
     mocks.hgetall.mockReset();

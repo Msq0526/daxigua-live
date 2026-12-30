@@ -49,6 +49,24 @@ class ApiClient(private val prefs: AppPrefs) {
         AuthResult(me, token)
     }
 
+    /** 登录被密码策略拦下（ERR_PASSWORD_CHANGE_REQUIRED）后：用旧密码 + 新密码强制改密并登录。 */
+    suspend fun forceChangePassword(account: String, oldPassword: String, newPassword: String): AuthResult =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("account", account)
+                .put("oldPassword", oldPassword)
+                .put("newPassword", newPassword)
+            val root = request("/auth/password-force-change", "POST", body, auth = false)
+            val data = root.optJSONObject("data") ?: throw ApiException(-1, "修改失败，请稍后重试")
+            val token = data.optString("token").ifBlank { throw ApiException(-1, "修改失败，请稍后重试") }
+            prefs.token = token
+            val loginUser = data.optJSONObject("user")?.toUser() ?: User()
+            val me = me() ?: loginUser
+            prefs.userJson = me.toJson().toString()
+            prefs.lastAccount = account
+            AuthResult(me, token)
+        }
+
     suspend fun me(): User? = withContext(Dispatchers.IO) {
         val token = prefs.token ?: return@withContext null
         try {
@@ -187,6 +205,7 @@ class ApiClient(private val prefs: AppPrefs) {
             registrationEnabled = f.optBoolean("registrationEnabled", true),
             emailVerifyRequired = f.optBoolean("emailVerifyRequired", true),
             inviteCodeEnabled = f.optBoolean("inviteCodeEnabled", false),
+            passwordPolicyEnabled = f.optBoolean("passwordPolicyEnabled", false),
         )
     }
 

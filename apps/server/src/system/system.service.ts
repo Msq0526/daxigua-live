@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { Keys, type SystemFeatures } from "@starlive/shared";
+import { Keys, PASSWORD_POLICY_DEFAULT_ENABLED, type SystemFeatures } from "@starlive/shared";
 import { getBizConfig, setBizConfig } from "../common/config-store";
 import { config } from "../config/config";
 import { redis } from "../common/redis";
@@ -11,6 +11,7 @@ const DEFAULT_FEATURES: SystemFeatures = {
   // 这一项不取 Redis：实际值见 getFeatures（只认 .env）
   emailVerifyRequired: true,
   inviteCodeEnabled: true,
+  passwordPolicyEnabled: PASSWORD_POLICY_DEFAULT_ENABLED,
   recordingEnabled: false,
   transcodingEnabled: false,
   lotteryEnabled: true,
@@ -39,6 +40,7 @@ export class SystemService {
       // 公开给网页 / App：关着时注册界面不出邮箱和验证码栏
       emailVerifyRequired: config.emailVerifyRequired,
       inviteCodeEnabled: toBool(raw.inviteCodeEnabled, DEFAULT_FEATURES.inviteCodeEnabled),
+      passwordPolicyEnabled: toBool(raw.passwordPolicyEnabled, DEFAULT_FEATURES.passwordPolicyEnabled),
       recordingEnabled: toBool(raw.recordingEnabled, DEFAULT_FEATURES.recordingEnabled),
       transcodingEnabled: toBool(raw.transcodingEnabled, DEFAULT_FEATURES.transcodingEnabled),
       lotteryEnabled: toBool(raw.lotteryEnabled, DEFAULT_FEATURES.lotteryEnabled),

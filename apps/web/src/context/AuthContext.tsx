@@ -7,7 +7,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { get, post } from "../lib/api";
+import { ErrorCode } from "@starlive/shared";
+import { ApiError, get, post } from "../lib/api";
 
 export interface User {
   id: string;
@@ -32,7 +33,10 @@ interface AuthContextValue {
   /** 用户级权限判断（broadcast / external_source）；超管恒 true */
   hasUserPerm: (perm: string) => boolean;
   refresh: () => Promise<void>;
-  login: (account: string, password: string) => Promise<void>;
+  /** 密码强度不达标时不会签发会话，返回 passwordChangeRequired，由登录页引导先改密 */
+  login: (account: string, password: string) => Promise<{ passwordChangeRequired: boolean }>;
+  /** 强制改密并直接登录（旧密码 + 新密码）；仅密码策略开启且旧密码不达标时可用 */
+  forceChangePassword: (account: string, oldPassword: string, newPassword: string) => Promise<void>;
   /** 注册；inviteCode 选填（后台生成了邀请码、注册界面出了这一栏才传） */
   register: (username: string, password: string, email?: string, emailCode?: string, inviteCode?: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -60,15 +64,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   const login = useCallback(async (account: string, password: string) => {
-    const r = await post<{ user: User }>("/auth/login", { account, password });
+    try {
+      const r = await post<{ user: User }>("/auth/login", { account, password });
+      setUser(r.user);
+      // login 响应的 user 不含 isSuperAdmin/permissions（仅 /auth/me 合并下发）——立即补拉，
+      // 否则 admin 登录后首屏看不到「管理后台」入口，需刷新页面才出现
+      try {
+        const me = await get<{ user: User | null }>("/auth/me");
+        if (me.user) setUser(me.user);
+      } catch {
+        /* 补拉失败不阻断登录，refresh 兜底 */
+      }
+      return { passwordChangeRequired: false };
+    } catch (err) {
+      if (err instanceof ApiError && err.code === ErrorCode.PASSWORD_CHANGE_REQUIRED) {
+        return { passwordChangeRequired: true };
+      }
+      throw err;
+    }
+  }, []);
+
+  const forceChangePassword = useCallback(async (account: string, oldPassword: string, newPassword: string) => {
+    const r = await post<{ user: User }>("/auth/password-force-change", {
+      account,
+      oldPassword,
+      newPassword,
+    });
     setUser(r.user);
-    // login 响应的 user 不含 isSuperAdmin/permissions（仅 /auth/me 合并下发）——立即补拉，
-    // 否则 admin 登录后首屏看不到「管理后台」入口，需刷新页面才出现
     try {
       const me = await get<{ user: User | null }>("/auth/me");
       if (me.user) setUser(me.user);
     } catch {
-      /* 补拉失败不阻断登录，refresh 兜底 */
+      /* 补拉失败不阻断登录 */
     }
   }, []);
 
@@ -115,8 +142,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // context value 用 useMemo 稳定引用：避免 Provider 因父级重渲染时
   // 生成新对象导致所有 useAuth 消费者无谓重渲染
   const value = useMemo(
-    () => ({ user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, register, logout }),
-    [user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, register, logout],
+    () => ({ user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, forceChangePassword, register, logout }),
+    [user, loading, isAdmin, isSuperAdmin, hasUserPerm, refresh, login, forceChangePassword, register, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

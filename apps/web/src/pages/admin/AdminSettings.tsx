@@ -8,6 +8,8 @@ interface Features {
   registrationEnabled: boolean;
   /** 注册界面出不出「邀请码（选填）」一栏 */
   inviteCodeEnabled: boolean;
+  /** 密码强度策略：注册/改密需 ≥10 位且含大小写字母、数字、特殊符号；旧账号下次密码登录时核验 */
+  passwordPolicyEnabled: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;
@@ -950,6 +952,7 @@ export default function AdminSettings() {
                 ["maintenanceEnabled", "维护模式"],
                 ["registrationEnabled", "开放注册"],
                 ["inviteCodeEnabled", "注册可填邀请码"],
+                ["passwordPolicyEnabled", "密码强度策略（≥10 位含大小写/数字/符号；旧账号下次登录核验）"],
                 ["recordingEnabled", "录播"],
                 ["transcodingEnabled", "转码"],
                 ["lotteryEnabled", "抽奖"],
@@ -966,7 +969,9 @@ export default function AdminSettings() {
               </label>
             ))}
           <p className="muted small" style={{ margin: "10px 0 12px" }}>
-            切换维护模式会自动强制刷新所有在线页面
+            切换维护模式会自动强制刷新所有在线页面。密码强度策略开启后，新注册 / 改密必须满足
+            ≥10 位且含大写字母、小写字母、数字、特殊符号；旧账号没有明文密码，会在下次密码登录时自动核验，
+            不达标会被强制改密。排查结果在「用户管理」的密码强度列查看（旧账号显示「待核验」）。
           </p>
           <button
             className="btn btn-sm"

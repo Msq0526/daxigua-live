@@ -24,6 +24,26 @@ interface AdminUser {
   createdAt: number;
   /** 注册时填的邀请码；没填是空串 */
   inviteCode?: string;
+  /** 是否有本地密码（OAuth 独立账号无密码） */
+  hasPassword: boolean;
+  /** true 达标 / false 不达标 / null 待核验 */
+  passwordStrength: boolean | null;
+  /** 最近一次密码强度核验时间（毫秒，0=未核验） */
+  passwordCheckedAt: number;
+}
+
+type PasswordFilter = "all" | "strong" | "weak" | "unknown" | "none";
+
+function passwordStateOf(u: AdminUser): Exclude<PasswordFilter, "all"> {
+  if (!u.hasPassword) return "none";
+  if (u.passwordStrength === true) return "strong";
+  if (u.passwordStrength === false) return "weak";
+  return "unknown";
+}
+
+function passwordStateLabel(u: AdminUser): string {
+  const state = passwordStateOf(u);
+  return state === "strong" ? "达标" : state === "weak" ? "不达标" : state === "none" ? "无密码" : "待核验";
 }
 
 interface Tx {
@@ -121,7 +141,7 @@ function EditUserModal({ user, onClose, onSaved }: { user: AdminUser; onClose: (
           <input
             className="input"
             type="password"
-            placeholder="新密码（至少 6 位）"
+            placeholder="新密码（开启密码强度策略时需 ≥10 位复杂密码）"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
@@ -224,6 +244,8 @@ export default function AdminUsers() {
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [page, setPage] = useState(1);
   const [batchMsg, setBatchMsg] = useState("");
+  const [passwordFilter, setPasswordFilter] = useState<PasswordFilter>("all");
+  const [passwordPolicyOn, setPasswordPolicyOn] = useState(false);
   const [userRoles, setUserRoles] = useState<Record<string, string>>({});
   const [roleNames, setRoleNames] = useState<Record<string, string>>({});
   const [userPerms, setUserPerms] = useState<Record<string, string[]>>({});
@@ -279,6 +301,9 @@ export default function AdminUsers() {
   useEffect(() => {
     void load();
     void loadRoles();
+    get<{ passwordPolicyEnabled?: boolean }>("/system/features")
+      .then((f) => setPasswordPolicyOn(f.passwordPolicyEnabled === true))
+      .catch(() => undefined);
   }, []);
 
   const flag = async (userId: string, field: "banned" | "muted", value: boolean) => {
@@ -313,15 +338,23 @@ export default function AdminUsers() {
   };
 
   const kw = keyword.trim().toLowerCase();
-  const shown = kw
-    ? users.filter(
-        (u) =>
-          u.name?.toLowerCase().includes(kw) ||
-          u.username?.toLowerCase().includes(kw) ||
-          u.email?.toLowerCase().includes(kw) ||
-          (u.inviteCode ?? "").toLowerCase().includes(kw),
-      )
-    : users;
+  const passwordCounts = users.reduce(
+    (acc, u) => {
+      acc[passwordStateOf(u)] += 1;
+      return acc;
+    },
+    { strong: 0, weak: 0, unknown: 0, none: 0 },
+  );
+  const shown = users.filter((u) => {
+    if (passwordFilter !== "all" && passwordStateOf(u) !== passwordFilter) return false;
+    if (!kw) return true;
+    return (
+      (u.name?.toLowerCase().includes(kw) ?? false) ||
+      (u.username?.toLowerCase().includes(kw) ?? false) ||
+      (u.email?.toLowerCase().includes(kw) ?? false) ||
+      (u.inviteCode ?? "").toLowerCase().includes(kw)
+    );
+  });
   const pageCount = pageCountOf(shown.length, PAGE_SIZE);
   const paged = paginate(shown, Math.min(page, pageCount), PAGE_SIZE);
 
@@ -340,13 +373,29 @@ export default function AdminUsers() {
               setPage(1);
             }}
           />
+          <select
+            className="input"
+            style={{ width: 145 }}
+            value={passwordFilter}
+            onChange={(e) => {
+              setPasswordFilter(e.target.value as PasswordFilter);
+              setPage(1);
+            }}
+            title="按密码强度筛选"
+          >
+            <option value="all">全部密码状态</option>
+            <option value="strong">密码达标</option>
+            <option value="weak">密码不达标</option>
+            <option value="unknown">待核验</option>
+            <option value="none">无密码</option>
+          </select>
           <button
             className="btn btn-sm"
             disabled={shown.length === 0}
             onClick={() =>
               downloadCsv(
                 `users_${new Date().toISOString().slice(0, 10)}.csv`,
-                ["ID", "昵称", "用户名", "邮箱", "邀请码", "余额(SC)", "封禁", "禁言", "注册时间"],
+                ["ID", "昵称", "用户名", "邮箱", "邀请码", "余额(SC)", "封禁", "禁言", "密码强度", "注册时间"],
                 shown.map((u) => [
                   u.id,
                   u.name,
@@ -356,6 +405,7 @@ export default function AdminUsers() {
                   u.coins,
                   u.banned ? "是" : "否",
                   u.muted ? "是" : "否",
+                  passwordStateLabel(u),
                   new Date(u.createdAt).toLocaleString("zh-CN", { hour12: false }),
                 ]),
               )
@@ -366,6 +416,15 @@ export default function AdminUsers() {
         </div>
       </div>
       {batchMsg && <div className="alert alert-success">{batchMsg}</div>}
+      <div className="flex" style={{ gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+        <span className="badge badge-ok">密码达标 {passwordCounts.strong}</span>
+        <span className="badge badge-live">密码不达标 {passwordCounts.weak}</span>
+        <span className="badge badge-warn">待核验 {passwordCounts.unknown}</span>
+        <span className="badge">无密码 {passwordCounts.none}</span>
+        <span className="muted small">
+          密码策略：{passwordPolicyOn ? "已开启" : "未开启"}；旧账号没有明文密码，将在下次密码登录时自动核验，不达标会强制改密。
+        </span>
+      </div>
       {selected.size > 0 && (
         <div className="batch-bar">
           <span>已选 {selected.size} 项</span>
@@ -413,6 +472,7 @@ export default function AdminUsers() {
             <th>角色</th>
             <th>权限</th>
             <th>状态</th>
+            <th>密码强度</th>
             <th>注册时间</th>
             <th>操作</th>
           </tr>
@@ -420,7 +480,7 @@ export default function AdminUsers() {
         <tbody>
           {shown.length === 0 && (
             <tr>
-              <td className="table-empty" colSpan={10}>
+              <td className="table-empty" colSpan={11}>
                 没有匹配的用户
               </td>
             </tr>
@@ -496,6 +556,25 @@ export default function AdminUsers() {
                     {u.muted && <span className="badge badge-warn">禁言</span>}
                     {!u.banned && !u.muted && <span className="badge badge-ok">正常</span>}
                   </>
+                )}
+              </td>
+              <td>
+                {!u.hasPassword ? (
+                  <span className="badge">无密码</span>
+                ) : u.passwordStrength === true ? (
+                  <span className="badge badge-ok">达标</span>
+                ) : u.passwordStrength === false ? (
+                  <span className="badge badge-live">不达标</span>
+                ) : (
+                  <span
+                    className="badge badge-warn"
+                    title="旧账号尚未在密码策略生效后登录过；下次密码登录时自动核验"
+                  >
+                    待核验
+                  </span>
+                )}
+                {u.hasPassword && u.passwordCheckedAt > 0 && (
+                  <div className="muted small">{new Date(u.passwordCheckedAt).toLocaleDateString()}</div>
                 )}
               </td>
               <td className="muted">{new Date(u.createdAt).toLocaleDateString()}</td>

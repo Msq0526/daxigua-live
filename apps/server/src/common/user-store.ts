@@ -26,6 +26,10 @@ export interface UserRecord {
   inviteCode?: string;
   /** 登录令牌版本：签发 JWT 时写入，版本变化即旧 token 全部失效 */
   tokenVersion: number;
+  /** 密码强度核验结果：true 达标 / false 不达标 / undefined 待核验（旧账号或 OAuth 无密码） */
+  passwordStrengthOk?: boolean;
+  /** 密码强度最近核验时间（毫秒）；0 表示未核验 */
+  passwordCheckedAt?: number;
 }
 
 interface UserRow {
@@ -45,6 +49,8 @@ interface UserRow {
   created_at: string | number;
   invite_code?: string | null;
   token_version?: number | string | null;
+  password_strength?: number | string | null;
+  password_checked_at?: number | string | null;
 }
 
 function rowToRecord(r: UserRow): UserRecord {
@@ -63,6 +69,11 @@ function rowToRecord(r: UserRow): UserRecord {
     createdAt: String(r.created_at),
     inviteCode: r.invite_code ?? undefined,
     tokenVersion: Number(r.token_version ?? 0),
+    passwordStrengthOk:
+      r.password_strength === null || r.password_strength === undefined
+        ? undefined
+        : Number(r.password_strength) === 1,
+    passwordCheckedAt: Number(r.password_checked_at ?? 0) || 0,
   };
 }
 
@@ -197,6 +208,18 @@ export async function getSessionGuard(id: string): Promise<SessionGuard | null> 
       disabled: Number(row.disabled) === 1,
     };
   });
+}
+
+/**
+ * 记录一次密码强度核验结果（不吊销登录态）。
+ * 注册 / 改密 / 管理员重置密码时写真实结果；登录时对旧账号补核验。
+ */
+export async function recordPasswordStrength(id: string, ok: boolean): Promise<void> {
+  const now = Date.now();
+  await exec(
+    "UPDATE users SET password_strength = ?, password_checked_at = ?, updated_at = ? WHERE id = ?",
+    [ok ? 1 : 0, now, now, id],
+  );
 }
 
 /**

@@ -18,10 +18,12 @@ vi.mock("../common/mysql", () => db);
 const users = vi.hoisted(() => ({
   byId: new Map<string, { id: string; isSuperAdmin: boolean; name: string; username: string }>(),
   setUserField: vi.fn(async () => undefined),
+  recordPasswordStrength: vi.fn(async () => undefined),
 }));
 vi.mock("../common/user-store", () => ({
   getUserById: vi.fn(async (id: string) => users.byId.get(id) ?? null),
   setUserField: users.setUserField,
+  recordPasswordStrength: users.recordPasswordStrength,
 }));
 
 const adminCtx = vi.hoisted(() => ({
@@ -45,8 +47,16 @@ const audit = vi.hoisted(() => ({ writeAdminAuditLog: vi.fn(async () => undefine
 vi.mock("../common/audit", () => ({ ...audit, genId: (p: string) => `${p}test` }));
 
 // 不连真实 Redis
+const featureFlags = vi.hoisted(() => new Map<string, string>());
 vi.mock("../common/redis", () => ({
-  redis: () => ({ get: vi.fn(), set: vi.fn(), del: vi.fn(), hgetall: vi.fn(), hget: vi.fn(), hset: vi.fn() }),
+  redis: () => ({
+    get: vi.fn(),
+    set: vi.fn(),
+    del: vi.fn(),
+    hgetall: vi.fn(),
+    hget: vi.fn(async (_key: string, field: string) => featureFlags.get(field) ?? null),
+    hset: vi.fn(),
+  }),
   redisPipeline: vi.fn(async (fn: (p: unknown) => void) => {
     fn({ hget: vi.fn(), zcard: vi.fn(), zrevrange: vi.fn(), hgetall: vi.fn() });
     return [];
@@ -77,6 +87,7 @@ function makeService() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  featureFlags.clear();
   state.wallet.coins = 50;
   users.byId = new Map([
     [SUPER, { id: SUPER, isSuperAdmin: true, name: "超管", username: "super" }],
@@ -111,6 +122,17 @@ describe("超管账号保护", () => {
   it("超管可以重置普通用户密码", async () => {
     await expect(makeService().adminUserPassword(NORMAL, "newpass123", SUPER)).resolves.toEqual({ ok: true });
     expect(users.setUserField).toHaveBeenCalledWith(NORMAL, "passwordHash", expect.any(String));
+  });
+
+  it("密码策略开启：管理员重置弱密码被拒，强密码允许并记录达标", async () => {
+    featureFlags.set("passwordPolicyEnabled", "true");
+    await expect(makeService().adminUserPassword(NORMAL, "newpass123", SUPER)).rejects.toMatchObject({
+      code: ErrorCode.INVALID_AMOUNT,
+    });
+    expect(users.setUserField).not.toHaveBeenCalled();
+
+    await expect(makeService().adminUserPassword(NORMAL, "StrongPass1!", SUPER)).resolves.toEqual({ ok: true });
+    expect(users.recordPasswordStrength).toHaveBeenCalledWith(NORMAL, true);
   });
 
   it("受限管理员不能编辑超管资料，但可以编辑普通用户", async () => {

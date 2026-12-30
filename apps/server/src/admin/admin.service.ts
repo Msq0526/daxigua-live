@@ -3,7 +3,7 @@ import * as bcrypt from "bcryptjs";
 import fs from "node:fs";
 import path from "node:path";
 import type { Response } from "express";
-import { ErrorCode, Keys } from "@starlive/shared";
+import { ErrorCode, Keys, PASSWORD_POLICY_HINT, passwordMeetsPolicy } from "@starlive/shared";
 import { adminHasAnyPerm, invalidateAdminContext, resolveAdmin } from "../common/admin";
 import { genId, writeAdminAuditLog } from "../common/audit";
 import { invalidateCache } from "../common/cache";
@@ -27,8 +27,9 @@ import { getPaymentOrder, getWithdrawal, orderDisplayNo } from "../common/paymen
 import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
-import { getUserById, getUsersByIds, setUserField } from "../common/user-store";
+import { getUserById, getUsersByIds, recordPasswordStrength, setUserField } from "../common/user-store";
 import { getUserAdminPerms, setUserAdminPerms, clearUserAdminPerms } from "../common/user-admin-perms";
+import { isPasswordPolicyEnabled } from "../common/password-policy";
 import { recordingWorkerAlive } from "../common/recording-config";
 import { ModerationService } from "../moderation/moderation.service";
 import { PaymentService } from "../payment/payment.service";
@@ -314,9 +315,14 @@ export class AdminService {
       created_at: string | number;
       coins: string | number | null;
       invite_code: string | null;
+      has_password: number;
+      password_strength: number | string | null;
+      password_checked_at: number | string | null;
     }>(
       `SELECT u.id, u.name, u.username, u.email, u.avatar_url, u.banned, u.muted, u.disabled,
-              u.role_id, u.is_super_admin, u.created_at, w.coins AS coins, u.invite_code
+              u.role_id, u.is_super_admin, u.created_at, w.coins AS coins, u.invite_code,
+              (u.password_hash IS NOT NULL AND u.password_hash <> '') AS has_password,
+              u.password_strength, u.password_checked_at
        FROM users u
        LEFT JOIN wallets w ON w.user_id = u.id
        ORDER BY u.created_at DESC`,
@@ -335,6 +341,14 @@ export class AdminService {
       createdAt: Number(r.created_at ?? 0),
       /** 注册时填的邀请码；没填是空串 */
       inviteCode: r.invite_code ?? "",
+      /** 账号是否有本地密码（OAuth 独立账号没有；无密码账号不参与密码强度统计） */
+      hasPassword: Number(r.has_password ?? 0) === 1,
+      /** true 达标 / false 不达标 / null 待核验（旧账号还没在策略上线后登录过） */
+      passwordStrength:
+        r.password_strength === null || r.password_strength === undefined
+          ? null
+          : Number(r.password_strength) === 1,
+      passwordCheckedAt: Number(r.password_checked_at ?? 0) || 0,
     }));
   }
 
@@ -644,8 +658,12 @@ export class AdminService {
 
   /** 管理员重置用户密码 */
   async adminUserPassword(userId: string, password: string, adminId: string) {
-    if (!password || password.length < 6) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "密码至少 6 位");
+    const policyOn = await isPasswordPolicyEnabled();
+    if (!password || (policyOn ? !passwordMeetsPolicy(password) : password.length < 6)) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        policyOn ? `密码需满足：${PASSWORD_POLICY_HINT}` : "密码至少 6 位",
+      );
     }
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
@@ -653,6 +671,7 @@ export class AdminService {
     const hash = await bcrypt.hash(password, 10);
     // setUserField 写 passwordHash 时会顺带吊销该用户的全部登录态（令牌版本 +1）
     await setUserField(userId, "passwordHash", hash);
+    await recordPasswordStrength(userId, passwordMeetsPolicy(password));
     await writeAdminAuditLog("admin_user_password_reset", adminId, { userId });
     return { ok: true };
   }

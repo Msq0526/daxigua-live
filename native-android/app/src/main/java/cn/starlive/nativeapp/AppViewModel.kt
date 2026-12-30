@@ -12,9 +12,12 @@ import cn.starlive.nativeapp.data.ApiClient
 import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.AppPrefs
 import cn.starlive.nativeapp.data.AppUpdateUi
+import cn.starlive.nativeapp.data.ERR_PASSWORD_CHANGE_REQUIRED
+import cn.starlive.nativeapp.data.PASSWORD_POLICY_HINT
 import cn.starlive.nativeapp.data.Room
 import cn.starlive.nativeapp.data.SystemFeatures
 import cn.starlive.nativeapp.data.User
+import cn.starlive.nativeapp.data.passwordMeetsPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -54,6 +57,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _message = MutableStateFlow<String?>(null)
     val message = _message.asStateFlow()
+
+    /** 登录发现密码强度不达标：登录页切换到强制改密表单（不保存旧密码） */
+    private val _forcePasswordChange = MutableStateFlow(false)
+    val forcePasswordChange = _forcePasswordChange.asStateFlow()
 
     private val _features = MutableStateFlow(SystemFeatures())
     val features = _features.asStateFlow()
@@ -147,6 +154,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.updateServerUrl(normalized)
                 val result = api.login(account.trim(), password)
+                _forcePasswordChange.value = false
                 _user.value = result.user
                 _screen.value = AppScreen.Home
                 _message.value = null
@@ -154,14 +162,63 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 refreshPublicConfigInternal()
                 checkForUpdate(silent = true)
             } catch (e: Exception) {
-                _message.value = humanError(e)
+                if (e is ApiException && e.code == ERR_PASSWORD_CHANGE_REQUIRED) {
+                    // 登录没有成功，不保留任何旧会话，避免重启后绕过强制改密
+                    prefs.token = null
+                    prefs.userJson = null
+                    _forcePasswordChange.value = true
+                    _message.value = "密码强度不达标，请先修改密码"
+                } else {
+                    _message.value = humanError(e)
+                }
             } finally {
                 onDone()
             }
         }
     }
 
+    /** 被密码策略拦下后：改密成功即同一次请求完成登录。 */
+    fun forceChangePassword(
+        account: String,
+        oldPassword: String,
+        newPassword: String,
+        onDone: (Boolean) -> Unit,
+    ) {
+        if (account.isBlank() || oldPassword.isBlank()) {
+            _message.value = "请输入账号和当前密码"
+            onDone(false)
+            return
+        }
+        if (!passwordMeetsPolicy(newPassword)) {
+            _message.value = "新密码需满足：$PASSWORD_POLICY_HINT"
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val result = api.forceChangePassword(account.trim(), oldPassword, newPassword)
+                _forcePasswordChange.value = false
+                _user.value = result.user
+                _screen.value = AppScreen.Home
+                _message.value = null
+                refreshRoomsInternal()
+                refreshPublicConfigInternal()
+                checkForUpdate(silent = true)
+                onDone(true)
+            } catch (e: Exception) {
+                _message.value = humanError(e)
+                onDone(false)
+            }
+        }
+    }
+
+    fun cancelForcePasswordChange() {
+        _forcePasswordChange.value = false
+        _message.value = null
+    }
+
     fun openRegister() {
+        _forcePasswordChange.value = false
         _screen.value = AppScreen.Register
     }
 
@@ -245,8 +302,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun changePassword(oldPassword: String, newPassword: String, onDone: (Boolean) -> Unit) {
-        if (newPassword.length < 6) {
-            _message.value = "新密码至少 6 位"
+        val policyOn = _features.value.passwordPolicyEnabled
+        val weak = if (policyOn) !passwordMeetsPolicy(newPassword) else newPassword.length < 6
+        if (weak) {
+            _message.value = if (policyOn) "新密码需满足：$PASSWORD_POLICY_HINT" else "新密码至少 6 位"
             onDone(false)
             return
         }

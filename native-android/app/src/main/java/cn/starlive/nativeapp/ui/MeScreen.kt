@@ -56,6 +56,7 @@ import java.util.Locale
 fun MeScreen(vm: AppViewModel) {
     val user by vm.user.collectAsStateWithLifecycle()
     val currencyName by vm.currencyName.collectAsStateWithLifecycle()
+    val features by vm.features.collectAsStateWithLifecycle()
     var balance by remember { mutableStateOf(Balance()) }
     var vip by remember { mutableStateOf(VipStatus()) }
     var loading by remember { mutableStateOf(true) }
@@ -403,7 +404,12 @@ fun MeScreen(vm: AppViewModel) {
                     OutlinedTextField(
                         value = newPassword,
                         onValueChange = { newPassword = it },
-                        label = { Text("新密码（至少 6 位）") },
+                        label = {
+                            Text(
+                                if (features.passwordPolicyEnabled) "新密码（至少 10 位，含大小写字母、数字、符号）"
+                                else "新密码（至少 6 位）",
+                            )
+                        },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),

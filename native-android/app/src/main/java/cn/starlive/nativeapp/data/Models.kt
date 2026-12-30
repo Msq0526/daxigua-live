@@ -292,6 +292,7 @@ data class SystemFeatures(
     val registrationEnabled: Boolean = true,
     val emailVerifyRequired: Boolean = true,
     val inviteCodeEnabled: Boolean = false,
+    val passwordPolicyEnabled: Boolean = false,
 )
 
 data class VodCard(
@@ -325,3 +326,6 @@ data class AppUpdateUi(
 )
 
 class ApiException(val code: Int, message: String) : Exception(message)
+
+/** 与 packages/shared/src/error-codes.ts 的 ErrorCode.PASSWORD_CHANGE_REQUIRED 一致 */
+const val ERR_PASSWORD_CHANGE_REQUIRED = 8001

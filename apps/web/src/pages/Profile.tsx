@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { PASSWORD_POLICY_HINT, passwordMeetsPolicy } from "@starlive/shared";
 import VipDialog, { formatDate, type VipStatus } from "../components/VipDialog";
 import { useAuth, type User } from "../context/AuthContext";
 import { API_BASE, get, post } from "../lib/api";
@@ -60,6 +61,7 @@ export default function Profile() {
   const [txs, setTxs] = useState<Tx[]>([]);
   const [followings, setFollowings] = useState<FollowingItem[]>([]);
   const [socialEnabled, setSocialEnabled] = useState(false);
+  const [passwordPolicyOn, setPasswordPolicyOn] = useState(false);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [oauth, setOauth] = useState<{ enabled: boolean; name: string } | null>(null);
@@ -72,10 +74,11 @@ export default function Profile() {
     get<FollowingItem[]>("/room/following").then(setFollowings).catch(() => undefined);
 
   useEffect(() => {
-    get<{ userSocialEnabled?: boolean }>("/system/features")
+    get<{ userSocialEnabled?: boolean; passwordPolicyEnabled?: boolean }>("/system/features")
       .then((f) => {
         const on = !!f.userSocialEnabled;
         setSocialEnabled(on);
+        setPasswordPolicyOn(f.passwordPolicyEnabled === true);
         if (on) void loadFollowings();
       })
       .catch(() => undefined);
@@ -156,6 +159,10 @@ export default function Profile() {
     e.preventDefault();
     if (newPwd !== confirmPwd) {
       setError("两次输入的新密码不一致");
+      return;
+    }
+    if (passwordPolicyOn ? !passwordMeetsPolicy(newPwd) : newPwd.length < 6) {
+      setError(passwordPolicyOn ? `新密码需满足：${PASSWORD_POLICY_HINT}` : "新密码至少 6 位");
       return;
     }
     try {
@@ -250,7 +257,9 @@ export default function Profile() {
               />
             </div>
             <div className="field">
-              <label>新密码（至少 6 位）</label>
+              <label>
+                {passwordPolicyOn ? "新密码（至少 10 位，含大小写字母、数字、特殊符号）" : "新密码（至少 6 位）"}
+              </label>
               <input
                 className="input"
                 type="password"

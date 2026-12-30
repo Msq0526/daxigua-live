@@ -61,6 +61,7 @@
 |---|---|
 | `POST /api/auth/register` | 5 次 / 300 秒 / IP |
 | `POST /api/auth/login` | 10 次 / 60 秒 / IP |
+| `POST /api/auth/password-force-change` | 与登录共用 10 次 / 60 秒 / IP |
 | `POST /api/payment/create-order` | 10 次 / 60 秒 / 用户 |
 | `POST /api/payment/claim` | 10 次 / 60 秒 / 用户 |
 
@@ -108,7 +109,8 @@
 | POST | `/api/auth/logout` | 公开 | 清除 `session` Cookie |
 | GET | `/api/auth/me` | 可选 | 当前用户；未登录 `data.user=null` |
 | POST | `/api/auth/profile-update` | 登录 | 修改昵称/邮箱/头像 |
-| POST | `/api/auth/password-change` | 登录 | 修改密码 |
+| POST | `/api/auth/password-change` | 登录 | 修改密码（密码策略开启时需满足强度要求） |
+| POST | `/api/auth/password-force-change` | 公开 | 登录返回 `PASSWORD_CHANGE_REQUIRED` 后强制改密并登录：`{account, oldPassword, newPassword}`；仅密码策略开启且旧密码不达标时可用，与登录共用限流 |
 | POST | `/api/auth/guest` | 公开 | 生成游客 ID，写 `viewer_session` Cookie |
 | GET | `/api/auth/oauth-status` | 公开 | 第三方登录是否已配置 |
 | GET | `/api/auth/oauth-initiate?redirect=/` | 公开 | 302 跳转授权页 |
@@ -137,6 +139,9 @@
 
 // POST /api/auth/password-change
 { "oldPassword": "旧密码", "newPassword": "新密码" }
+
+// POST /api/auth/password-force-change（仅密码策略开启且旧密码不达标时）
+{ "account": "alice", "oldPassword": "旧密码", "newPassword": "至少10位含大小写/数字/符号" }
 ```
 
 登录响应：
@@ -153,6 +158,8 @@
 ```
 
 `GET /api/auth/me` 额外返回 `isSuperAdmin`、`roleId`、`permissions`，前端据此显示后台入口。
+
+密码强度策略（后台「功能开关 → 密码强度策略」，默认关闭）：开启后，密码必须至少 10 位且同时包含大写字母、小写字母、数字和特殊符号。注册 / 改密 / 管理员重置密码都按此校验；登录时若当前密码不达标，`POST /api/auth/login` 返回 `{ code: 8001, message: ... }`（不签发会话），客户端应引导调用 `/api/auth/password-force-change` 完成改密。旧账号没有明文密码，后台「用户管理」中显示「待核验」，会在其下一次密码登录时自动核验并记录结果；不达标即触发强制改密。
 
 初始化判断：没有超级管理员（`is_super_admin=1` 或 `role_id='super_admin'`）、Redis 无初始化标记、且未配置 `ADMIN_USER_IDS` 时 `needsSetup=true`。系统完成初始化后调用 `setup` 返回 403「系统已完成初始化」。
 

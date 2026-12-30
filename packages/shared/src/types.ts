@@ -198,6 +198,8 @@ export interface SystemFeatures {
   emailVerifyRequired: boolean;
   /** 注册界面出不出「邀请码（选填）」一栏；关掉后注册接口收到邀请码直接报「邀请码无效」 */
   inviteCodeEnabled: boolean;
+  /** 密码强度策略（注册/改密需 ≥10 位且含大小写字母、数字、特殊符号；旧账号下次密码登录时核验，不达标强制改密） */
+  passwordPolicyEnabled: boolean;
   recordingEnabled: boolean;
   transcodingEnabled: boolean;
   lotteryEnabled: boolean;

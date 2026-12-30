@@ -40,6 +40,9 @@ export const ErrorCode = {
   LOTTERY_NOT_ACTIVE: 7001,
   ALREADY_JOINED: 7002,
 
+  /** 登录时发现当前密码不满足已开启的密码强度策略，必须先改密 */
+  PASSWORD_CHANGE_REQUIRED: 8001,
+
   INTERNAL: 5000,
 } as const;
 

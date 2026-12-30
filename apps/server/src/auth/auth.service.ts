@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import * as bcrypt from "bcryptjs";
 import { randomUUID } from "crypto";
-import { ErrorCode, Keys } from "@starlive/shared";
+import { ErrorCode, Keys, PASSWORD_POLICY_HINT, passwordMeetsPolicy } from "@starlive/shared";
 import { BizException } from "../common/errors";
 import { exec, q, q1 } from "../common/mysql";
 import { redis } from "../common/redis";
@@ -10,14 +10,17 @@ import { invalidateAdminContext, resolveAdmin } from "../common/admin";
 import { getUserPermKeys } from "../common/user-perms";
 import { emailFormatOk, genCode, hashCode, mailerReady, sendVerifyCode } from "../common/mailer";
 import { getInviteCode, INVITE_CODE_RE, normalizeInviteCode } from "../common/invite-store";
+import { isPasswordPolicyEnabled } from "../common/password-policy";
 import type { RegisterInput } from "./register-input";
 import {
   createUser,
   getUserByEmail,
   getUserById,
   getUserByUsername,
+  recordPasswordStrength,
   setUserField,
   toProfile,
+  type UserRecord,
 } from "../common/user-store";
 import { config } from "../config/config";
 
@@ -182,8 +185,12 @@ export class AuthService {
     if (!/^[a-zA-Z0-9_\u4e00-\u9fa5]{2,20}$/.test(username)) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "用户名需 2-20 位字符");
     }
-    if (!input.password || input.password.length < 6) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "密码至少 6 位");
+    const passwordPolicyOn = await isPasswordPolicyEnabled();
+    if (!input.password || (passwordPolicyOn ? !passwordMeetsPolicy(input.password) : input.password.length < 6)) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        passwordPolicyOn ? `密码需满足：${PASSWORD_POLICY_HINT}` : "密码至少 6 位",
+      );
     }
     if (await getUserByUsername(username)) {
       throw new BizException(ErrorCode.INVALID_AMOUNT, "用户名已被占用");
@@ -244,6 +251,8 @@ export class AuthService {
 
     const passwordHash = await bcrypt.hash(input.password, 10);
     const user = await createUser({ username, email, passwordHash, ...(inviteCode ? { inviteCode } : {}) });
+    // 密码策略关闭时也记录强度，后台「用户管理」可以先排查，之后打开策略即可生效
+    await recordPasswordStrength(user.id, passwordMeetsPolicy(input.password));
     // 注册成功即消费验证码：该邮箱不能再用同一条验证码二次注册
     if (email) await exec("DELETE FROM verify_codes WHERE email = ?", [email]);
     return { id: user.id, username: user.username };
@@ -269,6 +278,19 @@ export class AuthService {
     }
     if (user.disabled === "true" || user.disabled === "1") {
       throw new BizException(ErrorCode.BANNED, "账号已被禁用", 403);
+    }
+    // 每次密码登录都顺手核验并记录一次强度：旧账号没见过明文，只能等这次登录补上；
+    // 这样后台「用户管理」能看到真实的达标 / 不达标状态。
+    const passwordStrong = passwordMeetsPolicy(input.password ?? "");
+    if (user.passwordStrengthOk !== passwordStrong || !user.passwordCheckedAt) {
+      await recordPasswordStrength(user.id, passwordStrong);
+    }
+    if (!passwordStrong && (await isPasswordPolicyEnabled())) {
+      throw new BizException(
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        "密码强度不达标，请先修改密码后再登录（如当前 App 不支持，请用网页版修改）",
+        200,
+      );
     }
     const admin = await resolveAdmin(user.id);
     const token = await signJwt({
@@ -344,26 +366,77 @@ export class AuthService {
   async changePassword(userId: string, oldPassword: string, newPassword: string) {
     const user = await getUserById(userId);
     if (!user) throw new BizException(ErrorCode.UNAUTHORIZED, "未登录", 401);
-    if (!newPassword || newPassword.length < 6) {
-      throw new BizException(ErrorCode.INVALID_AMOUNT, "新密码至少 6 位");
+    const policyOn = await isPasswordPolicyEnabled();
+    if (!newPassword || (policyOn ? !passwordMeetsPolicy(newPassword) : newPassword.length < 6)) {
+      throw new BizException(
+        ErrorCode.INVALID_AMOUNT,
+        policyOn ? `新密码需满足：${PASSWORD_POLICY_HINT}` : "新密码至少 6 位",
+      );
     }
     if (user.passwordHash) {
       const ok = await bcrypt.compare(oldPassword ?? "", user.passwordHash);
       if (!ok) throw new BizException(ErrorCode.UNAUTHORIZED, "当前密码错误", 401);
     }
+    const token = await this.issuePasswordChangeToken(user, newPassword);
+    return { ok: true, token };
+  }
+
+  /**
+   * 强制改密：登录被 PASSWORD_CHANGE_REQUIRED 拦下后，用账号 + 旧密码 + 新密码完成改密并直接登录。
+   * 只在密码策略开启、当前密码确实不达标时允许；避免变成一个绕过正常登录限制的改密入口。
+   */
+  async forceChangePassword(input: {
+    account: string;
+    oldPassword: string;
+    newPassword: string;
+  }): Promise<{ user: ReturnType<typeof toProfile>; token: string }> {
+    const account = (input.account ?? "").trim();
+    const user = (await getUserByUsername(account)) ?? (await getUserByEmail(account));
+    if (!user || !user.passwordHash) {
+      throw new BizException(ErrorCode.UNAUTHORIZED, "账号或密码错误", 401);
+    }
+    const ok = await bcrypt.compare(input.oldPassword ?? "", user.passwordHash);
+    if (!ok) throw new BizException(ErrorCode.UNAUTHORIZED, "账号或密码错误", 401);
+    if (user.banned === "true" || user.banned === "1") {
+      throw new BizException(ErrorCode.BANNED, "账号已被封禁", 403);
+    }
+    if (user.disabled === "true" || user.disabled === "1") {
+      throw new BizException(ErrorCode.BANNED, "账号已被禁用", 403);
+    }
+    if (!(await isPasswordPolicyEnabled())) {
+      throw new BizException(ErrorCode.FORBIDDEN, "密码强度策略未开启，请直接登录", 403);
+    }
+    if (passwordMeetsPolicy(input.oldPassword ?? "")) {
+      throw new BizException(ErrorCode.CONFLICT, "当前密码已符合要求，请直接登录", 409);
+    }
+    if (!passwordMeetsPolicy(input.newPassword ?? "")) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, `新密码需满足：${PASSWORD_POLICY_HINT}`);
+    }
+    if (await this.maintenanceEnabled()) {
+      const admin = await resolveAdmin(user.id);
+      if (!admin.isSuperAdmin) {
+        throw new BizException(ErrorCode.FORBIDDEN, "系统维护中，暂停登录", 403);
+      }
+    }
+    const token = await this.issuePasswordChangeToken(user, input.newPassword);
+    return { user: toProfile(user), token };
+  }
+
+  /** 写入新密码、记录强度并签发新会话（旧 token 全部失效，当前设备换发新 token） */
+  private async issuePasswordChangeToken(user: UserRecord, newPassword: string): Promise<string> {
     const hash = await bcrypt.hash(newPassword, 10);
     // setUserField 写 passwordHash 时会顺带吊销旧登录态（令牌版本 +1）
-    await setUserField(userId, "passwordHash", hash);
-    const admin = await resolveAdmin(userId);
-    const token = await signJwt({
-      sub: userId,
+    await setUserField(user.id, "passwordHash", hash);
+    await recordPasswordStrength(user.id, passwordMeetsPolicy(newPassword));
+    const admin = await resolveAdmin(user.id);
+    return signJwt({
+      sub: user.id,
       name: user.name ?? user.username,
       username: user.username,
       isSuperAdmin: admin.isSuperAdmin,
       permissions: admin.permissions,
       tv: user.tokenVersion + 1,
     });
-    return { ok: true, token };
   }
 
   async roleId(userId: string): Promise<string | null> {
@@ -503,6 +576,15 @@ export class AuthService {
       if (info.avatar_url) {
         await setUserField(user.id, "avatarUrl", info.avatar_url);
       }
+    }
+    // 带有本地密码的账号：第三方登录拿不到明文，无法核验旧密码强度。
+    // 策略开启且尚未确认达标时，要求先用账号密码登录核验/改密，避免绕过强制改密。
+    if (user.passwordHash && (await isPasswordPolicyEnabled()) && user.passwordStrengthOk !== true) {
+      throw new BizException(
+        ErrorCode.FORBIDDEN,
+        "请先使用账号密码登录并完成密码强度校验，再使用第三方登录",
+        403,
+      );
     }
     const admin = await resolveAdmin(user.id);
     const token = await signJwt({
