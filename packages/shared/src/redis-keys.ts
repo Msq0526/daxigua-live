@@ -84,6 +84,8 @@ export const Keys = {
   recording: (id: string) => `recording:${id}`,
   recordingShare: (token: string) => `recording:share:${token}`,
   recordingShareList: (roomId: string) => `recording:share:list:${roomId}`,
+  /** 私密通话录像索引（zset，score=完成时间）：只给管理后台 + 通话双方看 */
+  pvRecordings: "pv:recordings",
 
   // 系统 / 管理
   systemConfig: "system:config",

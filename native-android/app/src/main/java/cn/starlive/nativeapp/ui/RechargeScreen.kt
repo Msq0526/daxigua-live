@@ -89,6 +89,7 @@ fun RechargeScreen(vm: AppViewModel) {
     var formHtml by remember { mutableStateOf<String?>(null) }
     var claimTarget by remember { mutableStateOf<PaymentOrder?>(null) }
     var claimText by remember { mutableStateOf("") }
+    var shotUrl by remember { mutableStateOf("") }
     var busyOrder by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
 
@@ -493,16 +494,53 @@ fun RechargeScreen(vm: AppViewModel) {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     )
+                    // 付款截图：系统文件选择器选图 → 上传 /payment/claim-shot → 提交核对时带上地址
+                    val ctx = LocalContext.current
+                    val shotPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+                        androidx.activity.result.contract.ActivityResultContracts.GetContent(),
+                    ) { uri: Uri? ->
+                        if (uri == null) return@rememberLauncherForActivityResult
+                        scope.launch {
+                            try {
+                                val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                                }
+                                if (bytes.isEmpty()) {
+                                    vm.showMessage("图片为空，请重新选择")
+                                } else {
+                                    busyOrder = info.orderId
+                                    shotUrl = vm.api.uploadClaimShot(bytes, "image/jpeg")
+                                    vm.showMessage("付款截图已上传")
+                                }
+                            } catch (e: Exception) {
+                                vm.showMessage(vm.humanError(e))
+                            } finally {
+                                busyOrder = ""
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { shotPicker.launch("image/*") }, enabled = busyOrder.isBlank()) {
+                            Text(if (shotUrl.isNotBlank()) "重新选择付款截图" else "选择付款截图（可选）", color = BrandBlue, fontSize = 12.sp)
+                        }
+                        if (shotUrl.isNotBlank()) {
+                            Text("已上传", color = Color(0xFF34D399), fontSize = 11.sp)
+                        }
+                    }
                     Button(
                         onClick = {
                             if (busyOrder.isNotBlank()) return@Button
                             busyOrder = info.orderId
                             scope.launch {
                                 try {
-                                    vm.api.claimPayment(info.orderId, claimText)
+                                    vm.api.claimPayment(info.orderId, claimText, shotUrl.ifBlank { null })
                                     vm.showMessage("已提交，等待到账确认")
                                     manual = null
                                     claimText = ""
+                                    shotUrl = ""
                                     orders = vm.api.paymentOrders()
                                 } catch (e: Exception) {
                                     vm.showMessage(vm.humanError(e))

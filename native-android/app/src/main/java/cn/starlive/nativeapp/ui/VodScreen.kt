@@ -66,13 +66,14 @@ import java.net.URL
 import androidx.compose.foundation.Image
 
 @Composable
-fun VodScreen(vm: AppViewModel) {
+fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val player = remember { ExoPlayer.Builder(context).build().apply { playWhenReady = true } }
 
     var tags by remember { mutableStateOf<List<VodTag>>(emptyList()) }
     var selectedTag by remember { mutableStateOf<String?>(null) }
+    var selectedCat by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<VodCard>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var listError by remember { mutableStateOf("") }
@@ -114,6 +115,7 @@ fun VodScreen(vm: AppViewModel) {
         listError = ""
         try {
             items = vm.api.vodList(selectedTag)
+            if (selectedCat.isNotBlank() && items.none { it.category == selectedCat }) selectedCat = ""
         } catch (e: ApiException) {
             if (e.code == 401) {
                 vm.logout()
@@ -254,7 +256,7 @@ fun VodScreen(vm: AppViewModel) {
                             modifier = Modifier.weight(1f),
                         )
                         if (playError.contains("会员")) {
-                            TextButton(onClick = { vm.openMe() }) {
+                            TextButton(onClick = onGoMe) {
                                 Text("去开通", color = BrandBlue, fontSize = 12.sp)
                             }
                         }
@@ -274,6 +276,24 @@ fun VodScreen(vm: AppViewModel) {
                 }
             }
 
+            // 分类筛选（旧版同款：基于当前列表的本地分类 chip，与标签是「且」的关系）
+            val cats = items.map { it.category }.filter { it.isNotBlank() }.distinct()
+            if (cats.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TagButton("全部", selectedCat.isBlank()) { selectedCat = "" }
+                    cats.forEach { c ->
+                        TagButton(c, selectedCat == c) { selectedCat = c }
+                    }
+                }
+            }
+            val shownItems = if (selectedCat.isBlank()) items else items.filter { it.category == selectedCat }
+
             if (loading) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = BrandRed)
@@ -290,7 +310,7 @@ fun VodScreen(vm: AppViewModel) {
                         Text("重试", color = BrandBlue)
                     }
                 }
-            } else if (items.isEmpty()) {
+            } else if (shownItems.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -306,7 +326,7 @@ fun VodScreen(vm: AppViewModel) {
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(items, key = { it.id }) { item ->
+                    items(shownItems, key = { it.id }) { item ->
                         VodCardRow(item = item, baseUrl = vm.api.serverUrl) { openVod(item) }
                     }
                 }

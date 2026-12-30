@@ -1,5 +1,5 @@
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
-import { ErrorCode, type PrivateCallMessage } from "@starlive/shared";
+import { ErrorCode, Keys, type PrivateCallMessage } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { EVT, publishEvent } from "../common/event-bus";
@@ -7,8 +7,10 @@ import { acquireLock } from "../common/lock";
 import { q1 } from "../common/mysql";
 import { callPlaySession, revokeCallPlaySession, withPlayToken } from "../common/play-session";
 import { pvPublishToken, withPublishToken } from "../common/publish-token";
+import { redis } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
+import { config } from "../config/config";
 import { escrowCoins, releaseEscrow, settleEscrow, transferCoins } from "../common/wallet-store";
 import { SystemService } from "../system/system.service";
 import {
@@ -424,6 +426,50 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * 接通后自动录制双方两路视频（进 Redis 队列，由 worker 落盘 + 写元数据）。
+   * 录像只存在服务端；后台有 moderation.private_call 权限的管理员和通话双方可看。
+   */
+  private async enqueuePvRecordings(
+    call: PrivateCall,
+    room: { title?: string; ownerId?: string },
+  ): Promise<void> {
+    const base = {
+      type: "pv_recording",
+      callId: call.id,
+      roomId: call.roomId,
+      roomTitle: room.title ?? call.roomId,
+      userId: call.userId,
+      userName: call.userName,
+      ownerId: room.ownerId ?? call.ownerId ?? "",
+      maxSeconds: call.minutes * 60 + 120,
+    };
+    const jobs = [
+      { ...base, side: "caller", streamKey: pvStreamKey(call.id) },
+      { ...base, side: "owner", streamKey: pvOwnerStreamKey(call.id) },
+    ];
+    for (const job of jobs) {
+      await redis().lpush(Keys.queueRecording, JSON.stringify(job));
+    }
+  }
+
+  /** 通话结束：主动断开两路私密流通路（推流端不退出也能让录像/监看停止） */
+  private async stopPvStreams(callId: string): Promise<void> {
+    const paths = [pvStreamKey(callId), pvOwnerStreamKey(callId)];
+    await Promise.all(
+      paths.map(async (p) => {
+        try {
+          await fetch(`${config.mediamtxApi}/v3/paths/delete/${encodeURIComponent(p)}`, {
+            method: "DELETE",
+            signal: AbortSignal.timeout(3000),
+          });
+        } catch {
+          /* MediaMTX 不可达不影响挂断结算 */
+        }
+      }),
+    );
+  }
+
   /** 主播同意：active + expires_at = now + minutes（callId 锁防审批/挂断并发） */
   async approve(callId: string, userId: string): Promise<void> {
     const release = await acquireLock(`pv:${callId}`, 15000);
@@ -447,6 +493,11 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
       publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "active", expiresAt }));
       // 全房间：主播进入通话，告诉大家还要等多久（不含通话 ID 与发起人）
       publishEvent(EVT.PV_BUSY, busyView(call.roomId, { ...call, status: "active", expiresAt, approvedAt: startedAt })!);
+      // 自动录像：双方两路流各录一份（worker 并行录制，互不影响）
+      await this.enqueuePvRecordings(
+        { ...call, status: "active", expiresAt },
+        { title: room.title, ownerId: room.ownerId },
+      ).catch((e) => this.logger.warn(`[pv:${callId}] 录制入队失败: ${e instanceof Error ? e.message : String(e)}`));
     } finally {
       await release();
     }
@@ -492,6 +543,8 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
         await setPrivateCallStatus(callId, "ended", { endedBy: userId });
         publishEvent(EVT.PV_UPDATED, pvMessage({ ...call, status: "ended" }));
         publishEvent(EVT.PV_BUSY, idleView(call.roomId));
+        // 断开两路私密流：即使某一端 App 没退出也不会继续录 / 继续推
+        await this.stopPvStreams(call.id).catch(() => undefined);
       }
       // 通话结束：播放凭据立即作废（流在 2 秒内被拒）
       await revokeCallPlaySession(call.id).catch(() => undefined);
@@ -535,6 +588,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
           await revokeCallPlaySession(fresh.id).catch(() => undefined);
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
           publishEvent(EVT.PV_BUSY, idleView(fresh.roomId));
+          await this.stopPvStreams(fresh.id).catch(() => undefined);
           this.logger.log(`[pv:${fresh.id}] 通话到期自动挂断（${fresh.minutes} 分钟档），费用已结算给主播`);
         } else if (
           fresh.status === "active" &&
@@ -548,6 +602,7 @@ export class PrivateCallService implements OnModuleInit, OnModuleDestroy {
           await revokeCallPlaySession(fresh.id).catch(() => undefined);
           publishEvent(EVT.PV_UPDATED, pvMessage({ ...fresh, status: "ended" }));
           publishEvent(EVT.PV_BUSY, idleView(fresh.roomId));
+          await this.stopPvStreams(fresh.id).catch(() => undefined);
           this.logger.warn(`[pv:${fresh.id}] 房间已停播超过 1 分钟，自动挂断并把费用结算给主播`);
         } else if (fresh.status === "pending" && now - fresh.createdAt > PENDING_TTL_MS) {
           // 先退款后落状态：退款失败则保持 pending，下一轮继续重试（不会出现「已取消但没退钱」）

@@ -23,6 +23,11 @@ class RoomSocket(
     private val onRoomStatus: (String) -> Unit,
     private val onKicked: (String) -> Unit,
     private val onError: (String) -> Unit,
+    private val onEntry: (Danmaku) -> Unit = {},
+    private val onMute: (String) -> Unit = {},
+    private val onMicUpdated: () -> Unit = {},
+    private val onPvUpdated: () -> Unit = {},
+    private val onPvBusy: (Boolean, Long, Int) -> Unit = { _, _, _ -> },
 ) {
     private var socket: Socket? = null
     @Volatile
@@ -66,7 +71,47 @@ class RoomSocket(
                             name = o.optString("name"),
                             content = o.optString("content"),
                             ts = o.optLong("ts"),
+                            userId = o.optString("userId").ifBlank { null },
+                            guestId = o.optString("guestId").ifBlank { null },
                         ),
+                    )
+                }
+            }
+            s.on("room.entry") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onEntry(
+                        Danmaku(
+                            id = "entry_${o.optString("userId")}_${o.optLong("ts")}",
+                            name = o.optString("name"),
+                            content = "",
+                            ts = o.optLong("ts"),
+                            entry = true,
+                            effectTier = o.optInt("effectTier", 0),
+                            levelBadge = o.optString("levelBadge"),
+                        ),
+                    )
+                }
+            }
+            s.on("mute") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    val uid = o.optString("userId")
+                    if (viewerUserId == null || uid == viewerUserId) {
+                        val reason = o.optString("reason")
+                        onMute(if (reason.isNotBlank()) "$reason，已被禁言" else "已被禁言")
+                    }
+                }
+            }
+            s.on("mic.updated") { if (!closed) onMicUpdated() }
+            s.on("pv.updated") { if (!closed) onPvUpdated() }
+            s.on("pv.busy") { args ->
+                val o = args.firstOrNull() as? JSONObject ?: return@on
+                if (!closed) {
+                    onPvBusy(
+                        o.optBoolean("inCall", false),
+                        o.optLong("expiresAt", 0L),
+                        o.optInt("minutes", 0),
                     )
                 }
             }
@@ -77,8 +122,11 @@ class RoomSocket(
                         GiftEvent(
                             id = o.optString("id"),
                             fromName = o.optString("fromName"),
+                            fromUserId = o.optString("fromUserId"),
                             giftId = o.optString("giftId"),
                             giftName = o.optString("giftName"),
+                            giftIcon = o.optString("giftIcon"),
+                            price = o.optInt("price", 0),
                             count = o.optInt("count", 1),
                             ts = o.optLong("ts"),
                         ),

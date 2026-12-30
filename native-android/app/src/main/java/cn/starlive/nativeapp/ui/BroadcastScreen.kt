@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -188,6 +189,112 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
         publisher.setMirror(beautyState.mirror)
     }
 
+    // 开播中：连房间消息（弹幕 / 在线人数 / 连麦与私密通话申请）
+    var viewerCount by remember { mutableStateOf(0) }
+    var chatLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var micInfo by remember { mutableStateOf<cn.starlive.nativeapp.data.MicInfo?>(null) }
+    var pvView by remember { mutableStateOf<cn.starlive.nativeapp.data.PvCallView?>(null) }
+    var micPending by remember { mutableStateOf(0) }
+    var pvPending by remember { mutableStateOf(0) }
+    var chatSocket by remember { mutableStateOf<cn.starlive.nativeapp.data.RoomSocket?>(null) }
+    var micOpen by remember { mutableStateOf(false) }
+    var micBusy by remember { mutableStateOf(false) }
+    var micError by remember { mutableStateOf("") }
+    var pvOpen by remember { mutableStateOf(false) }
+    var pvBusy by remember { mutableStateOf(false) }
+    var pvError by remember { mutableStateOf("") }
+    var pvCallVisible by remember { mutableStateOf(false) }
+    var pvAutoOpenedCallId by remember { mutableStateOf("") }
+
+    // 主播接通/挂断后立即刷新私密通话视图，不等 5 秒轮询
+    fun refreshPvNow() {
+        val rid = selectedRoom?.id ?: return
+        scope.launch {
+            runCatching { vm.api.pvList(rid) }.onSuccess {
+                pvView = it
+                pvPending = it.ownerPending.size
+            }
+        }
+    }
+
+    // 主播接通后自动进入通话页；同一通电话只自动打开一次（缩小后不反复弹回）
+    val ownerActiveNow = pvView?.ownerActive
+    LaunchedEffect(ownerActiveNow?.id) {
+        if (ownerActiveNow == null) {
+            pvCallVisible = false
+            pvAutoOpenedCallId = ""
+        } else if (ownerActiveNow.id != pvAutoOpenedCallId) {
+            pvAutoOpenedCallId = ownerActiveNow.id
+            pvCallVisible = true
+            pvOpen = false
+        }
+    }
+
+    // 主播这一路 pvo 流：复用直播的摄像头/麦克风轨道推第二路 WHIP
+    LaunchedEffect(live, ownerActiveNow?.ownerWhipUrl) {
+        val url = ownerActiveNow?.ownerWhipUrl
+        if (live && !url.isNullOrBlank()) {
+            runCatching { publisher.startSecondaryWithUrl(url) }
+                .onFailure { vm.showMessage(it.message ?: "私密通话推流失败") }
+        } else {
+            runCatching { publisher.stopSecondary() }
+        }
+    }
+
+    LaunchedEffect(live, selectedRoom?.id) {
+        val roomId = selectedRoom?.id
+        if (!live || roomId == null) return@LaunchedEffect
+        val socket = cn.starlive.nativeapp.data.RoomSocket(
+            serverUrl = vm.api.serverUrl,
+            token = vm.prefs.token,
+            roomId = roomId,
+            viewerUserId = vm.user.value?.id,
+            onConnected = {},
+            onDanmaku = { d ->
+                mainHandler.post { chatLines = (chatLines + "${d.name}：${d.content}").takeLast(3) }
+            },
+            onGift = { g ->
+                mainHandler.post { chatLines = (chatLines + "礼物：${g.fromName} 送出 ${g.giftName} ×${g.count}").takeLast(3) }
+            },
+            onRedpacketMessage = {},
+            onLotteryMessage = {},
+            onPresence = { count -> mainHandler.post { viewerCount = count } },
+            onRoomStatus = {},
+            onKicked = {},
+            onError = {},
+            onMicUpdated = {},
+            onPvUpdated = { mainHandler.post { refreshPvNow() } },
+        )
+        socket.connect()
+        chatSocket = socket
+        try {
+            // 连麦/私密通话申请：每 5 秒拉一次（主播端看到待审批队列）
+            while (true) {
+                runCatching { vm.api.micList(roomId) }.onSuccess {
+                    micInfo = it
+                    micPending = it.pending.size
+                }
+                runCatching { vm.api.pvList(roomId) }.onSuccess {
+                    pvView = it
+                    pvPending = it.ownerPending.size
+                }
+                kotlinx.coroutines.delay(5000)
+            }
+        } finally {
+            socket.close()
+            chatSocket = null
+        }
+    }
+    // 离开直播时停掉
+    LaunchedEffect(live) {
+        if (!live) {
+            viewerCount = 0
+            chatLines = emptyList()
+            micPending = 0
+            pvPending = 0
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -227,7 +334,7 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
                             "connecting", "checking" -> "连接中"
                             else -> "准备中"
                         }
-                        "直播状态：$label"
+                        "直播状态：$label" + if (viewerCount > 0) " · 👥 ${viewerCount} 人在看" else ""
                     } else if (connecting) "连接中…" else "准备开播",
                     color = Color(0xFF9CA3AF),
                     fontSize = 11.sp,
@@ -380,6 +487,51 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
             if (loadingRooms) {
                 Text("加载我的直播间…", color = AppMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
             }
+            // 开播中：最近弹幕 / 礼物 + 待处理申请
+            if (live) {
+                if (chatLines.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .background(Color(0x66000000), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        chatLines.forEach { line ->
+                            Text(line, color = Color(0xFFCBD5E1), fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                }
+                if (micPending > 0 || pvPending > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (micPending > 0) {
+                            Text(
+                                "🎙️ $micPending 人申请连麦",
+                                color = Color(0xFFFBBF24),
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .background(Color(0x66000000), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .clickable { micOpen = true },
+                            )
+                        }
+                        if (pvPending > 0) {
+                            Text(
+                                "📞 $pvPending 个私密通话申请",
+                                color = Color(0xFFFBBF24),
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .background(Color(0x66000000), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .clickable { pvOpen = true },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -475,6 +627,156 @@ fun BroadcastScreen(vm: AppViewModel, roomIdHint: String?) {
             dismissButton = {
                 TextButton(onClick = { exitConfirm = false }) { Text("继续直播") }
             },
+        )
+    }
+
+    // 开播中：处理连麦 / 私密通话申请（与观看页共用同一套面板）
+    if (micOpen) {
+        MicPanel(
+            roomType = "normal",
+            info = micInfo,
+            isOwner = true,
+            busy = micBusy,
+            error = micError,
+            onDismiss = { if (!micBusy) micOpen = false },
+            onApply = {},
+            onEnd = { appId ->
+                if (!micBusy) {
+                    micBusy = true
+                    scope.launch {
+                        try {
+                            vm.api.micEnd(appId)
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            micBusy = false
+                        }
+                    }
+                }
+            },
+            onApprove = { appId, ok ->
+                if (!micBusy) {
+                    micBusy = true
+                    scope.launch {
+                        try {
+                            vm.api.micApprove(appId, ok)
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            micBusy = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    if (pvOpen) {
+        PvPanel(
+            view = pvView,
+            isOwner = true,
+            roomType = "normal",
+            busy = pvBusy,
+            error = pvError,
+            onDismiss = { if (!pvBusy) pvOpen = false },
+            onApply = {},
+            onApprove = { callId, ok ->
+                if (!pvBusy) {
+                    pvBusy = true
+                    scope.launch {
+                        try {
+                            if (ok) vm.api.pvApprove(callId) else vm.api.pvReject(callId)
+                            refreshPvNow()
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            pvBusy = false
+                        }
+                    }
+                }
+            },
+            onEnd = { callId ->
+                if (!pvBusy) {
+                    pvBusy = true
+                    scope.launch {
+                        try {
+                            vm.api.pvEnd(callId)
+                        } catch (e: Exception) {
+                            vm.showMessage(vm.humanError(e))
+                        } finally {
+                            pvBusy = false
+                        }
+                    }
+                }
+            },
+            onOpenCall = {
+                pvOpen = false
+                pvCallVisible = true
+            },
+        )
+    }
+
+    // 主播把通话页缩小后：留一条可见的「返回通话 / 挂断」状态条，避免找不到通话入口
+    if (!pvCallVisible) {
+        val active = pvView?.ownerActive
+        if (active != null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                Row(
+                    modifier = Modifier
+                        .padding(bottom = 92.dp)
+                        .background(Color(0xCC0B0F17), RoundedCornerShape(24.dp))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "📞 通话中 · ${active.userName}",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(150.dp),
+                    )
+                    TextButton(onClick = {
+                        pvOpen = false
+                        pvCallVisible = true
+                    }) { Text("返回通话", color = Color.White, fontSize = 12.sp) }
+                    TextButton(
+                        onClick = {
+                            if (!pvBusy) {
+                                pvBusy = true
+                                scope.launch {
+                                    try {
+                                        vm.api.pvEnd(active.id)
+                                        refreshPvNow()
+                                    } catch (e: Exception) {
+                                        vm.showMessage(vm.humanError(e))
+                                    } finally {
+                                        pvBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !pvBusy,
+                    ) { Text("挂断", color = Color(0xFFFF8A8A), fontSize = 12.sp) }
+                }
+            }
+        }
+    }
+
+    // 主播私密通话全屏页：复用直播 publisher（不再打开摄像头）；缩小只隐藏界面不断推流
+    val callOwner = pvView?.ownerActive
+    if (callOwner != null && pvView != null) {
+        CallScreen(
+            vm = vm,
+            view = pvView!!,
+            isOwner = true,
+            onHangup = {
+                pvCallVisible = false
+                refreshPvNow()
+            },
+            onMinimize = { pvCallVisible = false },
+            sharedPublisher = publisher,
+            minimized = !pvCallVisible,
         )
     }
 }

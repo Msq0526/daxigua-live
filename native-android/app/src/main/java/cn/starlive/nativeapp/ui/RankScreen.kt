@@ -1,6 +1,7 @@
 package cn.starlive.nativeapp.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -150,8 +151,16 @@ fun RankScreen(vm: AppViewModel) {
         } else {
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
+                val roomId = row.optString("roomId")
                 Surface(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .let { m ->
+                            if (tab == "rooms" && roomId.isNotBlank()) {
+                                m.then(Modifier.clickable { vm.openWatch(roomId) })
+                            } else m
+                        },
                     color = AppSurface,
                     shape = RoundedCornerShape(14.dp),
                 ) {

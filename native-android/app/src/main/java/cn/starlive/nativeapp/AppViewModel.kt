@@ -33,6 +33,7 @@ sealed interface AppScreen {
     data object Vod : AppScreen
     data class Broadcast(val roomId: String? = null) : AppScreen
     data class Watch(val roomId: String) : AppScreen
+    data class Profile(val userId: String? = null) : AppScreen
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -72,6 +73,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch { refreshFeaturesInternal() }
         viewModelScope.launch { refreshPublicConfigInternal() }
+        viewModelScope.launch { refreshEndpointsInternal() }
         viewModelScope.launch { boot() }
     }
 
@@ -84,6 +86,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshFeaturesInternal() {
         val f = runCatching { api.systemFeatures() }.getOrNull() ?: return
         _features.value = f
+    }
+
+    /** 启动后拉一次备用域名（/system/endpoints），主地址连不上时自动切换。 */
+    private suspend fun refreshEndpointsInternal() {
+        val list = runCatching { api.endpoints() }.getOrDefault(emptyList())
+        if (list.isNotEmpty()) {
+            prefs.serverFallbacks = list
+        }
     }
 
     fun refreshFeatures() {
@@ -264,6 +274,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { refreshRoomsInternal() }
     }
 
+    /** 首页搜索/回退时直接换列表内容；不触发网络。 */
+    fun setRooms(list: List<Room>) {
+        _rooms.value = list
+    }
+
     private suspend fun refreshRoomsInternal() {
         try {
             _rooms.value = api.plaza()
@@ -309,8 +324,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _screen.value = AppScreen.Broadcast()
     }
 
+    /**
+     * 重新拉取 /auth/me：服务端后台刚授予开播权限 / 收回权限、封禁状态变化时，
+     * 不用杀进程重建登录态。失败（网络抖动）保留现有 user，不把用户踢下线。
+     */
+    fun refreshUser() {
+        viewModelScope.launch {
+            val fresh = runCatching { api.me() }.getOrNull() ?: return@launch
+            _user.value = fresh
+            prefs.userJson = api.encodeUser(fresh)
+        }
+    }
+
     fun openWatch(roomId: String) {
         _screen.value = AppScreen.Watch(roomId)
+    }
+
+    fun openProfile() {
+        _screen.value = AppScreen.Profile()
     }
 
     fun goHome() {

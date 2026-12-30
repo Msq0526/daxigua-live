@@ -90,7 +90,8 @@ fun AppRoot(vm: AppViewModel) {
                         AppScreen.Earnings -> EarningsScreen(vm)
                         AppScreen.Rank -> RankScreen(vm)
                         AppScreen.Moments -> MomentsScreen(vm)
-                        AppScreen.Vod -> VodScreen(vm)
+                        AppScreen.Vod -> VodScreen(vm, onGoMe = { vm.openMe() })
+                        is AppScreen.Profile -> ProfileScreen(vm)
                         is AppScreen.Broadcast -> BroadcastScreen(vm, current.roomId)
                         is AppScreen.Watch -> WatchScreen(vm, current.roomId)
                     }

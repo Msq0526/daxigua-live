@@ -70,6 +70,8 @@ x-app-env: &app-env
   VOD_IMPORT_DIR: /app/import
   VOD_IMPORT_DELETE_DIR: /app/import-rm
   WEB_DIST: ""
+  # 录播拉流源默认走 RTSP（MediaMTX 的 RTMP 输出会丢掉 WebRTC 的 Opus 音频）
+  RTSP_BASE_URL: rtsp://127.0.0.1:8554
   RTMP_BASE_URL: rtmp://127.0.0.1:1935
   # 站点在 Caddy 后面：取访客真实 IP 要读 X-Forwarded-For，否则全站共用一个限流桶
   TRUST_PROXY: "true"

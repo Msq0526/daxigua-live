@@ -40,6 +40,7 @@ const AdminRooms = lazy(() => import("./pages/admin/AdminRooms"));
 const AdminWithdrawals = lazy(() => import("./pages/admin/AdminWithdrawals"));
 const AdminOrders = lazy(() => import("./pages/admin/AdminOrders"));
 const AdminRecordings = lazy(() => import("./pages/admin/AdminRecordings"));
+const AdminPvRecordings = lazy(() => import("./pages/admin/AdminPvRecordings"));
 const AdminRBAC = lazy(() => import("./pages/admin/AdminRBAC"));
 const AdminBroadcastApps = lazy(() => import("./pages/admin/AdminBroadcastApps"));
 const AdminAudit = lazy(() => import("./pages/admin/AdminAudit"));
@@ -177,6 +178,7 @@ function Shell() {
             <Route path="withdrawals" element={<AdminWithdrawals />} />
             <Route path="orders" element={<AdminOrders />} />
             <Route path="recordings" element={<AdminRecordings />} />
+            <Route path="pv-recordings" element={<AdminPvRecordings />} />
             <Route path="rbac" element={<AdminRBAC />} />
             <Route path="broadcast-apps" element={<AdminBroadcastApps />} />
             <Route path="moderation" element={<AdminModeration />} />

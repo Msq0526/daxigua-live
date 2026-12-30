@@ -16,6 +16,7 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
   { to: "/admin/withdrawals", label: "💸 提现管理", perms: ["withdrawals.read"] },
   { to: "/admin/orders", label: "🧾 订单管理", perms: ["orders.read"] },
   { to: "/admin/recordings", label: "🎞️ 录播管理", perms: ["recordings.read"] },
+  { to: "/admin/pv-recordings", label: "🔒 私密通话录像", perms: ["moderation.private_call"] },
   {
     to: "/admin/content",
     label: "📦 内容源管理",

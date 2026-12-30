@@ -59,6 +59,73 @@ export const PERMISSION_OPTIONS = [
 /** 本身就是单项、没有通配键的权限（stats.read / audit.read） */
 export const SINGLE_KEYS: ReadonlySet<string> = new Set(["stats.read", "audit.read"]);
 
+/** 权限分组元信息：权限分配页按「大类 → 小类」层层展开用 */
+export interface PermissionGroup {
+  /** 分组标识（system/users/rooms/...，other 为单项权限） */
+  key: string;
+  /** 大类名称 */
+  label: string;
+  /** 大类说明（鼠标悬停/分组副标题） */
+  desc: string;
+  /** 本组通配键；单项权限分组没有 */
+  wildcard?: string;
+  /** 本组全部权限点（通配键在前，细项随后） */
+  perms: string[];
+}
+
+/** 大类排列顺序（也是权限分配页下拉分类的顺序） */
+const GROUP_ORDER = [
+  "users",
+  "rooms",
+  "moderation",
+  "content",
+  "orders",
+  "withdrawals",
+  "recordings",
+  "system",
+  "other",
+] as const;
+
+const GROUP_META: Record<string, { label: string; desc: string }> = {
+  users: { label: "用户管理", desc: "账号、封禁、禁言、余额、邀请码、开播审批" },
+  rooms: { label: "直播间管理", desc: "房间查看、改删封禁、标签、频道巡检" },
+  moderation: { label: "内容治理", desc: "举报、敏感词、弹幕、瓜圈、私密通话监看、房管" },
+  content: { label: "内容管理", desc: "影视库、直播源/订阅导入、视频库上传与审计" },
+  orders: { label: "订单管理", desc: "充值订单查看、核账补单" },
+  withdrawals: { label: "提现审核", desc: "提现申请查看与审核" },
+  recordings: { label: "录播管理", desc: "录播查看与删除" },
+  system: { label: "系统配置", desc: "系统配置、功能开关、公告、刷新、二维码" },
+  other: { label: "统计与审计", desc: "单项权限（没有通配键）" },
+};
+
+/** 按前缀把权限点归类，生成「大类 → 小类」结构（与 PERMISSION_OPTIONS 一一对应，不漏项） */
+export const PERMISSION_GROUPS: PermissionGroup[] = (() => {
+  const groups: PermissionGroup[] = [];
+  for (const key of GROUP_ORDER) {
+    const meta = GROUP_META[key];
+    const perms = PERMISSION_OPTIONS.filter((p) => {
+      const [prefix] = p.split(".");
+      return key === "other" ? SINGLE_KEYS.has(p) : prefix === key;
+    });
+    if (perms.length === 0) continue;
+    groups.push({
+      key,
+      label: meta.label,
+      desc: meta.desc,
+      wildcard: key === "other" ? undefined : `${key}.*`,
+      perms,
+    });
+  }
+  return groups;
+})();
+
+/** 小类名称：把标签里的「大类 › 」前缀去掉（没有前缀的返回原名） */
+export function permissionShortLabel(code: string): string {
+  const full = permissionLabel(code);
+  const i = full.indexOf("›");
+  return (i >= 0 ? full.slice(i + 1) : full).trim();
+}
+
 /** 权限点 -> 中文 */
 export const PERMISSION_LABELS: Record<string, string> = {
   "system.*": "系统配置",

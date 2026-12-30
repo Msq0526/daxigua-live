@@ -44,6 +44,17 @@ class AppPrefs(context: Context) {
             plain.edit().putString(KEY_SERVER, value.trim()).apply()
         }
 
+    /** 备用服务器地址（/system/endpoints 下发）：主地址网络失败时自动切换 */
+    var serverFallbacks: List<String>
+        get() = plain.getString(KEY_SERVER_FALLBACKS, null)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+        set(value) {
+            plain.edit().putString(KEY_SERVER_FALLBACKS, value.distinct().joinToString(",")).apply()
+        }
+
     var token: String?
         get() = secure?.getString(KEY_TOKEN, null) ?: memoryToken
         set(value) {
@@ -83,6 +94,7 @@ class AppPrefs(context: Context) {
 
     companion object {
         private const val KEY_SERVER = "serverUrl"
+        private const val KEY_SERVER_FALLBACKS = "serverFallbacks"
         private const val KEY_TOKEN = "token"
         private const val KEY_USER = "user"
         private const val KEY_LAST_ACCOUNT = "lastAccount"

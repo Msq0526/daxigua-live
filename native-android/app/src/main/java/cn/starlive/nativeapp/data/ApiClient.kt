@@ -84,6 +84,19 @@ class ApiClient(private val prefs: AppPrefs) {
         arr?.toRoomList() ?: emptyList()
     }
 
+    suspend fun roomList(q: String? = null): List<Room> = withContext(Dispatchers.IO) {
+        val path = if (q.isNullOrBlank()) "/room/list" else "/room/list?q=${enc(q)}"
+        val root = request(path, "GET", null, auth = true)
+        root.optJSONArray("data")?.toRoomList() ?: emptyList()
+    }
+
+    suspend fun tagsList(): JSONArray = withContext(Dispatchers.IO) {
+        request("/tags/list", "GET", null, auth = true).optJSONArray("data") ?: JSONArray()
+    }
+
+    fun roomThumbnailUrl(roomId: String): String =
+        "${serverUrl.trimEnd('/')}/api/room/thumbnail?roomId=${enc(roomId)}"
+
     suspend fun myRooms(): List<Room> = withContext(Dispatchers.IO) {
         val root = request("/room/list?mine=true", "GET", null, auth = true)
         root.optJSONArray("data")?.toRoomList() ?: emptyList()
@@ -151,6 +164,18 @@ class ApiClient(private val prefs: AppPrefs) {
         request("/system/features", "GET", null, auth = false).optJSONObject("data") ?: JSONObject()
     }
 
+    /** 备用域名（公开接口）：主域名连不上时 App 自动切换。 */
+    suspend fun endpoints(): List<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            request("/system/endpoints", "GET", null, auth = false)
+                .optJSONObject("data")?.optJSONArray("domains")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { i ->
+                        arr.optString(i).trim().takeIf { it.isNotEmpty() }
+                    }
+                } ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun systemFeatures(): SystemFeatures = withContext(Dispatchers.IO) {
         val f = features()
         SystemFeatures(
@@ -158,6 +183,10 @@ class ApiClient(private val prefs: AppPrefs) {
             momentsEnabled = f.optBoolean("momentsEnabled", false),
             paidRoomEnabled = f.optBoolean("paidRoomEnabled", false),
             webrtcPlaybackEnabled = f.optBoolean("webrtcPlaybackEnabled", true),
+            lotteryEnabled = f.optBoolean("lotteryEnabled", true),
+            registrationEnabled = f.optBoolean("registrationEnabled", true),
+            emailVerifyRequired = f.optBoolean("emailVerifyRequired", true),
+            inviteCodeEnabled = f.optBoolean("inviteCodeEnabled", false),
         )
     }
 
@@ -189,6 +218,70 @@ class ApiClient(private val prefs: AppPrefs) {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 add(VodTag(id = o.optString("id"), name = o.optString("name"), count = o.optInt("count", 0)))
+            }
+        }
+    }
+
+    suspend fun myEarnings(range: String = "today", date: String? = null, month: String? = null): EarningsSummary =
+        withContext(Dispatchers.IO) {
+            val q = StringBuilder("/room/my-earnings?range=").append(enc(range))
+            if (!date.isNullOrBlank()) q.append("&date=").append(enc(date))
+            if (!month.isNullOrBlank()) q.append("&month=").append(enc(month))
+            val d = request(q.toString(), "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+            val daily = mutableListOf<EarningsDaily>()
+            d.optJSONArray("daily")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    daily += EarningsDaily(
+                        date = o.optString("date"),
+                        coins = o.optInt("coins"),
+                        sessionCount = o.optInt("sessionCount"),
+                        giftCount = o.optInt("giftCount"),
+                    )
+                }
+            }
+            val sessions = mutableListOf<EarningsSession>()
+            d.optJSONArray("sessions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    sessions += EarningsSession(
+                        id = o.optString("id"),
+                        roomId = o.optString("roomId"),
+                        title = o.optString("title").ifBlank { null },
+                        startedAt = o.optLong("startedAt"),
+                        endedAt = o.optLong("endedAt").takeIf { it > 0 },
+                        durationSeconds = o.optInt("durationSeconds"),
+                        coins = o.optInt("coins"),
+                        giftCount = o.optInt("giftCount"),
+                        status = o.optString("status"),
+                    )
+                }
+            }
+            EarningsSummary(
+                label = d.optString("label"),
+                totalCoins = d.optInt("totalCoins"),
+                sessionCount = d.optInt("sessionCount"),
+                giftCount = d.optInt("giftCount"),
+                avgCoins = d.optInt("avgCoins"),
+                daily = daily,
+                sessions = sessions,
+            )
+        }
+
+    suspend fun vodHot(): List<VodCard> = withContext(Dispatchers.IO) {
+        val arr = request("/vod/hot", "GET", null, auth = true).optJSONArray("data") ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    VodCard(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        cover = o.optString("cover").ifBlank { null },
+                        category = o.optString("category"),
+                        playCount = o.optInt("playCount", 0),
+                    ),
+                )
             }
         }
     }
@@ -272,6 +365,27 @@ class ApiClient(private val prefs: AppPrefs) {
         val me = me() ?: data.optJSONObject("user")?.toUser() ?: User()
         prefs.userJson = me.toJson().toString()
         AuthResult(me, token)
+    }
+
+    /** 我的开播申请（含最近一条历史，便于展示拒绝原因）；没有申请返回 null。 */
+    suspend fun broadcastMy(): BroadcastApplication? = withContext(Dispatchers.IO) {
+        val data = request("/broadcast/my", "GET", null, auth = true).optJSONObject("data")
+            ?: return@withContext null
+        BroadcastApplication(
+            id = data.optString("id"),
+            status = data.optString("status"),
+            note = data.optString("note"),
+            rejectReason = data.optString("rejectReason"),
+            createdAt = data.optLong("createdAt", 0L),
+            reviewedAt = data.optLong("reviewedAt", 0L),
+        )
+    }
+
+    /** 提交开播申请；一人同时只允许一条 pending（重复申请由服务端报 409）。 */
+    suspend fun broadcastApply(note: String? = null) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+        if (!note.isNullOrBlank()) body.put("note", note.trim().take(255))
+        request("/broadcast/apply", "POST", body, auth = true)
     }
 
     suspend fun setPaidRoom(roomId: String, enabled: Boolean, pricePerMinCoins: Int): JSONObject =
@@ -368,14 +482,282 @@ class ApiClient(private val prefs: AppPrefs) {
         }
     }
 
-    suspend fun claimPayment(orderId: String, payerNote: String) = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("orderId", orderId)
-        if (payerNote.isNotBlank()) body.put("payerNote", payerNote)
-        request("/payment/claim", "POST", body, auth = true)
+    suspend fun claimPayment(orderId: String, payerNote: String, screenshotUrl: String? = null) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("orderId", orderId)
+            if (payerNote.isNotBlank()) body.put("payerNote", payerNote)
+            if (!screenshotUrl.isNullOrBlank()) body.put("screenshotUrl", screenshotUrl)
+            request("/payment/claim", "POST", body, auth = true)
+        }
+
+    /** 上传付款截图（multipart field=file）；返回服务端地址。 */
+    suspend fun uploadClaimShot(bytes: ByteArray, mime: String): String = withContext(Dispatchers.IO) {
+        val part = okhttp3.MultipartBody.Part.createFormData(
+            "file",
+            "claim.jpg",
+            bytes.toRequestBody(mime.toMediaType()),
+        )
+        val form = okhttp3.MultipartBody.Builder()
+            .setType(okhttp3.MultipartBody.FORM)
+            .addPart(part)
+            .build()
+        val req = Request.Builder()
+            .url(serverUrl.trimEnd('/') + "/api/payment/claim-shot")
+            .header("Accept", "application/json")
+            .apply { prefs.token?.let { header("Authorization", "Bearer $it") } }
+            .post(form)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            val root = runCatching { JSONObject(text) }.getOrNull()
+            if (!resp.isSuccessful || (root?.optInt("code", 0) != 0)) {
+                throw ApiException(root?.optInt("code", resp.code) ?: resp.code, root?.optString("message", "上传失败") ?: "上传失败")
+            }
+            root?.optJSONObject("data")?.optString("url").orEmpty()
+        }
     }
 
-    suspend fun syncPayment(orderId: String): JSONObject = withContext(Dispatchers.IO) {
-        request("/payment/order-sync", "POST", JSONObject().put("orderId", orderId), auth = true)
+    suspend fun momentsComments(postId: String): JSONArray = withContext(Dispatchers.IO) {
+        request("/moments/posts/${enc(postId)}/comments", "GET", null, auth = true)
+            .optJSONObject("data")?.optJSONArray("items") ?: JSONArray()
+    }
+
+    suspend fun addMomentComment(postId: String, content: String): JSONObject = withContext(Dispatchers.IO) {
+        request("/moments/posts/${enc(postId)}/comments", "POST", JSONObject().put("content", content), auth = true)
+            .optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun deleteMomentPost(id: String) = withContext(Dispatchers.IO) {
+        request("/moments/posts/${enc(id)}", "DELETE", null, auth = true)
+    }
+
+    suspend fun deleteMomentComment(id: String) = withContext(Dispatchers.IO) {
+        request("/moments/comments/${enc(id)}", "DELETE", null, auth = true)
+    }
+
+    suspend fun reportMomentPost(id: String, reason: String) = withContext(Dispatchers.IO) {
+        request("/moments/posts/${enc(id)}/report", "POST", JSONObject().put("reason", reason), auth = true)
+    }
+
+    suspend fun reportMomentComment(id: String, reason: String) = withContext(Dispatchers.IO) {
+        request("/moments/comments/${enc(id)}/report", "POST", JSONObject().put("reason", reason), auth = true)
+    }
+
+    suspend fun uploadMomentImage(bytes: ByteArray, mime: String): String = withContext(Dispatchers.IO) {
+        val part = okhttp3.MultipartBody.Part.createFormData(
+            "file",
+            "moment.jpg",
+            bytes.toRequestBody(mime.toMediaType()),
+        )
+        val form = okhttp3.MultipartBody.Builder()
+            .setType(okhttp3.MultipartBody.FORM)
+            .addPart(part)
+            .build()
+        val req = Request.Builder()
+            .url(serverUrl.trimEnd('/') + "/api/moments/images")
+            .header("Accept", "application/json")
+            .apply { prefs.token?.let { header("Authorization", "Bearer $it") } }
+            .post(form)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            val root = runCatching { JSONObject(text) }.getOrNull()
+            if (!resp.isSuccessful || (root?.optInt("code", 0) != 0)) {
+                throw ApiException(root?.optInt("code", resp.code) ?: resp.code, root?.optString("message", "上传失败") ?: "上传失败")
+            }
+            root?.optJSONObject("data")?.optString("url").orEmpty()
+        }
+    }
+
+    suspend fun moderationMute(roomId: String, userId: String?, guestId: String?, durationSec: Int) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("roomId", roomId).put("durationSec", durationSec)
+            if (!userId.isNullOrBlank()) body.put("userId", userId)
+            if (!guestId.isNullOrBlank()) body.put("guestId", guestId)
+            request("/room-user-mute", "POST", body, auth = true)
+        }
+
+    suspend fun moderationKick(roomId: String, userId: String?, guestId: String?) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("roomId", roomId)
+        if (!userId.isNullOrBlank()) body.put("userId", userId)
+        if (!guestId.isNullOrBlank()) body.put("guestId", guestId)
+        request("/room-user-kick", "POST", body, auth = true)
+    }
+
+    suspend fun moderationBlacklist(roomId: String, userId: String?, guestId: String?) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("roomId", roomId)
+        if (!userId.isNullOrBlank()) body.put("userId", userId)
+        if (!guestId.isNullOrBlank()) body.put("guestId", guestId)
+        request("/room-user-blacklist", "POST", body, auth = true)
+    }
+
+    suspend fun createLotteryStatus(roomId: String): JSONObject? = withContext(Dispatchers.IO) {
+        request("/lottery/status?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data")
+    }
+
+    suspend fun pvList(roomId: String): PvCallView = withContext(Dispatchers.IO) {
+        val d = request("/pv/list?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+        val pkgs = mutableListOf<PvPackage>()
+        d.optJSONArray("packages")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                pkgs += PvPackage(minutes = o.optInt("minutes"), coins = o.optInt("coins"))
+            }
+        }
+        val ownerView = d.optJSONObject("ownerView")
+        val ownerActive = ownerView?.optJSONObject("active")?.let { o ->
+            PvOwnerActive(
+                id = o.optString("id"),
+                userName = o.optString("userName"),
+                minutes = o.optInt("minutes"),
+                expiresAt = o.optLong("expiresAt"),
+                sid = o.optString("sid"),
+                whepUrl = o.optString("whepUrl").ifBlank { null },
+                playbackUrl = o.optString("playbackUrl").ifBlank { null },
+                ownerWhipUrl = o.optString("ownerWhipUrl").ifBlank { null },
+                ownerPlaybackUrl = o.optString("ownerPlaybackUrl").ifBlank { null },
+            )
+        }
+        val pending = mutableListOf<PvPending>()
+        ownerView?.optJSONArray("pending")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                pending += PvPending(
+                    id = o.optString("id"),
+                    userName = o.optString("userName"),
+                    minutes = o.optInt("minutes"),
+                )
+            }
+        }
+        val myCall = d.optJSONObject("myCall")?.let { o ->
+            PvCall(
+                callId = o.optString("callId"),
+                status = o.optString("status"),
+                minutes = o.optInt("minutes"),
+                expiresAt = o.optLong("expiresAt"),
+                whipUrl = o.optString("whipUrl").ifBlank { null },
+                playbackUrl = o.optString("playbackUrl").ifBlank { null },
+                sid = o.optString("sid").ifBlank { null },
+                peerWhepUrl = o.optString("peerWhepUrl").ifBlank { null },
+                peerPlaybackUrl = o.optString("peerPlaybackUrl").ifBlank { null },
+                userName = o.optString("userName"),
+            )
+        }
+        val busy = d.optJSONObject("busy")?.let { o ->
+            PvBusy(
+                inCall = o.optBoolean("inCall"),
+                expiresAt = o.optLong("expiresAt"),
+                minutes = o.optInt("minutes"),
+                startedAt = o.optLong("startedAt"),
+            )
+        }
+        PvCallView(
+            pvEnabled = d.optBoolean("pvEnabled"),
+            pvAvailable = d.optBoolean("pvAvailable"),
+            packages = pkgs,
+            isOwner = d.optBoolean("isOwner"),
+            myCall = myCall,
+            ownerActive = ownerActive,
+            ownerPending = pending,
+            pendingCount = d.optInt("pendingCount"),
+            busy = busy,
+        )
+    }
+
+    suspend fun pvApply(roomId: String, packageIndex: Int) = withContext(Dispatchers.IO) {
+        request(
+            "/pv/apply",
+            "POST",
+            JSONObject().put("roomId", roomId).put("packageIndex", packageIndex),
+            auth = true,
+        )
+    }
+
+    suspend fun pvApprove(callId: String) = withContext(Dispatchers.IO) {
+        request("/pv/approve", "POST", JSONObject().put("callId", callId), auth = true)
+    }
+
+    suspend fun pvReject(callId: String) = withContext(Dispatchers.IO) {
+        request("/pv/reject", "POST", JSONObject().put("callId", callId), auth = true)
+    }
+
+    suspend fun pvEnd(callId: String) = withContext(Dispatchers.IO) {
+        request("/pv/end", "POST", JSONObject().put("callId", callId), auth = true)
+    }
+
+    suspend fun pvActiveStream(roomId: String): JSONObject? = withContext(Dispatchers.IO) {
+        request("/pv/active-stream?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data")
+    }
+
+    suspend fun micList(roomId: String): MicInfo = withContext(Dispatchers.IO) {
+        val d = request("/mic/list?roomId=${enc(roomId)}", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+        fun seats(key: String): List<MicSeat> {
+            val out = mutableListOf<MicSeat>()
+            d.optJSONArray(key)?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out += MicSeat(
+                        id = o.optString("id"),
+                        roomId = o.optString("roomId"),
+                        userId = o.optString("userId"),
+                        userName = o.optString("userName"),
+                        seatNo = o.optInt("seatNo"),
+                        priceCoins = o.optInt("priceCoins"),
+                        status = o.optString("status"),
+                        playbackUrl = o.optString("playbackUrl").ifBlank { null },
+                        whepUrl = o.optString("whepUrl").ifBlank { null },
+                    )
+                }
+            }
+            return out
+        }
+        val mine = d.optJSONObject("myApplication")?.let { o ->
+            MicSeat(
+                id = o.optString("id"),
+                roomId = o.optString("roomId"),
+                userId = o.optString("userId"),
+                userName = o.optString("userName"),
+                seatNo = o.optInt("seatNo"),
+                priceCoins = o.optInt("priceCoins"),
+                status = o.optString("status"),
+                playbackUrl = o.optString("playbackUrl").ifBlank { null },
+                whepUrl = o.optString("whepUrl").ifBlank { null },
+            )
+        }
+        MicInfo(
+            enabled = d.optBoolean("enabled"),
+            priceCoins = d.optInt("priceCoins"),
+            maxSeats = d.optInt("maxSeats"),
+            activeSeats = seats("activeSeats"),
+            pending = seats("pending"),
+            pendingCount = d.optInt("pendingCount"),
+            myApplication = mine,
+            isOwner = d.optBoolean("isOwner"),
+        )
+    }
+
+    suspend fun micApply(roomId: String) = withContext(Dispatchers.IO) {
+        request("/mic/apply", "POST", JSONObject().put("roomId", roomId), auth = true)
+    }
+
+    suspend fun micEnd(applicationId: String) = withContext(Dispatchers.IO) {
+        request("/mic/end", "POST", JSONObject().put("applicationId", applicationId), auth = true)
+    }
+
+    suspend fun micApprove(applicationId: String, approve: Boolean) = withContext(Dispatchers.IO) {
+        request(
+            if (approve) "/mic/approve" else "/mic/reject",
+            "POST",
+            JSONObject().put("applicationId", applicationId),
+            auth = true,
+        )
+    }
+
+    suspend fun micPublish(): JSONObject = withContext(Dispatchers.IO) {
+        request("/mic/publish", "GET", null, auth = true).optJSONObject("data") ?: JSONObject()
+    }
+
+    suspend fun syncPayment(orderId: String): JSONObject = withContext(Dispatchers.IO) {        request("/payment/order-sync", "POST", JSONObject().put("orderId", orderId), auth = true)
             .optJSONObject("data") ?: JSONObject()
     }
 
@@ -389,10 +771,16 @@ class ApiClient(private val prefs: AppPrefs) {
             .optJSONObject("data") ?: JSONObject()
     }
 
-    suspend fun createMomentPost(title: String, content: String): JSONObject = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("title", title).put("content", content)
-        request("/moments/posts", "POST", body, auth = true).optJSONObject("data") ?: JSONObject()
-    }
+    suspend fun createMomentPost(title: String, content: String, images: List<String> = emptyList()): JSONObject =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("title", title).put("content", content)
+            if (images.isNotEmpty()) {
+                val arr = JSONArray()
+                images.forEach { arr.put(it) }
+                body.put("images", arr)
+            }
+            request("/moments/posts", "POST", body, auth = true).optJSONObject("data") ?: JSONObject()
+        }
 
     suspend fun toggleMomentLike(postId: String): JSONObject = withContext(Dispatchers.IO) {
         request("/moments/posts/${enc(postId)}/like", "POST", JSONObject(), auth = true)
@@ -482,6 +870,7 @@ class ApiClient(private val prefs: AppPrefs) {
                 id = o.optString("id"),
                 name = o.optString("name"),
                 price = o.optInt("price", 0),
+                icon = o.optString("icon"),
             )
         }
     }
@@ -493,8 +882,11 @@ class ApiClient(private val prefs: AppPrefs) {
         GiftEvent(
             id = d.optString("id"),
             fromName = d.optString("fromName"),
+            fromUserId = d.optString("fromUserId"),
             giftId = d.optString("giftId", giftId),
             giftName = d.optString("giftName"),
+            giftIcon = d.optString("giftIcon"),
+            price = d.optInt("price", 0),
             count = d.optInt("count", count),
             ts = d.optLong("ts", System.currentTimeMillis()),
         )
@@ -673,33 +1065,54 @@ class ApiClient(private val prefs: AppPrefs) {
         auth: Boolean,
         allow402: Boolean = false,
     ): JSONObject {
-        val builder = Request.Builder().url(serverUrl.trimEnd('/') + "/api" + path)
-        builder.header("Accept", "application/json")
-        if (auth) {
-            prefs.token?.let { builder.header("Authorization", "Bearer $it") }
-        }
-        val requestBody = body?.toString()?.toRequestBody(jsonMedia)
-        when (method) {
-            "GET" -> builder.get()
-            "POST" -> builder.post(requestBody ?: "{}".toRequestBody(jsonMedia))
-            "DELETE" -> builder.delete()
-            else -> builder.method(method, requestBody)
-        }
-        http.newCall(builder.build()).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            val root = try {
-                if (text.isBlank()) JSONObject() else JSONObject(text)
-            } catch (_: Exception) {
-                throw ApiException(resp.code, "服务暂时不可用，请稍后重试")
+        // 多地址容错：当前主地址网络层失败（连接失败 / 超时）时依次尝试备份地址。
+        // 仅 GET 与登录可安全重放；其它 POST 不自动重试，避免重复扣款/重复提交。
+        val candidates = buildList {
+            add(serverUrl.trimEnd('/'))
+            addAll(prefs.serverFallbacks.map { it.trimEnd('/') })
+        }.distinct().filter { it.isNotBlank() }
+        val retryable = method == "GET" || path == "/auth/login"
+        val tryList = if (retryable) candidates.take(3) else listOf(candidates.firstOrNull().orEmpty())
+        var lastErr: Exception? = null
+        for (base in tryList) {
+            val builder = Request.Builder().url(base + "/api" + path)
+            builder.header("Accept", "application/json")
+            if (auth) prefs.token?.let { builder.header("Authorization", "Bearer $it") }
+            val requestBody = body?.toString()?.toRequestBody(jsonMedia)
+            when (method) {
+                "GET" -> builder.get()
+                "POST" -> builder.post(requestBody ?: "{}".toRequestBody(jsonMedia))
+                "DELETE" -> builder.delete()
+                else -> builder.method(method, requestBody)
             }
-            if (!resp.isSuccessful && !(allow402 && resp.code == 402)) {
-                throw ApiException(
-                    root.optInt("code", resp.code).takeIf { it != 0 } ?: resp.code,
-                    root.optString("message", "服务暂时不可用，请稍后重试"),
-                )
+            try {
+                http.newCall(builder.build()).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    val root = try {
+                        if (text.isBlank()) JSONObject() else JSONObject(text)
+                    } catch (_: Exception) {
+                        throw ApiException(resp.code, "服务暂时不可用，请稍后重试")
+                    }
+                    if (!resp.isSuccessful && !(allow402 && resp.code == 402)) {
+                        throw ApiException(
+                            root.optInt("code", resp.code).takeIf { it != 0 } ?: resp.code,
+                            root.optString("message", "服务暂时不可用，请稍后重试"),
+                        )
+                    }
+                    // 成功：若当前不是主地址，把主地址切到这个可用地址
+                    if (base != candidates.firstOrNull()) {
+                        prefs.serverUrl = base
+                    }
+                    return root
+                }
+            } catch (e: ApiException) {
+                // HTTP 错误说明服务器是通的，不换地址
+                throw e
+            } catch (e: Exception) {
+                lastErr = e
             }
-            return root
         }
+        throw lastErr ?: ApiException(-1, "服务暂时不可用，请稍后重试")
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
@@ -717,6 +1130,11 @@ class ApiClient(private val prefs: AppPrefs) {
                 name = o.optString("name"),
                 content = o.optString("content"),
                 ts = o.optLong("ts"),
+                userId = o.optString("userId").ifBlank { null },
+                guestId = o.optString("guestId").ifBlank { null },
+                entry = o.optBoolean("entry", false),
+                effectTier = o.optInt("effectTier", 0),
+                levelBadge = o.optString("levelBadge"),
             )
         }
     }
@@ -737,6 +1155,7 @@ class ApiClient(private val prefs: AppPrefs) {
             levelBadge = optString("levelBadge"),
             banned = optBoolean("banned", false),
             muted = optBoolean("muted", false),
+            createdAt = optLong("createdAt", 0L),
         )
     }
 
@@ -763,6 +1182,18 @@ class ApiClient(private val prefs: AppPrefs) {
         banned = optBoolean("banned", false),
         watchDenied = optString("watchDenied").takeIf { it.isNotBlank() && it != "null" },
         createdAt = optLong("createdAt"),
+        canModerate = optBoolean("canModerate", false),
+        tags = optJSONArray("tags")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+        } ?: emptyList(),
+        hostBusy = optJSONObject("hostBusy")?.let { o ->
+            PvBusy(
+                inCall = o.optBoolean("inCall"),
+                expiresAt = o.optLong("expiresAt"),
+                minutes = o.optInt("minutes"),
+                startedAt = o.optLong("startedAt"),
+            )
+        },
     )
 
     private fun User.toJson(): JSONObject = JSONObject()
@@ -776,4 +1207,5 @@ class ApiClient(private val prefs: AppPrefs) {
         .put("levelBadge", levelBadge)
         .put("banned", banned)
         .put("muted", muted)
+        .put("createdAt", createdAt)
 }

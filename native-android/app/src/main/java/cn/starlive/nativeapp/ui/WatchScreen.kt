@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,8 +61,11 @@ import cn.starlive.nativeapp.data.ApiException
 import cn.starlive.nativeapp.data.Danmaku
 import cn.starlive.nativeapp.data.Gift
 import cn.starlive.nativeapp.data.GiftEvent
+import cn.starlive.nativeapp.data.MicInfo
+import cn.starlive.nativeapp.data.PvCallView
 import cn.starlive.nativeapp.data.Redpacket
 import cn.starlive.nativeapp.data.Room
+import cn.starlive.nativeapp.data.VipPackage
 import cn.starlive.nativeapp.data.RoomSocket
 import cn.starlive.nativeapp.data.WatchAuthorization
 import cn.starlive.nativeapp.rtc.RtcEnvironment
@@ -137,8 +142,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var gifts by remember { mutableStateOf<List<Gift>>(emptyList()) }
     var giftOpen by remember { mutableStateOf(false) }
     var sendingGift by remember { mutableStateOf(false) }
-    var giftBanner by remember { mutableStateOf<GiftEvent?>(null) }
-    var giftBannerSeq by remember { mutableIntStateOf(0) }
+    val giftFx = remember { GiftFxState() }
     var redpackets by remember { mutableStateOf<List<Redpacket>>(emptyList()) }
     var redpacketOpen by remember { mutableStateOf(false) }
     var redpacketSending by remember { mutableStateOf(false) }
@@ -149,6 +153,29 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
     var lotteryBusy by remember { mutableStateOf(false) }
     var lotteryResult by remember { mutableStateOf("") }
     var lotteryVersion by remember { mutableStateOf(0) }
+    var micOpen by remember { mutableStateOf(false) }
+    var micInfo by remember { mutableStateOf<MicInfo?>(null) }
+    var micBusy by remember { mutableStateOf(false) }
+    var micError by remember { mutableStateOf("") }
+    var micVersion by remember { mutableIntStateOf(0) }
+    var pvOpen by remember { mutableStateOf(false) }
+    var pvView by remember { mutableStateOf<PvCallView?>(null) }
+    var pvBusy by remember { mutableStateOf(false) }
+    var pvError by remember { mutableStateOf("") }
+    var pvVersion by remember { mutableIntStateOf(0) }
+    var pvCallVisible by remember { mutableStateOf(false) }
+    var pvAutoOpenedCallId by remember { mutableStateOf("") }
+    var paywallKind by remember { mutableStateOf<String?>(null) }
+    var payBusy by remember { mutableStateOf(false) }
+    var payMsg by remember { mutableStateOf("") }
+    var vipPackages by remember { mutableStateOf<List<VipPackage>>(emptyList()) }
+    var vipPriceCoins by remember { mutableStateOf(0) }
+    var vipDurationHours by remember { mutableStateOf(0) }
+    var heartbeatVersion by remember { mutableIntStateOf(0) }
+    var modTarget by remember { mutableStateOf<Danmaku?>(null) }
+    var modBusy by remember { mutableStateOf(false) }
+    var modMsg by remember { mutableStateOf("") }
+    var trackVersion by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -177,13 +204,13 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             ts = g.ts,
         )
         messages = (messages + line).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
-        giftBanner = g
-        giftBannerSeq += 1
+        giftFx.push(g)
     }
 
     fun applyAuthorization(auth: WatchAuthorization) {
         if (auth.denied) {
             blocked = true
+            paywallKind = auth.deniedReason ?: "trial_expired"
             trialDeadlineMs = null
             loading = false
             player.stop()
@@ -195,6 +222,8 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             }
             return
         }
+        blocked = false
+        paywallKind = null
         trialDeadlineMs = if (auth.mode == "trial" && auth.remainingSeconds != null) {
             System.currentTimeMillis() + auth.remainingSeconds * 1000L
         } else {
@@ -212,6 +241,20 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 }
             }
         }
+    }
+
+    fun reloadPlayback() {
+        playerRetries = 0
+        blocked = false
+        paywallKind = null
+        loading = true
+        if (hlsMode) {
+            hlsReloadSeq += 1
+        } else {
+            whepFailed = false
+            whepAttempt += 1
+        }
+        heartbeatVersion += 1
     }
 
     BackHandler { vm.goHome() }
@@ -314,6 +357,15 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                 }
             },
             onError = { message -> mainHandler.post { if (error.isBlank()) error = message } },
+            onEntry = { d ->
+                mainHandler.post {
+                    messages = (messages + d).distinctBy { it.id }.sortedBy { it.ts }.takeLast(40)
+                }
+            },
+            onMicUpdated = { mainHandler.post { micVersion++ } },
+            onPvUpdated = { mainHandler.post { pvVersion++ } },
+            onPvBusy = { _, _, _ -> mainHandler.post { pvVersion++ } },
+            onMute = { reason -> mainHandler.post { error = "🔇 $reason" } },
         )
         socket.connect()
         onDispose { socket.close() }
@@ -331,6 +383,18 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             hlsMode = whepUrl == null
             if (mediaUrl == null && whepUrl == null) error = "暂时无法播放"
             loading = false
+            runCatching {
+                val vip = vm.api.vipStatus()
+                vipPackages = vip.packages
+                vipPriceCoins = vip.priceCoins
+                vipDurationHours = vip.durationHours
+            }
+            // 进房即拦截（游客/试看用完）：直接弹付费墙，不等心跳
+            when (loaded.watchDenied) {
+                "insufficient_balance", "trial_expired" -> applyAuthorization(
+                    WatchAuthorization(denied = true, deniedReason = loaded.watchDenied),
+                )
+            }
 
             while (true) {
                 try {
@@ -352,6 +416,93 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             loading = false
             if (e is ApiException && e.code == 401) vm.logout()
             else error = vm.humanError(e)
+        }
+    }
+
+    // 连麦信息：进房拉一次 + 麦位变化时重拉
+    LaunchedEffect(roomId, micVersion) {
+        runCatching { vm.api.micList(roomId) }.onSuccess { micInfo = it }
+    }
+
+    // 私密通话视图：进房拉一次 + pv 事件/每 5 秒轮询
+    LaunchedEffect(roomId, pvVersion) {
+        runCatching { vm.api.pvList(roomId) }.onSuccess { pvView = it }
+    }
+    LaunchedEffect(roomId) {
+        while (true) {
+            delay(5000)
+            runCatching { vm.api.pvList(roomId) }.onSuccess { pvView = it }
+        }
+    }
+
+    // 通话接通后自动进入通话页（每通电话只自动打开一次，用户「缩小」后不会反复弹回）
+    val viewerActiveCallId = if (me?.id == room?.ownerId) {
+        pvView?.ownerActive?.id
+    } else {
+        pvView?.myCall?.takeIf { it.status == "active" }?.callId
+    }
+    LaunchedEffect(viewerActiveCallId) {
+        if (viewerActiveCallId == null) {
+            pvCallVisible = false
+            pvAutoOpenedCallId = ""
+        } else if (viewerActiveCallId != pvAutoOpenedCallId) {
+            pvAutoOpenedCallId = viewerActiveCallId
+            pvOpen = false
+            pvCallVisible = true
+        }
+    }
+
+    // 心跳重开（购买会员 / 充值后）：让主循环恢复
+    LaunchedEffect(heartbeatVersion) {
+        if (heartbeatVersion > 0 && !blocked) {
+            runCatching {
+                val auth = vm.api.watchHeartbeat(roomId, playSid)
+                applyAuthorization(auth)
+                if (auth.denied) return@runCatching
+                if (hlsMode) hlsReloadSeq += 1 else {
+                    whepFailed = false
+                    whepAttempt += 1
+                }
+            }
+        }
+    }
+
+    // 连麦申请被房主同意后：把自己的摄像头推到麦位，并在本地显示小窗预览
+    var micPublisher by remember { mutableStateOf<cn.starlive.nativeapp.rtc.NativePublisher?>(null) }
+    var micPreviewRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    val micActiveId = micInfo?.myApplication?.takeIf { it.status == "active" }?.id
+    DisposableEffect(micActiveId) {
+        if (micActiveId == null) {
+            micPublisher?.let { runCatching { it.stop() } }
+            micPublisher = null
+            micPreviewRenderer?.let { runCatching { it.release() } }
+            micPreviewRenderer = null
+        } else {
+            val renderer = SurfaceViewRenderer(context).apply {
+                init(RtcEnvironment.eglBase.eglBaseContext, null)
+                setEnableHardwareScaler(true)
+                setMirror(true)
+            }
+            micPreviewRenderer = renderer
+            val cfg = cn.starlive.nativeapp.beauty.BeautyState.load(vm.prefs).toConfig()
+            val pub = cn.starlive.nativeapp.rtc.NativePublisher(
+                context = context,
+                api = vm.api,
+                onConnection = {},
+                onError = { mainHandler.post { if (error.isBlank()) error = it } },
+            )
+            micPublisher = pub
+            scope.launch {
+                runCatching {
+                    val info = vm.api.micPublish()
+                    val whip = vm.api.normalizeMediaUrl(info.optString("whipUrl"))
+                    if (!whip.isNullOrBlank()) pub.startWithUrl(whip, renderer, cfg)
+                }.onFailure { error = it.message ?: "连麦推流失败" }
+            }
+        }
+        onDispose {
+            runCatching { micPublisher?.stop() }
+            runCatching { micPreviewRenderer?.release() }
         }
     }
 
@@ -450,14 +601,12 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
         }
     }
 
-    LaunchedEffect(giftBannerSeq) {
-        if (giftBanner != null) {
-            delay(2500)
-            giftBanner = null
-        }
-    }
-
-    Column(Modifier.fillMaxSize()) {
+    Column(
+        Modifier.fillMaxSize().graphicsLayer {
+            translationX = giftFx.shakeX
+            translationY = giftFx.shakeY
+        },
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -477,11 +626,29 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "👀 $viewerCount  ·  ${if (liveStatus == "active") "直播中" else liveStatus.ifBlank { "加载中" }}",
+                    text = "👀 $viewerCount  ·  ${if (liveStatus == "active") "直播中" else liveStatus.ifBlank { "加载中" }}" +
+                        if (room?.isPaid == true) "  ·  💰${room?.pricePerMinCoins}币/分钟" else "",
                     color = AppMuted,
                     fontSize = 11.sp,
                 )
             }
+        }
+
+        // 房间公告（旧版同一位置）
+        val announcement = room?.announcement.orEmpty()
+        if (announcement.isNotBlank()) {
+            Text(
+                text = "📢 $announcement",
+                color = Color(0xFFFBBF24),
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 2.dp)
+                    .background(Color(0x22FBBF24), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
         }
 
         Box(
@@ -512,17 +679,26 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             if (loading) {
                 CircularProgressIndicator(color = BrandRed)
             }
-            GiftBanner(
-                gift = giftBanner,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
-            )
+            // 连麦中的本地小窗（自己推流的预览）
+            micPreviewRenderer?.let { r ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .width(96.dp)
+                        .height(72.dp)
+                        .background(Color(0xFF0B0F17), RoundedCornerShape(8.dp)),
+                ) {
+                    AndroidView(factory = { r }, modifier = Modifier.fillMaxSize())
+                }
+            }
             trialDeadlineMs?.let { deadline ->
                 TrialBadge(
                     deadlineMs = deadline,
                     modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 10.dp),
                 )
             }
-            if (error.isNotBlank()) {
+            if (error.isNotBlank() && !blocked) {
                 Surface(
                     color = Color(0xAA000000),
                     shape = RoundedCornerShape(10.dp),
@@ -544,6 +720,48 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                         }
                     }
                 }
+            }
+            val pw = paywallKind
+            if (pw != null) {
+                PaywallOverlay(
+                    kind = pw,
+                    vipPackages = vipPackages,
+                    vipPriceCoins = vipPriceCoins,
+                    vipDurationHours = vipDurationHours,
+                    pricePerMinCoins = room?.pricePerMinCoins ?: 0,
+                    busy = payBusy,
+                    message = payMsg,
+                    onPurchase = { idx ->
+                        if (payBusy) return@PaywallOverlay
+                        payBusy = true
+                        payMsg = ""
+                        scope.launch {
+                            try {
+                                vm.api.purchaseVip(idx)
+                                payMsg = "会员已开通"
+                                val vip = runCatching { vm.api.vipStatus() }.getOrNull()
+                                if (vip != null) {
+                                    vipPackages = vip.packages
+                                    vipPriceCoins = vip.priceCoins
+                                    vipDurationHours = vip.durationHours
+                                }
+                                blocked = false
+                                paywallKind = null
+                                reloadPlayback()
+                            } catch (e: Exception) {
+                                payMsg = vm.humanError(e)
+                            } finally {
+                                payBusy = false
+                            }
+                        }
+                    },
+                    onRecharge = {
+                        paywallKind = null
+                        blocked = false
+                        vm.openRecharge()
+                    },
+                    onExit = { vm.goHome() },
+                )
             }
         }
 
@@ -581,6 +799,82 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             }
         }
 
+        // 私密通话缩小后：房间内保留一条「返回通话 / 挂断」状态条（旧版 RN 同款交互）
+        val myActiveCall = pvView?.myCall?.takeIf { it.status == "active" }
+        if (myActiveCall != null && !pvCallVisible && room?.roomType != "redirect") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .background(Color(0x22FBBF24), RoundedCornerShape(10.dp))
+                    .padding(start = 10.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "📞 私密通话中",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        pvOpen = false
+                        pvCallVisible = true
+                    },
+                ) { Text("返回通话", color = Color.White, fontSize = 12.sp) }
+                TextButton(
+                    onClick = {
+                        if (!pvBusy) {
+                            pvBusy = true
+                            scope.launch {
+                                try {
+                                    vm.api.pvEnd(myActiveCall.callId)
+                                    pvVersion++
+                                    pvCallVisible = false
+                                } catch (e: Exception) {
+                                    pvError = vm.humanError(e)
+                                } finally {
+                                    pvBusy = false
+                                }
+                            }
+                        }
+                    },
+                    enabled = !pvBusy,
+                ) { Text("挂断", color = Color(0xFFFF8A8A), fontSize = 12.sp) }
+            }
+        }
+
+        // 主播/观众功能入口：连麦、私密通话
+        if (room?.roomType != "redirect") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "互动",
+                    color = AppMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { micOpen = true }, enabled = !blocked) {
+                    val pending = micInfo?.pending?.size ?: 0
+                    Text(
+                        if (pending > 0) "🎙️ 连麦($pending)" else "🎙️ 连麦",
+                        color = if (blocked) AppMuted else BrandBlue,
+                        fontSize = 12.sp,
+                    )
+                }
+                TextButton(onClick = { pvOpen = true }, enabled = !blocked) {
+                    val pending = pvView?.ownerPending?.size ?: 0
+                    Text(
+                        if (pending > 0) "📞 通话($pending)" else "📞 私密通话",
+                        color = if (blocked) AppMuted else Color(0xFFFBBF24),
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -591,14 +885,52 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(messages, key = { it.id.ifBlank { "${it.ts}-${it.content.hashCode()}" } }) { msg ->
-                Row(Modifier.fillMaxWidth()) {
+                val canModerate = room?.canModerate == true || me?.id == room?.ownerId
+                if (msg.entry) {
+                    val tier = msg.effectTier
+                    val bg = when (tier) {
+                        1 -> Color(0x33C0C0C0)
+                        2, 3 -> Color(0x33F59E0B)
+                        else -> Color.Transparent
+                    }
+                    val badge = when (tier) {
+                        1 -> "🥈 "
+                        2 -> "✨ "
+                        3 -> "👑 "
+                        else -> ""
+                    }
                     Text(
-                        text = if (msg.name.isBlank()) "观众" else msg.name,
-                        color = BrandBlue,
+                        text = "$badge${msg.levelBadge} ${msg.name} 进入直播间",
+                        color = when (tier) { 2, 3 -> Color(0xFFFBBF24); 1 -> Color(0xFFE2E8F0); else -> AppMuted },
                         fontSize = 12.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(bg, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(text = msg.content, color = AppText, fontSize = 13.sp)
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { m ->
+                                if (canModerate && msg.userId != null) {
+                                    m.then(
+                                        Modifier.clickable {
+                                            modTarget = msg
+                                            modMsg = ""
+                                        },
+                                    )
+                                } else m
+                            },
+                    ) {
+                        Text(
+                            text = if (msg.name.isBlank()) "观众" else msg.name,
+                            color = BrandBlue,
+                            fontSize = 12.sp,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(text = msg.content, color = AppText, fontSize = 13.sp)
+                    }
                 }
             }
         }
@@ -664,6 +996,7 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     }
                 }
             },
+            serverUrl = vm.api.serverUrl,
         )
     }
 
@@ -773,6 +1106,241 @@ fun WatchScreen(vm: AppViewModel, roomId: String) {
                     }
                 }
             },
+        )
+    }
+    if (micOpen) {
+        val isOwner = room?.roomType != "redirect" && (me?.id == room?.ownerId)
+        MicPanel(
+            roomType = room?.roomType ?: "normal",
+            info = micInfo,
+            isOwner = isOwner,
+            busy = micBusy,
+            error = micError,
+            onDismiss = { if (!micBusy) micOpen = false },
+            onApply = {
+                if (!micBusy) {
+                    micBusy = true
+                    micError = ""
+                    scope.launch {
+                        try {
+                            vm.api.micApply(roomId)
+                            micVersion++
+                        } catch (e: Exception) {
+                            micError = vm.humanError(e)
+                        } finally {
+                            micBusy = false
+                        }
+                    }
+                }
+            },
+            onEnd = { appId ->
+                if (!micBusy) {
+                    micBusy = true
+                    micError = ""
+                    scope.launch {
+                        try {
+                            vm.api.micEnd(appId)
+                            micVersion++
+                        } catch (e: Exception) {
+                            micError = vm.humanError(e)
+                        } finally {
+                            micBusy = false
+                        }
+                    }
+                }
+            },
+            onApprove = { appId, ok ->
+                if (!micBusy) {
+                    micBusy = true
+                    micError = ""
+                    scope.launch {
+                        try {
+                            vm.api.micApprove(appId, ok)
+                            micVersion++
+                        } catch (e: Exception) {
+                            micError = vm.humanError(e)
+                        } finally {
+                            micBusy = false
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    if (pvOpen) {
+        val isOwner = room?.roomType != "redirect" && me?.id == room?.ownerId
+        PvPanel(
+            view = pvView,
+            isOwner = isOwner,
+            roomType = room?.roomType ?: "normal",
+            busy = pvBusy,
+            error = pvError,
+            onDismiss = { if (!pvBusy) pvOpen = false },
+            onApply = { idx ->
+                if (!pvBusy) {
+                    pvBusy = true
+                    pvError = ""
+                    scope.launch {
+                        try {
+                            vm.api.pvApply(roomId, idx)
+                            pvVersion++
+                        } catch (e: Exception) {
+                            pvError = vm.humanError(e)
+                        } finally {
+                            pvBusy = false
+                        }
+                    }
+                }
+            },
+            onApprove = { callId, ok ->
+                if (!pvBusy) {
+                    pvBusy = true
+                    pvError = ""
+                    scope.launch {
+                        try {
+                            if (ok) vm.api.pvApprove(callId) else vm.api.pvReject(callId)
+                            pvVersion++
+                        } catch (e: Exception) {
+                            pvError = vm.humanError(e)
+                        } finally {
+                            pvBusy = false
+                        }
+                    }
+                }
+            },
+            onEnd = { callId ->
+                if (!pvBusy) {
+                    pvBusy = true
+                    pvError = ""
+                    scope.launch {
+                        try {
+                            vm.api.pvEnd(callId)
+                            pvVersion++
+                        } catch (e: Exception) {
+                            pvError = vm.humanError(e)
+                        } finally {
+                            pvBusy = false
+                        }
+                    }
+                }
+            },
+            onOpenCall = {
+                pvOpen = false
+                pvCallVisible = true
+            },
+        )
+    }
+
+    // 私密通话全屏页（接通后可从面板/状态条进入）
+    // 礼物全屏特效（旧版 RN 六档迁移；在私密通话页下面，通话时不会挡住通话界面）
+    GiftFxOverlay(
+        state = giftFx,
+        serverUrl = vm.api.serverUrl,
+        bannerTopFraction = 0.45f,
+    )
+
+    if (pvView != null) {
+        val isOwner = me?.id == room?.ownerId
+        val active = if (isOwner) pvView?.ownerActive != null else pvView?.myCall?.status == "active"
+        if (active) {
+            // 缩小只是隐藏界面，推流/拉流继续（CallScreen 内部收成 1dp）
+            CallScreen(
+                vm = vm,
+                view = pvView!!,
+                isOwner = isOwner,
+                onHangup = {
+                    pvCallVisible = false
+                    pvVersion++
+                },
+                onMinimize = { pvCallVisible = false },
+                minimized = !pvCallVisible,
+            )
+        } else {
+            pvCallVisible = false
+        }
+    }
+
+    // 房管操作弹窗（点弹幕）
+    modTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { if (!modBusy) modTarget = null },
+            title = { Text("管理 ${target.name}") },
+            text = {
+                Column {
+                    Text("禁言后对方不能在本房间发弹幕（只影响这个直播间）", color = AppMuted, fontSize = 12.sp)
+                    Text("选择禁言时长：", color = AppText, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                    Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("10分钟" to 600, "1小时" to 3600, "本场" to -1, "永久" to 0).forEach { (label, sec) ->
+                            TextButton(
+                                onClick = {
+                                    if (!modBusy) {
+                                        modBusy = true
+                                        modMsg = ""
+                                        scope.launch {
+                                            try {
+                                                vm.api.moderationMute(roomId, target.userId, target.guestId, sec)
+                                                vm.showMessage("✅ 已禁言 ${target.name}（$label）")
+                                                modTarget = null
+                                            } catch (e: Exception) {
+                                                modMsg = vm.humanError(e)
+                                            } finally {
+                                                modBusy = false
+                                            }
+                                        }
+                                    }
+                                },
+                                enabled = !modBusy,
+                            ) { Text("🔇 $label", color = Color(0xFFFBBF24), fontSize = 11.sp) }
+                        }
+                    }
+                    if (modMsg.isNotBlank()) Text(modMsg, color = Color(0xFFFF8A8A), fontSize = 12.sp)
+                    Row(modifier = Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                if (!modBusy) {
+                                    modBusy = true
+                                    modMsg = ""
+                                    scope.launch {
+                                        try {
+                                            vm.api.moderationKick(roomId, target.userId, target.guestId)
+                                            vm.showMessage("已移出 ${target.name}")
+                                            modTarget = null
+                                        } catch (e: Exception) {
+                                            modMsg = vm.humanError(e)
+                                        } finally {
+                                            modBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !modBusy,
+                        ) { Text("移出直播间", color = Color(0xFFFF8A8A)) }
+                        TextButton(
+                            onClick = {
+                                if (!modBusy) {
+                                    modBusy = true
+                                    modMsg = ""
+                                    scope.launch {
+                                        try {
+                                            vm.api.moderationBlacklist(roomId, target.userId, target.guestId)
+                                            vm.showMessage("已拉黑 ${target.name}")
+                                            modTarget = null
+                                        } catch (e: Exception) {
+                                            modMsg = vm.humanError(e)
+                                        } finally {
+                                            modBusy = false
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !modBusy,
+                        ) { Text("拉黑", color = Color(0xFFFF6B6B)) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { modTarget = null }, enabled = !modBusy) { Text("关闭", color = AppMuted) } },
         )
     }
 }

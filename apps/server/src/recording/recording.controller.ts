@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from "@nestjs/common";
+import type { Response } from "express";
 import { AuthGuard, type AuthedRequest } from "../common/guards";
 import { RecordingService } from "./recording.service";
 
@@ -18,6 +19,28 @@ export class RecordingController {
   @UseGuards(AuthGuard)
   download(@Req() req: AuthedRequest, @Query("recordingId") recordingId: string) {
     return this.recording.download(recordingId, req.user!.sub);
+  }
+
+  /** 本地录像文件：浏览器用 <video> 播放（支持 Range）；权限与列表 / 下载一致 */
+  @Get("file/:recordingId")
+  @UseGuards(AuthGuard)
+  async file(
+    @Req() req: AuthedRequest,
+    @Param("recordingId") recordingId: string,
+    @Query("download") download: string | undefined,
+    @Res() res: Response,
+  ) {
+    const f = await this.recording.resolveFile(recordingId, req.user!.sub);
+    res.setHeader("Content-Type", f.mime);
+    res.setHeader(
+      "Content-Disposition",
+      `${download === "1" || download === "true" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+    );
+    // 私密通话录像禁止任何中间缓存 / 搜索引擎索引
+    res.setHeader("Cache-Control", "private, no-store");
+    res.sendFile(f.filePath, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ code: 404, message: "录播文件不存在" });
+    });
   }
 
   @Post("share-create")

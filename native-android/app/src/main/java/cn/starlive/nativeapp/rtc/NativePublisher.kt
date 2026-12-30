@@ -59,13 +59,24 @@ class NativePublisher(
     private var iceComplete: CompletableDeferred<Unit>? = null
     private var stopping = false
 
+    // 主播开播中接私密通话时的第二路推流：复用主推流的摄像头 / 麦克风轨道，推到 pvo_<callId>。
+    // 同一个摄像头不能重复打开，所以不能另起一个 NativePublisher。
+    private var secondaryPc: PeerConnection? = null
+    private var secondaryWhipLocation: String? = null
+
     val isRunning: Boolean get() = peerConnection != null
+    val isSecondaryRunning: Boolean get() = secondaryPc != null
 
     suspend fun start(room: Room, renderer: SurfaceViewRenderer, config: VideoEffectsConfig) {
+        val whipUrl = api.whipUrlFor(room) ?: throw ApiException(-1, "没有拿到推流地址")
+        startWithUrl(whipUrl, renderer, config)
+    }
+
+    /** 按指定 WHIP 地址推流（连麦麦位 / 私密通话复用同一套采集+美颜管线）。 */
+    suspend fun startWithUrl(whipUrl: String, renderer: SurfaceViewRenderer, config: VideoEffectsConfig) {
         if (peerConnection != null) return
         stopping = false
         RtcEnvironment.ensure(context)
-        val whipUrl = api.whipUrlFor(room) ?: throw ApiException(-1, "没有拿到推流地址")
         try {
             previewRenderer = renderer
             iceComplete = CompletableDeferred()
@@ -140,6 +151,62 @@ class NativePublisher(
         }
     }
 
+    /**
+     * 第二路 WHIP（主播私密通话 pvo 流）：复用已经采集好的视频 / 音频轨道，不再打开摄像头。
+     * 主推流关闭时会连同第二路一起清理；通话挂断时调用 stopSecondary()。
+     */
+    suspend fun startSecondaryWithUrl(whipUrl: String) {
+        if (secondaryPc != null) return
+        val v = videoTrack ?: throw IllegalStateException("主推流尚未启动")
+        val a = audioTrack ?: throw IllegalStateException("主推流尚未启动")
+        RtcEnvironment.ensure(context)
+        try {
+            val factory = RtcEnvironment.factory
+            val ice = CompletableDeferred<Unit>()
+            val pc = factory.createPeerConnection(
+                PeerConnection.RTCConfiguration(emptyList()).apply {
+                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                },
+                observer(ice, notifyConnection = false, errorMessage = "私密通话推流失败，请检查网络后重试"),
+            ) ?: throw IllegalStateException("创建 PeerConnection 失败")
+            secondaryPc = pc
+            pc.addTransceiver(
+                a,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY),
+            )
+            pc.addTransceiver(
+                v,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY),
+            )
+            preferH264(pc)
+            val offer = pc.createOfferAwait()
+            pc.setLocalDescriptionAwait(offer)
+            withTimeoutOrNull(2500) { ice.await() }
+            val localSdp = pc.localDescription?.description ?: throw IllegalStateException("没有本地 SDP")
+            val (answer, location) = api.sdpExchange(whipUrl, localSdp)
+            if (answer.isBlank()) throw IllegalStateException("流媒体没有返回 answer")
+            pc.setRemoteDescriptionAwait(SessionDescription(SessionDescription.Type.ANSWER, answer))
+            secondaryWhipLocation = location
+        } catch (e: Exception) {
+            cleanupSecondary()
+            throw e
+        }
+    }
+
+    /** 停止第二路推流（私密通话挂断后） */
+    fun stopSecondary() {
+        cleanupSecondary()
+    }
+
+    /** 本地预览挂接 / 摘除（同一视频轨道可以挂多个渲染器；主播通话页用自己小窗预览） */
+    fun attachRenderer(renderer: SurfaceViewRenderer) {
+        runCatching { videoTrack?.addSink(renderer) }
+    }
+
+    fun detachRenderer(renderer: SurfaceViewRenderer) {
+        runCatching { videoTrack?.removeSink(renderer) }
+    }
+
     fun updateBeautyConfig(config: VideoEffectsConfig) {
         beauty?.updateConfig(config)
     }
@@ -148,27 +215,41 @@ class NativePublisher(
         beautyProcessor?.mirror = mirror
     }
 
+    /** 麦克风开关（私密通话里用）：只影响本路推流的声音。 */
+    fun setAudioEnabled(enabled: Boolean) {
+        runCatching { audioTrack?.setEnabled(enabled) }
+    }
+
+    /** 摄像头开关：关闭后本路只推音频（画面停在最后一帧）。 */
+    fun setVideoEnabled(enabled: Boolean) {
+        runCatching { videoTrack?.setEnabled(enabled) }
+    }
+
     fun stop() {
         stopping = true
         cleanup()
     }
 
-    private fun observer(): PeerConnection.Observer = object : PeerConnection.Observer {
+    private fun observer(
+        ice: CompletableDeferred<Unit>? = iceComplete,
+        notifyConnection: Boolean = true,
+        errorMessage: String = "推流连接已断开，请检查网络后重试",
+    ): PeerConnection.Observer = object : PeerConnection.Observer {
         override fun onSignalingChange(state: PeerConnection.SignalingState) {}
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-            if (!stopping) onConnection(state.name.lowercase())
+            if (!stopping && notifyConnection) onConnection(state.name.lowercase())
         }
 
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-            onConnection(newState.name.lowercase())
+            if (notifyConnection) onConnection(newState.name.lowercase())
             if (newState == PeerConnection.PeerConnectionState.FAILED && !stopping) {
-                onError("推流连接已断开，请检查网络后重试")
+                onError(errorMessage)
             }
         }
 
         override fun onIceConnectionReceivingChange(receiving: Boolean) {}
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
-            if (state == PeerConnection.IceGatheringState.COMPLETE) iceComplete?.complete(Unit)
+            if (state == PeerConnection.IceGatheringState.COMPLETE) ice?.complete(Unit)
         }
 
         override fun onIceCandidate(candidate: IceCandidate) {}
@@ -206,8 +287,21 @@ class NativePublisher(
         }
     }
 
+    private fun cleanupSecondary() {
+        val pc = secondaryPc
+        secondaryPc = null
+        val location = secondaryWhipLocation
+        secondaryWhipLocation = null
+        runCatching { pc?.close() }
+        runCatching { pc?.dispose() }
+        if (location != null) {
+            CoroutineScope(Dispatchers.IO).launch { api.deleteSession(location) }
+        }
+    }
+
     private fun cleanup() {
         stopping = true
+        cleanupSecondary()
         val renderer = previewRenderer
         val track = videoTrack
         if (renderer != null && track != null) {

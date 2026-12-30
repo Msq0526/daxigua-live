@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { config } from "../config/config";
 
 /**
  * RecordingService 访问控制：
@@ -38,6 +42,7 @@ const REC = "rec_1";
 function adminOf(userId: string) {
   if (userId === "u_super") return { isSuperAdmin: true, permissions: ["*"] };
   if (userId === "u_rec_admin") return { isSuperAdmin: false, permissions: ["recordings.*"] };
+  if (userId === "u_pv_admin") return { isSuperAdmin: false, permissions: ["moderation.private_call"] };
   if (userId === "u_rooms_admin") return { isSuperAdmin: false, permissions: ["rooms.*"] };
   return { isSuperAdmin: false, permissions: [] };
 }
@@ -100,5 +105,76 @@ describe("RecordingService 录播访问控制", () => {
         : { id: REC, roomId: "room_1", downloadUrl: "https://files/rec_1.mp4" },
     );
     await expect(svc().shareInfo("t1")).resolves.toMatchObject({ downloadUrl: "https://files/rec_1.mp4", permanent: true });
+  });
+});
+
+describe("RecordingService 私密通话录像访问控制", () => {
+  const oldDir = config.recordingDir;
+  let tmpDir = "";
+  const PV_REC = {
+    id: "pvr_1",
+    kind: "pv_call",
+    roomId: "room_1",
+    userId: "u_caller",
+    ownerId: "u_owner",
+    fileName: "pv.mp4",
+    downloadUrl: "/api/recording/file/pvr_1",
+  };
+
+  beforeAll(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dxg-pv-rec-"));
+    fs.writeFileSync(path.join(tmpDir, "pv.mp4"), Buffer.from([0, 1, 2]));
+    config.recordingDir = tmpDir;
+  });
+
+  afterAll(() => {
+    config.recordingDir = oldDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    redisMock.hgetall.mockResolvedValue(PV_REC);
+  });
+
+  it("发起者本人可以取录像文件", async () => {
+    const r = await svc().resolveFile("pvr_1", "u_caller");
+    expect(r.mime).toBe("video/mp4");
+    expect(r.filePath).toBe(path.resolve(tmpDir, "pv.mp4"));
+  });
+
+  it("主播（房主）可以取录像文件", async () => {
+    await expect(svc().resolveFile("pvr_1", "u_owner")).resolves.toMatchObject({ mime: "video/mp4" });
+  });
+
+  it("持有 moderation.private_call 的管理员 / 超管可以取", async () => {
+    await expect(svc().resolveFile("pvr_1", "u_pv_admin")).resolves.toMatchObject({ mime: "video/mp4" });
+    await expect(svc().resolveFile("pvr_1", "u_super")).resolves.toMatchObject({ mime: "video/mp4" });
+  });
+
+  it("只有 recordings.* 权限的管理员、其他用户都按「录播不存在」处理", async () => {
+    await expect(svc().resolveFile("pvr_1", "u_rec_admin")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+      message: "录播不存在",
+    });
+    await expect(svc().resolveFile("pvr_1", "u_stranger")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+      message: "录播不存在",
+    });
+  });
+
+  it("file 字段不能跳出录播目录", async () => {
+    redisMock.hgetall.mockResolvedValueOnce({ ...PV_REC, fileName: "../outside.mp4" });
+    await expect(svc().resolveFile("pvr_1", "u_caller")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+      message: "录播不存在",
+    });
+  });
+
+  it("文件不存在 → 404", async () => {
+    redisMock.hgetall.mockResolvedValueOnce({ ...PV_REC, fileName: "gone.mp4" });
+    await expect(svc().resolveFile("pvr_1", "u_caller")).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+      message: "录播文件不存在",
+    });
   });
 });

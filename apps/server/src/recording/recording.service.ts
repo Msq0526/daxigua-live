@@ -1,11 +1,14 @@
 import { Injectable } from "@nestjs/common";
 import { randomBytes } from "crypto";
+import { existsSync } from "fs";
+import * as path from "path";
 import { ErrorCode, Keys, type RecordingAsset } from "@starlive/shared";
 import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { redis, redisPipeline } from "../common/redis";
 import { getRoom } from "../common/room-store";
 import { StreamService } from "../stream/stream.service";
+import { config } from "../config/config";
 
 const DEFAULT_SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
 
@@ -80,6 +83,55 @@ export class RecordingService {
       throw missing;
     }
     return { url: raw.downloadUrl ?? "" };
+  }
+
+  /**
+   * 取本地录像文件（供浏览器播放 / 下载）。
+   * - 普通录播：房主或有 recordings.* 权限的管理员（与 list/download 同一套权限）；
+   * - 私密通话录像：仅通话双方 + 有 moderation.private_call 权限的管理员（或超管）；
+   *   其他管理员 / 用户一律按「不存在」处理。
+   */
+  async resolveFile(
+    recordingId: string,
+    userId?: string,
+  ): Promise<{ filePath: string; mime: string; name: string }> {
+    if (!userId) throw new BizException(ErrorCode.UNAUTHORIZED, "请先登录", 401);
+    const raw = await redis().hgetall(Keys.recording(recordingId));
+    const missing = new BizException(ErrorCode.NOT_FOUND, "录播不存在");
+    if (!raw || !raw.id) throw missing;
+
+    if (raw.kind === "pv_call") {
+      const participant = raw.userId === userId || raw.ownerId === userId;
+      if (!participant) {
+        const { resolveAdmin } = await import("../common/admin");
+        const { matchPermission } = await import("../common/permissions");
+        const a = await resolveAdmin(userId).catch(() => null);
+        // 私密通话录像属于高敏感内容：只认专属权限 moderation.private_call / 超管；
+        // 只有 recordings.read 的普通录播管理员不自动获得这里的访问权。
+        const adminOk =
+          !!a && (a.isSuperAdmin || matchPermission("moderation.private_call", a.permissions));
+        if (!adminOk) throw missing;
+      }
+    } else {
+      try {
+        await this.assertCanView(raw.roomId, userId);
+      } catch {
+        throw missing;
+      }
+    }
+
+    const fileName = raw.fileName ?? "";
+    if (!fileName) throw missing;
+    const root = path.resolve(config.recordingDir);
+    const abs = path.resolve(root, fileName);
+    if (abs !== root && !abs.startsWith(root + path.sep)) throw missing;
+    if (!existsSync(abs)) throw new BizException(ErrorCode.NOT_FOUND, "录播文件不存在");
+    const mime = abs.endsWith(".mp4")
+      ? "video/mp4"
+      : abs.endsWith(".ts")
+        ? "video/mp2t"
+        : "application/octet-stream";
+    return { filePath: abs, mime, name: path.basename(abs) };
   }
 
   async createShare(recordingId: string, userId: string, permanent: boolean) {

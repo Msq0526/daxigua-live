@@ -1,15 +1,19 @@
-import { Controller, Get, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Post, Req, UseGuards } from "@nestjs/common";
 import { callMonitorSession, withPlayToken } from "../common/play-session";
 import { RequireAdminGuard, AdminPerm, AdminPermGuard, type AuthedRequest } from "../common/guards";
 import { buildPvWhepUrl, pvOwnerStreamKey, pvStreamKey } from "./pv-stream";
 import { PrivateCallService } from "./private-call.service";
+import { PvRecordingService } from "./pv-recording.service";
 
-/** 管理后台 1v1 私密通话监看（需 moderation.private_call 权限，超管恒可）：进行中的通话 + 双方信息 + 监看地址 */
+/** 管理后台 1v1 私密通话监看 + 通话录像回看（需 moderation.private_call 权限，超管恒可） */
 @Controller("admin/pv")
 @UseGuards(RequireAdminGuard, AdminPermGuard)
 @AdminPerm("moderation.private_call")
 export class PvAdminController {
-  constructor(private readonly svc: PrivateCallService) {}
+  constructor(
+    private readonly svc: PrivateCallService,
+    private readonly recordings: PvRecordingService,
+  ) {}
 
   @Get("active")
   async active(@Req() req: AuthedRequest) {
@@ -38,5 +42,17 @@ export class PvAdminController {
       });
     }
     return out;
+  }
+
+  /** 私密通话录像列表：按通话分组，每组含发起者 / 主播两路录像地址 */
+  @Get("recordings")
+  recordingList() {
+    return this.recordings.list();
+  }
+
+  /** 删除一条私密通话录像（文件 + 索引） */
+  @Post("recordings/delete")
+  recordingDelete(@Body() body: { recordingId: string }) {
+    return this.recordings.remove(body.recordingId);
   }
 }

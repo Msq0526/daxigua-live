@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,6 +45,7 @@ fun GiftPanel(
     sending: Boolean,
     onDismiss: () -> Unit,
     onSend: (Gift, Int) -> Unit,
+    serverUrl: String = "",
 ) {
     var selected by remember(gifts) { mutableStateOf(gifts.firstOrNull()) }
     var count by remember { mutableIntStateOf(1) }
@@ -84,7 +86,7 @@ fun GiftPanel(
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
-                                    Text(giftEmoji(gift.id), fontSize = 26.sp)
+                                    GiftGlyphView(gift = gift, serverUrl = serverUrl)
                                     Text(gift.name, color = AppText, fontSize = 12.sp, maxLines = 1)
                                     Text("${gift.price} $currencyName", color = AppMuted, fontSize = 10.sp)
                                 }
@@ -146,4 +148,44 @@ fun giftEmoji(id: String): String = when (id) {
     "g_arrow" -> "🏹"
     "g_carnival" -> "🎪"
     else -> "🎁"
+}
+
+/**
+ * 礼物图标：服务端配了 icon（图片 URL 或 emoji）就优先用，没有时回退到本地 emoji；
+ * 图片加载失败也回退 emoji（对齐旧版 giftIconUri / giftEmoji 的逻辑）。
+ */
+@Composable
+fun GiftGlyphView(gift: Gift, size: Int = 26, serverUrl: String = "") {
+    val icon = gift.icon.trim()
+    val isUrl = icon.startsWith("http://") || icon.startsWith("https://") || icon.startsWith("/") || icon.startsWith("data:image")
+    var failed by remember(icon) { mutableStateOf(false) }
+    var bmp by remember(icon) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    val url = when {
+        icon.startsWith("http") || icon.startsWith("data:") -> icon
+        icon.startsWith("/") && serverUrl.isNotBlank() -> serverUrl.trimEnd('/') + icon
+        else -> ""
+    }
+    androidx.compose.runtime.LaunchedEffect(url, isUrl) {
+        if (!isUrl || url.isBlank() || icon.startsWith("data:")) return@LaunchedEffect
+        bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 8000
+                conn.inputStream.use { android.graphics.BitmapFactory.decodeStream(it)?.asImageBitmap() }
+            }.getOrNull()
+        }
+        if (bmp == null) failed = true
+    }
+    val b = bmp
+    if (isUrl && !failed && b != null) {
+        androidx.compose.foundation.Image(
+            bitmap = b,
+            contentDescription = gift.name,
+            modifier = Modifier.width(size.dp).height(size.dp),
+            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+        )
+    } else {
+        Text(if (!isUrl && icon.isNotBlank() && icon.length <= 4) icon else giftEmoji(gift.id), fontSize = (size * 0.9).sp)
+    }
 }

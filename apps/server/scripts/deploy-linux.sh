@@ -250,6 +250,7 @@ ExecStart=${NODE_BIN} apps/worker/dist/main.js
 Restart=always
 RestartSec=10
 Environment=NODE_ENV=production
+Environment=RTSP_BASE_URL=rtsp://127.0.0.1:8554
 Environment=RTMP_BASE_URL=rtmp://127.0.0.1:1935
 [Install]
 WantedBy=multi-user.target

@@ -11,10 +11,20 @@ data class User(
     val levelBadge: String = "",
     val banned: Boolean = false,
     val muted: Boolean = false,
+    val createdAt: Long = 0L,
 ) {
     val canBroadcast: Boolean
         get() = !isSuperAdmin && permissions.contains("broadcast")
 }
+
+data class BroadcastApplication(
+    val id: String = "",
+    val status: String = "",
+    val note: String = "",
+    val rejectReason: String = "",
+    val createdAt: Long = 0L,
+    val reviewedAt: Long = 0L,
+)
 
 data class Room(
     val id: String,
@@ -39,6 +49,9 @@ data class Room(
     val banned: Boolean = false,
     val watchDenied: String? = null,
     val createdAt: Long = 0L,
+    val canModerate: Boolean = false,
+    val tags: List<String> = emptyList(),
+    val hostBusy: PvBusy? = null,
 ) {
     val isLive: Boolean get() = status == "active" || status == "connected"
 }
@@ -59,19 +72,147 @@ data class Danmaku(
     val name: String = "",
     val content: String = "",
     val ts: Long = 0L,
+    val userId: String? = null,
+    val guestId: String? = null,
+    val entry: Boolean = false,
+    val effectTier: Int = 0,
+    val levelBadge: String = "",
+)
+
+data class PvBusy(
+    val inCall: Boolean = false,
+    val expiresAt: Long = 0L,
+    val minutes: Int = 0,
+    val startedAt: Long = 0L,
+)
+
+data class MicSeat(
+    val id: String = "",
+    val roomId: String = "",
+    val userId: String = "",
+    val userName: String = "",
+    val seatNo: Int = 0,
+    val priceCoins: Int = 0,
+    val status: String = "",
+    val playbackUrl: String? = null,
+    val whepUrl: String? = null,
+)
+
+data class MicInfo(
+    val enabled: Boolean = false,
+    val priceCoins: Int = 0,
+    val maxSeats: Int = 0,
+    val activeSeats: List<MicSeat> = emptyList(),
+    val pending: List<MicSeat> = emptyList(),
+    val pendingCount: Int = 0,
+    val myApplication: MicSeat? = null,
+    val isOwner: Boolean = false,
+)
+
+data class PvPackage(
+    val minutes: Int = 0,
+    val coins: Int = 0,
+)
+
+data class PvCall(
+    val callId: String = "",
+    val status: String = "pending",
+    val minutes: Int = 0,
+    val expiresAt: Long = 0L,
+    val whipUrl: String? = null,
+    val playbackUrl: String? = null,
+    val sid: String? = null,
+    val peerWhepUrl: String? = null,
+    val peerPlaybackUrl: String? = null,
+    val userName: String = "",
+)
+
+data class PvOwnerActive(
+    val id: String = "",
+    val userName: String = "",
+    val minutes: Int = 0,
+    val expiresAt: Long = 0L,
+    val sid: String = "",
+    val whepUrl: String? = null,
+    val playbackUrl: String? = null,
+    val ownerWhipUrl: String? = null,
+    val ownerPlaybackUrl: String? = null,
+)
+
+data class PvPending(
+    val id: String = "",
+    val userName: String = "",
+    val minutes: Int = 0,
+)
+
+data class PvCallView(
+    val pvEnabled: Boolean = false,
+    val pvAvailable: Boolean = false,
+    val packages: List<PvPackage> = emptyList(),
+    val isOwner: Boolean = false,
+    val myCall: PvCall? = null,
+    val ownerActive: PvOwnerActive? = null,
+    val ownerPending: List<PvPending> = emptyList(),
+    val pendingCount: Int = 0,
+    val busy: PvBusy? = null,
+)
+
+data class EarningsSummary(
+    val label: String = "",
+    val totalCoins: Int = 0,
+    val sessionCount: Int = 0,
+    val giftCount: Int = 0,
+    val avgCoins: Int = 0,
+    val daily: List<EarningsDaily> = emptyList(),
+    val sessions: List<EarningsSession> = emptyList(),
+)
+
+data class EarningsDaily(
+    val date: String = "",
+    val coins: Int = 0,
+    val sessionCount: Int = 0,
+    val giftCount: Int = 0,
+)
+
+data class EarningsSession(
+    val id: String = "",
+    val roomId: String = "",
+    val title: String? = null,
+    val startedAt: Long = 0L,
+    val endedAt: Long? = null,
+    val durationSeconds: Int = 0,
+    val coins: Int = 0,
+    val giftCount: Int = 0,
+    val status: String = "",
+)
+
+data class ChatEntry(
+    val id: String = "",
+    val name: String = "",
+    val content: String = "",
+    val ts: Long = 0L,
+    val entry: Boolean = false,
+    val effectTier: Int = 0,
+    val levelBadge: String = "",
+    val userId: String? = null,
+    val guestId: String? = null,
 )
 
 data class Gift(
     val id: String = "",
     val name: String = "",
     val price: Int = 0,
+    val icon: String = "",
 )
 
 data class GiftEvent(
     val id: String = "",
     val fromName: String = "",
+    val fromUserId: String = "",
     val giftId: String = "",
     val giftName: String = "",
+    val giftIcon: String = "",
+    val price: Int = 0,
     val count: Int = 1,
     val ts: Long = 0L,
 )
@@ -147,6 +288,10 @@ data class SystemFeatures(
     val momentsEnabled: Boolean = false,
     val paidRoomEnabled: Boolean = false,
     val webrtcPlaybackEnabled: Boolean = true,
+    val lotteryEnabled: Boolean = false,
+    val registrationEnabled: Boolean = true,
+    val emailVerifyRequired: Boolean = true,
+    val inviteCodeEnabled: Boolean = false,
 )
 
 data class VodCard(

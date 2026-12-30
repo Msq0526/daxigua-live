@@ -20,6 +20,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // 从后台回来时检查一次（10 分钟节流）；启动后的首次检查由登录态恢复/登录流程触发。
         viewModel.checkForUpdate(silent = true)
+        // 回前台刷新一次权限：后台审批通过开播申请 / 收回权限后，回 App 就能看到最新状态。
+        viewModel.refreshUser()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

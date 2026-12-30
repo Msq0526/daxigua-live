@@ -2,6 +2,7 @@ package cn.starlive.nativeapp.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,12 +18,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Surface
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -32,30 +36,46 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.starlive.nativeapp.AppViewModel
-import kotlinx.coroutines.delay
-import org.json.JSONArray
-import org.json.JSONObject
+import cn.starlive.nativeapp.data.EarningsSummary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
+/**
+ * 直播收益复盘（对齐旧版 MeScreen 的收益页）：
+ * 时间范围（今天 / 昨天 / 本月 / 上月 / 最近 30 天）→ 汇总卡 → 场次明细。
+ * 数据来自 /room/my-earnings（按场次统计），不再只显示近 14 天礼物。
+ */
 @Composable
 fun EarningsScreen(vm: AppViewModel) {
-    val currencyName by vm.currencyName.collectAsStateWithLifecycle()
-    var data by remember { mutableStateOf<JSONObject?>(null) }
-    var error by remember { mutableStateOf("") }
+    val currencyName by vm.currencyName.collectAsState()
+    var range by remember { mutableStateOf("today") }
+    var data by remember { mutableStateOf<EarningsSummary?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf("") }
+    var reload by remember { mutableIntStateOf(0) }
 
     BackHandler { vm.openMe() }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(range, reload) {
+        loading = true
+        error = ""
         try {
-            data = vm.api.giftEarnings(14)
+            data = vm.api.myEarnings(range)
         } catch (e: Exception) {
             error = vm.humanError(e)
         } finally {
             loading = false
         }
     }
+
+    val ranges = listOf(
+        "today" to "今天",
+        "yesterday" to "昨天",
+        "month" to "本月",
+        "lastMonth" to "上月",
+    )
 
     Column(
         modifier = Modifier
@@ -70,24 +90,45 @@ fun EarningsScreen(vm: AppViewModel) {
             TextButton(onClick = { vm.openMe() }) {
                 Text("‹ 返回", color = AppText)
             }
-            Text("主播收益", color = AppText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text("直播收益", color = AppText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { reload++ }) {
+                Text("刷新", color = BrandBlue, fontSize = 12.sp)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ranges.forEach { (key, label) ->
+                FilterChip(
+                    selected = range == key,
+                    onClick = { range = key },
+                    label = { Text(label, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = BrandRed,
+                        selectedLabelColor = Color.White,
+                    ),
+                )
+            }
         }
 
         if (loading) {
-            CircularProgressIndicator(
-                modifier = Modifier.padding(top = 40.dp).align(Alignment.CenterHorizontally),
-                color = BrandRed,
-                strokeWidth = 2.dp,
-            )
+            Box(Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = BrandRed, strokeWidth = 2.dp)
+            }
             return@Column
         }
         if (error.isNotBlank()) {
-            Text(error, color = Color(0xFFFF8A8A), fontSize = 13.sp, modifier = Modifier.padding(top = 30.dp))
+            Text(error, color = Color(0xFFFF8A8A), fontSize = 13.sp, modifier = Modifier.padding(top = 24.dp))
+            TextButton(onClick = { reload++ }) { Text("重试", color = BrandBlue) }
             return@Column
         }
-        val root = data ?: JSONObject()
-        val totalCoins = root.optInt("totalCoins", 0)
-        val totalCount = root.optInt("totalCount", 0)
+        val d = data
+        if (d == null) {
+            Text("暂无数据", color = AppMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 24.dp))
+            return@Column
+        }
 
         Card(
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -95,100 +136,83 @@ fun EarningsScreen(vm: AppViewModel) {
             colors = CardDefaults.cardColors(containerColor = AppSurface),
         ) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("近 14 天礼物收益", color = AppMuted, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("$totalCoins", color = Color(0xFFFBBF24), fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(5.dp))
-                    Text("$currencyName · 共 $totalCount 件礼物", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
-                }
+                Text("总收益（${currencyName}）", color = AppMuted, fontSize = 12.sp)
                 Text(
-                    text = "礼物收益会进入余额，可在余额中查看和提现。",
-                    color = AppMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 4.dp),
+                    "${d.totalCoins}",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 2.dp),
                 )
-            }
-        }
-
-        val trend = root.optJSONArray("trend") ?: JSONArray()
-        val recentTrend = mutableListOf<JSONObject>()
-        for (i in maxOf(0, trend.length() - 7) until trend.length()) {
-            trend.optJSONObject(i)?.let(recentTrend::add)
-        }
-        val maxTrend = recentTrend.maxOfOrNull { it.optInt("coins", 0) } ?: 0
-        Text("收益趋势", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
-        Surface(color = AppSurface, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp)) {
-                recentTrend.forEach { day ->
-                    val coins = day.optInt("coins", 0)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                        Text(day.optString("date"), color = AppMuted, fontSize = 10.sp, modifier = Modifier.width(46.dp))
-                        Box(
-                            modifier = Modifier.weight(1f).height(8.dp).background(AppBg, RoundedCornerShape(4.dp)),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (coins > 0 && maxTrend > 0) {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth((coins.toFloat() / maxTrend).coerceIn(0f, 1f))
-                                        .height(8.dp)
-                                        .background(BrandRed, RoundedCornerShape(4.dp)),
-                                )
-                            }
-                        }
-                        Text("$coins", color = AppText, fontSize = 10.sp, modifier = Modifier.width(36.dp).padding(start = 6.dp))
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Stat("场次", d.sessionCount.toString())
+                    Stat("礼物笔数", d.giftCount.toString())
+                    Stat("平均每场", d.avgCoins.toString())
                 }
             }
         }
 
-        val rooms = root.optJSONArray("rooms") ?: JSONArray()
-        if (rooms.length() > 0) {
-            Text("按直播间", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
-            rooms.let { arr ->
-                for (i in 0 until minOf(arr.length(), 10)) {
-                    val room = arr.optJSONObject(i) ?: continue
-                    Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(room.optString("title", room.optString("roomId")), color = AppText, fontSize = 13.sp)
-                            Text("${room.optInt("count", 0)} 件礼物", color = AppMuted, fontSize = 11.sp)
-                        }
-                        Text("${room.optInt("coins", 0)} 币", color = Color(0xFFFBBF24), fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        val gifters = root.optJSONArray("topGifters") ?: JSONArray()
-        if (gifters.length() > 0) {
-            Text("送礼榜", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
-            gifters.let { arr ->
-                for (i in 0 until minOf(arr.length(), 10)) {
-                    val g = arr.optJSONObject(i) ?: continue
-                    Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${i + 1}", color = BrandRed, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(26.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(g.optString("name", "用户"), color = AppText, fontSize = 13.sp)
-                            Text("${g.optInt("count", 0)} 件礼物", color = AppMuted, fontSize = 11.sp)
-                        }
-                        Text("${g.optInt("coins", 0)} 币", color = Color(0xFFFBBF24), fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        val recent = root.optJSONArray("recent") ?: JSONArray()
-        Text("最近礼物", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 14.dp))
-        if (recent.length() == 0) {
-            Text("近 14 天还没有收到礼物", color = AppMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        Text("按天汇总", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
+        if (d.daily.isEmpty()) {
+            Text("这段时间还没有收益记录", color = AppMuted, fontSize = 12.sp)
         } else {
-            for (i in maxOf(0, recent.length() - 10) until recent.length()) {
-                val r = recent.optJSONObject(i) ?: continue
-                Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("${r.optString("fromName", "观众")} 送出 ${r.optString("giftName")} ×${r.optInt("count", 1)}", color = AppText, fontSize = 12.sp)
-                        Text(formatEarnTime(r.optLong("ts", 0L)), color = AppMuted, fontSize = 10.sp)
+            val max = d.daily.maxOfOrNull { it.coins } ?: 0
+            d.daily.forEach { day ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(day.date, color = AppMuted, fontSize = 11.sp, modifier = Modifier.width(88.dp))
+                    Box(
+                        modifier = Modifier.weight(1f).height(10.dp)
+                            .background(Color(0xFF141A24), RoundedCornerShape(5.dp)),
+                    ) {
+                        if (day.coins > 0 && max > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth((day.coins.toFloat() / max).coerceIn(0f, 1f))
+                                    .height(10.dp)
+                                    .background(BrandRed, RoundedCornerShape(5.dp)),
+                            )
+                        }
                     }
-                    Text("${r.optInt("total", 0)} 币", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                    Text("${day.coins}", color = Color(0xFFFBBF24), fontSize = 11.sp, modifier = Modifier.width(60.dp).padding(start = 8.dp))
+                }
+            }
+        }
+
+        Text("场次明细", color = AppText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
+        if (d.sessions.isEmpty()) {
+            Text("这段时间还没有场次", color = AppMuted, fontSize = 12.sp)
+        } else {
+            d.sessions.forEach { s ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = AppSurface),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                s.title?.ifBlank { "未命名直播间" } ?: "未命名直播间",
+                                color = AppText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("${s.coins} $currencyName", color = Color(0xFFFBBF24), fontSize = 12.sp)
+                        }
+                        Text(
+                            text = "${formatEarnTime(s.startedAt)} · ${formatDuration(s.durationSeconds)} · ${s.giftCount} 件礼物" +
+                                if (s.status == "live") " · 直播中" else "",
+                            color = AppMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
                 }
             }
         }
@@ -196,7 +220,22 @@ fun EarningsScreen(vm: AppViewModel) {
     }
 }
 
+@Composable
+private fun Stat(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, color = AppText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        Text(label, color = AppMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
 private fun formatEarnTime(ms: Long): String {
-    if (ms <= 0L) return ""
-    return java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
+    if (ms <= 0L) return "--"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+}
+
+private fun formatDuration(sec: Int): String {
+    val s = sec.coerceAtLeast(0)
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    return if (h > 0) "${h}小时${m}分" else "${m}分钟"
 }

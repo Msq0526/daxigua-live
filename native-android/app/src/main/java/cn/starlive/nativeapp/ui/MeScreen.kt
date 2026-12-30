@@ -70,6 +70,7 @@ fun MeScreen(vm: AppViewModel) {
     var confirmPassword by remember { mutableStateOf("") }
     var savingProfile by remember { mutableStateOf(false) }
     var savingPassword by remember { mutableStateOf(false) }
+    var permOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     BackHandler { vm.goHome() }
@@ -173,6 +174,14 @@ fun MeScreen(vm: AppViewModel) {
                 TextButton(onClick = { vm.openEarnings() }) {
                     Text("主播收益", color = Color(0xFFFBBF24), fontSize = 12.sp)
                 }
+            }
+            if (user?.canBroadcast != true && user?.isSuperAdmin != true) {
+                TextButton(onClick = { permOpen = true }) {
+                    Text("申请开播", color = BrandBlue, fontSize = 12.sp)
+                }
+            }
+            TextButton(onClick = { vm.openProfile() }) {
+                Text("个人资料", color = BrandBlue, fontSize = 12.sp)
             }
             TextButton(onClick = {
                 nameText = user?.name.orEmpty()
@@ -436,6 +445,9 @@ fun MeScreen(vm: AppViewModel) {
                 }
             },
         )
+    }
+    if (permOpen) {
+        BroadcastPermPanel(vm, onClose = { permOpen = false })
     }
 }
 

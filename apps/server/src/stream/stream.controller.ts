@@ -250,5 +250,14 @@ async function onRoomPublish(path: string): Promise<void> {
   if (!room.recordEnabled) return;
   const raw = await redis().hgetall(Keys.systemFeatures);
   if ((raw.recordingEnabled ?? "false") !== "true") return;
-  await redis().lpush(Keys.queueRecording, JSON.stringify({ type: "recording", roomId, streamKey: path }));
+  await redis().lpush(
+    Keys.queueRecording,
+    JSON.stringify({
+      type: "recording",
+      roomId,
+      streamKey: path,
+      title: room.title ?? roomId,
+      ownerId: room.ownerId,
+    }),
+  );
 }
