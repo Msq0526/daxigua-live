@@ -73,7 +73,6 @@ fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
 
     var tags by remember { mutableStateOf<List<VodTag>>(emptyList()) }
     var selectedTag by remember { mutableStateOf<String?>(null) }
-    var selectedCat by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<VodCard>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var listError by remember { mutableStateOf("") }
@@ -115,7 +114,6 @@ fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
         listError = ""
         try {
             items = vm.api.vodList(selectedTag)
-            if (selectedCat.isNotBlank() && items.none { it.category == selectedCat }) selectedCat = ""
         } catch (e: ApiException) {
             if (e.code == 401) {
                 vm.logout()
@@ -263,36 +261,22 @@ fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
                     }
                 }
             }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TagButton("全部", selectedTag == null) { selectedTag = null }
-                tags.forEach { t ->
-                    TagButton(t.name, selectedTag == t.id) { selectedTag = t.id }
-                }
-            }
-
-            // 分类筛选（旧版同款：基于当前列表的本地分类 chip，与标签是「且」的关系）
-            val cats = items.map { it.category }.filter { it.isNotBlank() }.distinct()
-            if (cats.isNotEmpty()) {
+            // 标签筛选（与首页一致）：只有一行，全部 + 服务端给的本页标签。
+            // 标签只来自 /vod/tags（下面有视频的标签），分类只是卡片上的展示字段，不再另起一行分类筛选。
+            if (tags.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TagButton("全部", selectedCat.isBlank()) { selectedCat = "" }
-                    cats.forEach { c ->
-                        TagButton(c, selectedCat == c) { selectedCat = c }
+                    TagButton("全部", selectedTag == null) { selectedTag = null }
+                    tags.forEach { t ->
+                        TagButton(t.name, selectedTag == t.id) { selectedTag = t.id }
                     }
                 }
             }
-            val shownItems = if (selectedCat.isBlank()) items else items.filter { it.category == selectedCat }
 
             if (loading) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -310,13 +294,17 @@ fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
                         Text("重试", color = BrandBlue)
                     }
                 }
-            } else if (shownItems.isEmpty()) {
+            } else if (items.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.height(110.dp))
-                    Text("这个标签下还没有视频", color = AppMuted, fontSize = 13.sp)
+                    Text(
+                        if (selectedTag != null) "这个标签下还没有视频" else "暂无影视内容，敬请期待",
+                        color = AppMuted,
+                        fontSize = 13.sp,
+                    )
                 }
             } else {
                 LazyColumn(
@@ -326,7 +314,7 @@ fun VodScreen(vm: AppViewModel, onGoMe: () -> Unit = { vm.openMe() }) {
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(shownItems, key = { it.id }) { item ->
+                    items(items, key = { it.id }) { item ->
                         VodCardRow(item = item, baseUrl = vm.api.serverUrl) { openVod(item) }
                     }
                 }
