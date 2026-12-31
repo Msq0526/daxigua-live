@@ -88,8 +88,18 @@ describe("邀请码增改查", () => {
     const rec = await createInviteCode({ code: "NEWCODE", remark: "说明", createdBy: "u_admin" });
     const [sql, params] = db.exec.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("INSERT INTO invite_codes");
+    // 普通账号：SQL 里带一账号一码的兜底
+    expect(sql).toContain("WHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE created_by = ?)");
     expect(params.slice(0, 3)).toEqual(["NEWCODE", "说明", "u_admin"]);
     expect(rec).toMatchObject({ code: "NEWCODE", remark: "说明", createdBy: "u_admin", disabled: false });
+  });
+
+  it("createInviteCode：超管豁免（unlimited）时不加一账号一码条件，直接插入", async () => {
+    await createInviteCode({ code: "SECOND", remark: "", createdBy: "u_super", unlimited: true });
+    const [sql, params] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("INSERT INTO invite_codes");
+    expect(sql).not.toContain("WHERE NOT EXISTS");
+    expect(params).toEqual(["SECOND", "", "u_super", expect.any(Number), expect.any(Number)]);
   });
 
   it("updateInviteCode：只改传进来的那一项；什么都没传不执行", async () => {

@@ -458,6 +458,9 @@ describe("AdminService 邀请码", () => {
       const s = String(sql);
       if (s.includes("FROM invite_codes WHERE code")) return codes.get(String(params[0])) ?? null;
       if (s.includes("invite_code IS NULL")) return { n: "7" };
+      if (s.includes("FROM users")) {
+        return params[0] === "u_super" ? { role_id: "super_admin", is_super_admin: 1, disabled: 0 } : null;
+      }
       return null;
     });
     db.q.mockImplementation(async (sql: string) => {
@@ -507,13 +510,25 @@ describe("AdminService 邀请码", () => {
     expect(audit.writeAdminAuditLog).not.toHaveBeenCalled();
   });
 
-  it("每个账号只能创建一个邀请码：已有自己创建的码时拒绝再建", async () => {
+  it("非超管账号只能创建一个邀请码：已有自己创建的码时拒绝再建", async () => {
     codes.set("PROMO2026", row("PROMO2026", { created_by: "u_admin" }));
     await expect(svc().createInviteCode({ code: "SECOND" }, "u_admin")).rejects.toMatchObject({
       code: ErrorCode.CONFLICT,
       message: "每个账号只能创建一个邀请码",
     });
     expect(db.exec).not.toHaveBeenCalled();
+  });
+
+  it("超管不受创建数量限制：已有自己创建的码时仍可再建", async () => {
+    codes.set("PROMO2026", row("PROMO2026", { created_by: "u_super" }));
+    const rec = await svc().createInviteCode({ code: "SECOND" }, "u_super");
+    expect(rec).toMatchObject({ code: "SECOND", createdBy: "u_super" });
+    const [sql] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).not.toContain("WHERE NOT EXISTS");
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith("invite_create", "u_super", {
+      code: "SECOND",
+      remark: "",
+    });
   });
 
   it("两个管理员同时建同一个码：数据库主键冲突也报「已存在」", async () => {

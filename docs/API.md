@@ -506,7 +506,7 @@
 | POST | `/api/admin/balance-adjust` | 管理员 | 手工调整余额（正负均可，写审计） |
 | GET | `/api/admin/invites/codes` | 管理员 | 邀请码列表，每个码带汇总：`users` 注册人数、`payers` 充值人数、`paidFen` 充值金额（分）、`paidCoins`、`spend`、`refund`、`income`、`balance`；另有 `uncoded` = 没填邀请码的账号数（权限 `users.read`） |
 | GET | `/api/admin/invites/users?code=PROMO2026` | 管理员 | 账号明细：某个邀请码注册的账号，每个带充值 / 消费 / 收入汇总；不传 `code` = 全部账号（权限 `users.read`） |
-| POST | `/api/admin/invite-create` | 管理员 | 新建邀请码（权限 `users.invite`）；统一存大写，重复返回 409 |
+| POST | `/api/admin/invite-create` | 管理员 | 新建邀请码（权限 `users.invite`）；统一存大写，重复返回 409；超级管理员不限数量，其他账号限 1 个 |
 | POST | `/api/admin/invite-update` | 管理员 | 改备注 / 停用或启用（权限 `users.invite`）；停用后不能再用来注册，已注册的照常统计 |
 
 ```jsonc

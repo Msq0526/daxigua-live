@@ -416,13 +416,14 @@ export class AdminService {
     if (await getInviteCode(code)) {
       throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
     }
-    // 单个账号只能有一个邀请码（与创建者永久绑定）
-    if ((await listInviteCodeRows()).some((c) => c.createdBy === adminId)) {
+    // 超管不受数量限制；其他账号只能有一个邀请码（与创建者永久绑定）
+    const unlimited = (await resolveAdmin(adminId)).isSuperAdmin;
+    if (!unlimited && (await listInviteCodeRows()).some((c) => c.createdBy === adminId)) {
       throw new BizException(ErrorCode.CONFLICT, "每个账号只能创建一个邀请码", 409);
     }
     let created: InviteCodeRecord;
     try {
-      created = await insertInviteCode({ code, remark, createdBy: adminId });
+      created = await insertInviteCode({ code, remark, createdBy: adminId, unlimited });
     } catch (e) {
       // 并发建同一个码 / 同一账号并发建两个码：数据库约束兜底
       if ((e as { code?: string }).code === "ER_DUP_ENTRY") {

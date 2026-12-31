@@ -69,16 +69,25 @@ export async function createInviteCode(input: {
   code: string;
   remark: string;
   createdBy: string;
+  /** 超管豁免「一个创建者只能有一个邀请码」，可建多个；普通账号仍限 1 个 */
+  unlimited?: boolean;
 }): Promise<InviteCodeRecord> {
   const now = Date.now();
-  // 单个账号只能有一个邀请码：用 INSERT ... SELECT ... WHERE NOT EXISTS 原子兜底，避免并发建出两个
-  const r = await exec(
-    `INSERT INTO invite_codes (code, remark, created_by, disabled, created_at, updated_at)
-     SELECT ?, ?, ?, 0, ?, ? FROM DUAL
-     WHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE created_by = ?)`,
-    [input.code, input.remark, input.createdBy, now, now, input.createdBy],
-  );
-  if (Number(r.affectedRows) === 0) {
+  // 普通账号只能有一个邀请码：用 INSERT ... SELECT ... WHERE NOT EXISTS 原子兜底，避免并发建出两个；
+  // 超管不限数量，直接插（码本身仍由主键兜重复）。
+  const r = input.unlimited
+    ? await exec(
+        `INSERT INTO invite_codes (code, remark, created_by, disabled, created_at, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+        [input.code, input.remark, input.createdBy, now, now],
+      )
+    : await exec(
+        `INSERT INTO invite_codes (code, remark, created_by, disabled, created_at, updated_at)
+         SELECT ?, ?, ?, 0, ?, ? FROM DUAL
+         WHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE created_by = ?)`,
+        [input.code, input.remark, input.createdBy, now, now, input.createdBy],
+      );
+  if (!input.unlimited && Number(r.affectedRows) === 0) {
     throw new Error("INVITE_CREATOR_HAS_CODE");
   }
   return {

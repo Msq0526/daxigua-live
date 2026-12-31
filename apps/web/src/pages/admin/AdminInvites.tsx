@@ -98,6 +98,7 @@ function CreateCodeModal({ onClose, onSaved }: { onClose: () => void; onSaved: (
       </button>
       <p className="small muted" style={{ margin: "10px 0 0" }}>
         邀请码只能停用、不能删除；注册时填了必须是存在且没停用的码，不填也能注册。
+        超级管理员可创建多个，其他账号只能创建 1 个。
       </p>
     </Modal>
   );
