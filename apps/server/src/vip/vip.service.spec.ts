@@ -829,6 +829,19 @@ describe("VipService.status", () => {
     expect(res.active).toBe(true);
     expect(res.expiresAt).toBe(exp);
   });
+
+  it("角色带会员权益：没有充值记录也生效，按永久会员展示", async () => {
+    db.q1.mockImplementation(async (sql: string) => {
+      if (String(sql).includes("MAX(r.grants_vip)")) {
+        return { vip: 1, broadcast: 0, external_source: 0 };
+      }
+      return null;
+    });
+    const res = await svc().status("u_role");
+    expect(res.active).toBe(true);
+    expect(res.permanent).toBe(true);
+    expect(res.expiresAt).toBe(4102444800000);
+  });
 });
 
 describe("VipService.settings 默认值兜底", () => {

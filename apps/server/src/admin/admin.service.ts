@@ -5,6 +5,7 @@ import path from "node:path";
 import type { Response } from "express";
 import { ErrorCode, Keys, PASSWORD_POLICY_HINT, passwordMeetsPolicy } from "@starlive/shared";
 import { adminHasAnyPerm, invalidateAdminContext, resolveAdmin } from "../common/admin";
+import { matchPermission } from "../common/permissions";
 import { genId, writeAdminAuditLog } from "../common/audit";
 import { invalidateCache } from "../common/cache";
 import { BizException } from "../common/errors";
@@ -24,11 +25,28 @@ import {
 import { resolveInviteLink } from "../common/invite-short";
 import { config } from "../config/config";
 import { getPaymentOrder, getWithdrawal, orderDisplayNo } from "../common/payment-store";
-import { DEFAULT_ADMIN_PERMISSIONS } from "../common/permissions";
 import { redis, redisPipeline } from "../common/redis";
 import { countViewersBatch, deleteRoom, getRoom, listRooms, setRoomField } from "../common/room-store";
 import { getUserById, getUsersByIds, recordPasswordStrength, setUserField } from "../common/user-store";
-import { getUserAdminPerms, setUserAdminPerms, clearUserAdminPerms } from "../common/user-admin-perms";
+import { invalidateUserPerms } from "../common/user-perms";
+import {
+  ADMIN_ROLE_ID,
+  countActiveSuperAdmins,
+  countRoleUsers,
+  createRoleRow,
+  deleteRoleRow,
+  getRole,
+  getStoredRolesForUsers,
+  listEffectiveRolesForUsers,
+  listRolesWithCounts,
+  listUserRoleIds,
+  listUserRoleIdsMap,
+  roleNameExists,
+  setUserRoles,
+  updateRoleRow,
+  SUPER_ADMIN_ROLE_ID,
+  SYSTEM_ROLE_IDS,
+} from "../common/role-store";
 import { isPasswordPolicyEnabled } from "../common/password-policy";
 import { recordingWorkerAlive } from "../common/recording-config";
 import { ModerationService } from "../moderation/moderation.service";
@@ -38,6 +56,20 @@ import { CLAIM_SHOT_DIR, WalletService } from "../wallet/wallet.service";
 
 /** 敏感词条数上限：每条弹幕都要过一遍全部词条，太多了会拖慢发言 */
 const MAX_SENSITIVE_WORDS = 2000;
+
+/** 角色权限点：只保留非空字符串，去重并限制数量（前端权限页只提交已知 key） */
+function sanitizePermissions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [
+    ...new Set(
+      raw
+        .filter((x): x is string => typeof x === "string")
+        .map((x) => x.trim())
+        // "*" 是旧的全权通配符，不能当普通权限点在自定义角色里分配（超管专属能力只认超管标记）
+        .filter((x) => x && x !== "*"),
+    ),
+  ].slice(0, 200);
+}
 
 @Injectable()
 export class AdminService {
@@ -66,7 +98,10 @@ export class AdminService {
         ),
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms WHERE status = 'active'"),
         q1<{ n: string | number }>(
-          "SELECT COUNT(*) AS n FROM memberships WHERE expires_at > ?",
+          `SELECT COUNT(*) AS n FROM users u
+            WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.expires_at > ?)
+               OR EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+                           WHERE ur.user_id = u.id AND r.grants_vip = 1)`,
           [now],
         ),
         q1<{ n: string | number }>("SELECT COUNT(*) AS n FROM rooms WHERE is_paid = 1"),
@@ -228,16 +263,23 @@ export class AdminService {
       created_at: string | number;
       coins: string | number | null;
       vip_expires_at: string | number | null;
+      vip_by_role: number | string | null;
       room_count: string | number | null;
     }>(
       `SELECT u.id, u.username, u.name, u.email, u.avatar_url, u.banned, u.muted, u.is_super_admin, u.created_at,
-              w.coins AS coins, vm.expires_at AS vip_expires_at, rc.room_count AS room_count
+              w.coins AS coins, vm.expires_at AS vip_expires_at,
+              (vr.user_id IS NOT NULL) AS vip_by_role, rc.room_count AS room_count
        FROM users u
        LEFT JOIN wallets w ON w.user_id = u.id
        LEFT JOIN (
          SELECT user_id, MAX(expires_at) AS expires_at FROM memberships
          WHERE expires_at > ? GROUP BY user_id
        ) vm ON vm.user_id = u.id
+       LEFT JOIN (
+         SELECT DISTINCT ur.user_id
+           FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+          WHERE r.grants_vip = 1
+       ) vr ON vr.user_id = u.id
        LEFT JOIN (
          SELECT owner_id, COUNT(*) AS room_count FROM rooms GROUP BY owner_id
        ) rc ON rc.owner_id = u.id
@@ -252,8 +294,13 @@ export class AdminService {
       email: r.email ?? "",
       avatarUrl: r.avatar_url ?? "",
       coins: Number(r.coins ?? 0),
-      vipActive: r.vip_expires_at != null,
-      vipExpiresAt: r.vip_expires_at != null ? Number(r.vip_expires_at) : 0,
+      vipActive: r.vip_expires_at != null || Number(r.vip_by_role) === 1,
+      vipExpiresAt:
+        r.vip_expires_at != null
+          ? Number(r.vip_expires_at)
+          : Number(r.vip_by_role) === 1
+            ? 4102444800000
+            : 0,
       roomCount: Number(r.room_count ?? 0),
       createdAt: Number(r.created_at ?? 0),
       banned: !!r.banned,
@@ -327,29 +374,45 @@ export class AdminService {
        LEFT JOIN wallets w ON w.user_id = u.id
        ORDER BY u.created_at DESC`,
     );
-    return rows.map((r) => ({
-      id: r.id,
-      name: r.name || r.username,
-      username: r.username,
-      email: r.email ?? "",
-      avatarUrl: r.avatar_url ?? "",
-      banned: !!r.banned,
-      muted: !!r.muted,
-      disabled: !!r.disabled,
-      isSuperAdmin: Number(r.is_super_admin) === 1 || r.role_id === "super_admin",
-      coins: Number(r.coins ?? 0),
-      createdAt: Number(r.created_at ?? 0),
-      /** 注册时填的邀请码；没填是空串 */
-      inviteCode: r.invite_code ?? "",
-      /** 账号是否有本地密码（OAuth 独立账号没有；无密码账号不参与密码强度统计） */
-      hasPassword: Number(r.has_password ?? 0) === 1,
-      /** true 达标 / false 不达标 / null 待核验（旧账号还没在策略上线后登录过） */
-      passwordStrength:
-        r.password_strength === null || r.password_strength === undefined
-          ? null
-          : Number(r.password_strength) === 1,
-      passwordCheckedAt: Number(r.password_checked_at ?? 0) || 0,
-    }));
+    const ids = rows.map((r) => r.id);
+    const [effectiveRoles, manualRoles] = await Promise.all([
+      listEffectiveRolesForUsers(ids),
+      listUserRoleIdsMap(),
+    ]);
+    return rows.map((r) => {
+      const manualRoleIds = manualRoles[r.id] ?? [];
+      const roles = effectiveRoles.get(r.id) ?? [];
+      return {
+        id: r.id,
+        name: r.name || r.username,
+        username: r.username,
+        email: r.email ?? "",
+        avatarUrl: r.avatar_url ?? "",
+        banned: !!r.banned,
+        muted: !!r.muted,
+        disabled: !!r.disabled,
+        isSuperAdmin:
+          Number(r.is_super_admin) === 1 ||
+          r.role_id === SUPER_ADMIN_ROLE_ID ||
+          manualRoleIds.includes(SUPER_ADMIN_ROLE_ID),
+        coins: Number(r.coins ?? 0),
+        createdAt: Number(r.created_at ?? 0),
+        /** 有效角色（含 VIP 自动会员 / 普通用户默认身份），给用户列表展示 */
+        roles,
+        /** 手动分配的角色 id（角色分配弹窗回显；不含自动会员） */
+        manualRoleIds,
+        /** 注册时填的邀请码；没填是空串 */
+        inviteCode: r.invite_code ?? "",
+        /** 账号是否有本地密码（OAuth 独立账号没有；无密码账号不参与密码强度统计） */
+        hasPassword: Number(r.has_password ?? 0) === 1,
+        /** true 达标 / false 不达标 / null 待核验（旧账号还没在策略上线后登录过） */
+        passwordStrength:
+          r.password_strength === null || r.password_strength === undefined
+            ? null
+            : Number(r.password_strength) === 1,
+        passwordCheckedAt: Number(r.password_checked_at ?? 0) || 0,
+      };
+    });
   }
 
   /**
@@ -416,8 +479,11 @@ export class AdminService {
     if (await getInviteCode(code)) {
       throw new BizException(ErrorCode.CONFLICT, "邀请码已存在", 409);
     }
-    // 超管不受数量限制；其他账号只能有一个邀请码（与创建者永久绑定）
-    const unlimited = (await resolveAdmin(adminId)).isSuperAdmin;
+    // 管理员（超级管理员 / 管理员角色）不受数量限制；其他账号只能有一个邀请码（与创建者永久绑定）
+    const actor = await resolveAdmin(adminId);
+    const actorRoles = await listUserRoleIds(adminId);
+    const unlimited =
+      actor.isSuperAdmin || actorRoles.includes(ADMIN_ROLE_ID) || actorRoles.includes(SUPER_ADMIN_ROLE_ID);
     if (!unlimited && (await listInviteCodeRows()).some((c) => c.createdBy === adminId)) {
       throw new BizException(ErrorCode.CONFLICT, "每个账号只能创建一个邀请码", 409);
     }
@@ -570,8 +636,9 @@ export class AdminService {
     // 权限锁：禁用超管时，须保留至少 1 个启用中的最高权限账号（即需 ≥2 超管才能关掉最后一个）
     if (!enabled) {
       const activeSupers = await q1<{ n: string | number }>(
-        `SELECT COUNT(*) AS n FROM users
-         WHERE is_super_admin = 1 OR role_id = 'super_admin'`,
+        `SELECT COUNT(*) AS n FROM users u
+          WHERE u.is_super_admin = 1 OR u.role_id = 'super_admin'
+             OR EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = u.id AND ur.role_id = 'super_admin')`,
       );
       const total = Number(activeSupers?.n ?? 0);
       const otherActive = total - (user.disabled === "true" ? 0 : 1);
@@ -585,40 +652,6 @@ export class AdminService {
     }
     await setUserField(userId, "disabled", enabled ? "false" : "true");
     await writeAdminAuditLog(`user_${enabled ? "enabled" : "disabled"}`, adminId, { userId });
-    invalidateAdminContext(userId);
-    return { ok: true };
-  }
-
-  /** 读取账号级后台权限（RBAC 页勾选展示用） */
-  async getUserPerms(userId: string): Promise<{ perms: string[] }> {
-    const user = await getUserById(userId);
-    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
-    const perms = await getUserAdminPerms(userId);
-    return { perms };
-  }
-
-  /** 覆盖保存账号级后台权限（RBAC 页勾选保存） */
-  async setUserPerms(userId: string, perms: string[], adminId: string) {
-    const user = await getUserById(userId);
-    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
-    if (user.isSuperAdmin) {
-      throw new BizException(ErrorCode.FORBIDDEN, "超管账号恒有全部权限，无需分配", 403);
-    }
-    await setUserAdminPerms(userId, perms, adminId);
-    await writeAdminAuditLog(`user_admin_perms_set`, adminId, { userId, perms });
-    invalidateAdminContext(userId);
-    return { ok: true };
-  }
-
-  /** 清空账号级后台权限（回落角色/无权限） */
-  async clearUserPerms(userId: string, adminId: string) {
-    const user = await getUserById(userId);
-    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
-    if (user.isSuperAdmin) {
-      throw new BizException(ErrorCode.FORBIDDEN, "超管账号恒有全部权限，无需清除", 403);
-    }
-    await clearUserAdminPerms(userId);
-    await writeAdminAuditLog(`user_admin_perms_clear`, adminId, { userId });
     invalidateAdminContext(userId);
     return { ok: true };
   }
@@ -1081,77 +1114,219 @@ export class AdminService {
   }
 
   async listRoles() {
-    const rows = await q<{ id: string; permissions: unknown }>(
-      "SELECT id, permissions FROM roles ORDER BY id",
-    );
-    return rows.map((r) => {
-      let permissions: string[] = [];
-      try {
-        const parsed = typeof r.permissions === "string" ? JSON.parse(r.permissions) : r.permissions;
-        if (Array.isArray(parsed)) permissions = parsed as string[];
-      } catch {
-        permissions = [];
+    return listRolesWithCounts();
+  }
+
+  /** 新建自定义角色（内置角色已由迁移脚本写好，不能在这里改） */
+  async createRole(
+    input: {
+      name?: unknown;
+      description?: unknown;
+      permissions?: unknown;
+      grantsVip?: unknown;
+      grantsBroadcast?: unknown;
+      grantsExternalSource?: unknown;
+    },
+    adminId: string,
+  ) {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name || name.length > 32) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "角色名称必填且不超过 32 字");
+    }
+    if (await roleNameExists(name)) {
+      throw new BizException(ErrorCode.CONFLICT, "角色名已存在", 409);
+    }
+    const description = typeof input.description === "string" ? input.description.trim().slice(0, 255) : "";
+    let role;
+    try {
+      role = await createRoleRow({
+        name,
+        description,
+        permissions: sanitizePermissions(input.permissions),
+        grantsVip: input.grantsVip === true,
+        grantsBroadcast: input.grantsBroadcast === true,
+        grantsExternalSource: input.grantsExternalSource === true,
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === "ER_DUP_ENTRY") {
+        throw new BizException(ErrorCode.CONFLICT, "角色名已存在", 409);
       }
-      return { roleId: r.id, permissions };
-    });
+      throw e;
+    }
+    await writeAdminAuditLog("role_create", adminId, { roleId: role.id, name: role.name });
+    return role;
   }
 
-  async updateRole(roleId: string, permissions: string[]) {
-    const perms = roleId === "super_admin" ? DEFAULT_ADMIN_PERMISSIONS : (permissions ?? []);
-    await exec(
-      `INSERT INTO roles (id, name, permissions, created_at) VALUES (?, ?, CAST(? AS JSON), ?)
-       ON DUPLICATE KEY UPDATE permissions = VALUES(permissions)`,
-      [roleId, roleId, JSON.stringify(perms), Date.now()],
-    );
+  /** 改自定义角色的名称 / 说明 / 权限 / 权益；内置角色固定 */
+  async updateRole(
+    roleId: string,
+    patch: {
+      name?: unknown;
+      description?: unknown;
+      permissions?: unknown;
+      grantsVip?: unknown;
+      grantsBroadcast?: unknown;
+      grantsExternalSource?: unknown;
+    },
+    adminId: string,
+  ) {
+    const id = (roleId ?? "").trim();
+    const existing = await getRole(id);
+    if (!existing) throw new BizException(ErrorCode.NOT_FOUND, "角色不存在", 404);
+    if (existing.isSystem || SYSTEM_ROLE_IDS.has(existing.id)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "内置角色不能修改，请新建自定义角色", 403);
+    }
+    const next: {
+      name?: string;
+      description?: string;
+      permissions?: string[];
+      grantsVip?: boolean;
+      grantsBroadcast?: boolean;
+      grantsExternalSource?: boolean;
+    } = {};
+    if (patch.name !== undefined) {
+      const name = typeof patch.name === "string" ? patch.name.trim() : "";
+      if (!name || name.length > 32) {
+        throw new BizException(ErrorCode.INVALID_AMOUNT, "角色名称必填且不超过 32 字");
+      }
+      if (await roleNameExists(name, id)) {
+        throw new BizException(ErrorCode.CONFLICT, "角色名已存在", 409);
+      }
+      next.name = name;
+    }
+    if (patch.description !== undefined) {
+      next.description = typeof patch.description === "string" ? patch.description.trim().slice(0, 255) : "";
+    }
+    if (patch.permissions !== undefined) next.permissions = sanitizePermissions(patch.permissions);
+    if (patch.grantsVip !== undefined) next.grantsVip = patch.grantsVip === true;
+    if (patch.grantsBroadcast !== undefined) next.grantsBroadcast = patch.grantsBroadcast === true;
+    if (patch.grantsExternalSource !== undefined) {
+      next.grantsExternalSource = patch.grantsExternalSource === true;
+    }
+    if (Object.keys(next).length === 0) {
+      throw new BizException(ErrorCode.INVALID_AMOUNT, "没有要修改的内容");
+    }
+    let row;
+    try {
+      row = await updateRoleRow(id, next);
+    } catch (e) {
+      if ((e as { code?: string }).code === "ER_DUP_ENTRY") {
+        throw new BizException(ErrorCode.CONFLICT, "角色名已存在", 409);
+      }
+      throw e;
+    }
     invalidateAdminContext();
+    invalidateUserPerms();
+    await writeAdminAuditLog("role_update", adminId, { roleId: id, ...next });
+    return row;
+  }
+
+  async deleteRole(roleId: string, adminId: string) {
+    const id = (roleId ?? "").trim();
+    const existing = await getRole(id);
+    if (!existing) throw new BizException(ErrorCode.NOT_FOUND, "角色不存在", 404);
+    if (existing.isSystem || SYSTEM_ROLE_IDS.has(id)) {
+      throw new BizException(ErrorCode.FORBIDDEN, "内置角色不能删除", 403);
+    }
+    const users = await countRoleUsers(id);
+    if (users > 0) {
+      throw new BizException(ErrorCode.CONFLICT, `还有 ${users} 个账号在使用该角色，请先解除`, 409);
+    }
+    await deleteRoleRow(id);
+    invalidateAdminContext();
+    invalidateUserPerms();
+    await writeAdminAuditLog("role_delete", adminId, { roleId: id });
     return { ok: true };
   }
 
-  async deleteRole(roleId: string) {
-    if (roleId === "super_admin") {
-      throw new BizException(ErrorCode.CONFLICT, "不能删除超管角色");
-    }
-    const bound = await q1<{ n: string | number }>(
-      "SELECT COUNT(*) AS n FROM users WHERE role_id = ?",
-      [roleId],
-    );
-    if (Number(bound?.n ?? 0) > 0) {
-      throw new BizException(ErrorCode.CONFLICT, "该角色下仍有用户，请先解除用户角色");
-    }
-    await exec("DELETE FROM roles WHERE id = ?", [roleId]);
-    invalidateAdminContext();
-    return { ok: true };
-  }
-
-  async setUserRole(userId: string, roleId: string | null) {
+  /** 覆盖设置账号的手动角色（可多角色）；超级管理员至少保留一个启用中的 */
+  async setUserRolesForUser(userId: string, roleIdsRaw: unknown, adminId: string) {
     const user = await getUserById(userId);
-    if (!user) throw new Error("user_not_found");
-    await exec("UPDATE users SET role_id = ?, is_super_admin = ? WHERE id = ?", [
-      roleId,
-      roleId === "super_admin" ? 1 : 0,
-      userId,
-    ]);
+    if (!user) throw new BizException(ErrorCode.NOT_FOUND, "用户不存在", 404);
+    const roleIds = Array.isArray(roleIdsRaw)
+      ? [...new Set(roleIdsRaw.filter((x): x is string => typeof x === "string" && x.length > 0))]
+      : [];
+    const roles = await Promise.all(roleIds.map((id) => getRole(id)));
+    const missing = roleIds.filter((id, i) => !roles[i]);
+    if (missing.length > 0) {
+      throw new BizException(ErrorCode.NOT_FOUND, `角色不存在：${missing.join("、")}`, 404);
+    }
+    const willBeSuper = roleIds.includes(SUPER_ADMIN_ROLE_ID);
+    const currentRoleIds = await listUserRoleIds(userId);
+    const wasSuper = !!user.isSuperAdmin || currentRoleIds.includes(SUPER_ADMIN_ROLE_ID);
+    const actor = await resolveAdmin(adminId);
+    if (!actor.isSuperAdmin) {
+      // 非超管的「分配角色」权限不能碰超管账号，也不能授/撤超级管理员角色
+      if (wasSuper || willBeSuper) {
+        throw new BizException(ErrorCode.FORBIDDEN, "只有超级管理员可以分配或取消超级管理员角色", 403);
+      }
+      // 只能增删自己权限范围内的角色（防止通过分配角色给自己/别人提权）
+      const currentSet = new Set(currentRoleIds);
+      const nextSet = new Set(roleIds);
+      const changedIds = [
+        ...currentRoleIds.filter((id) => !nextSet.has(id)),
+        ...roleIds.filter((id) => !currentSet.has(id)),
+      ];
+      if (changedIds.length > 0) {
+        const currentRoles = (await getStoredRolesForUsers([userId])).get(userId) ?? [];
+        const roleById = new Map(currentRoles.map((r) => [r.id, r]));
+        for (let i = 0; i < roleIds.length; i += 1) {
+          const r = roles[i];
+          if (r) roleById.set(r.id, r);
+        }
+        for (const id of changedIds) {
+          const role = roleById.get(id);
+          for (const perm of role?.permissions ?? []) {
+            if (!matchPermission(perm, actor.permissions)) {
+              throw new BizException(
+                ErrorCode.FORBIDDEN,
+                `不能分配超过自己权限范围的角色：${role?.name ?? id}`,
+                403,
+              );
+            }
+          }
+        }
+      }
+    }
+    if (wasSuper && !willBeSuper) {
+      const others = await countActiveSuperAdmins(userId);
+      if (others < 1) {
+        throw new BizException(
+          ErrorCode.CONFLICT,
+          "系统至少需要保留一个启用中的超级管理员，不能取消最后一个超管",
+          409,
+        );
+      }
+    }
+    await setUserRoles(userId, roleIds, adminId);
     invalidateAdminContext(userId);
-    return { ok: true };
+    invalidateUserPerms(userId);
+    await writeAdminAuditLog("user_roles_set", adminId, { userId, roleIds });
+    return { ok: true, roleIds };
   }
 
-  async listUserRoles(): Promise<Record<string, string>> {
-    const rows = await q<{ id: string; role_id: string | null }>(
-      "SELECT id, role_id FROM users WHERE role_id IS NOT NULL",
-    );
-    const out: Record<string, string> = {};
-    for (const r of rows) if (r.role_id) out[r.id] = r.role_id;
-    return out;
+  /** 兼容旧单角色接口：roleId=null 表示清空（只保留默认普通用户身份） */
+  async setUserRole(userId: string, roleId: string | null, adminId: string) {
+    return this.setUserRolesForUser(userId, roleId ? [roleId] : [], adminId);
   }
 
-  /** RBAC「已有分配」列表用：user_id -> 展示名（昵称优先，回退用户名/ID） */
-  async listUserRoleUsers(): Promise<Record<string, string>> {
-    const rows = await q<{ id: string; name: string | null; username: string | null }>(
-      "SELECT id, name, username FROM users WHERE role_id IS NOT NULL",
+  /** 角色分配页的账号列表：只给分配角色需要的数据，不暴露邮箱 / 余额等 */
+  async listRoleAssignUsers() {
+    const rows = await q<{ id: string; name: string | null; username: string }>(
+      "SELECT id, name, username FROM users ORDER BY created_at DESC",
     );
-    const out: Record<string, string> = {};
-    for (const r of rows) out[r.id] = r.name || r.username || r.id;
-    return out;
+    const ids = rows.map((r) => r.id);
+    const [effective, manual] = await Promise.all([
+      listEffectiveRolesForUsers(ids),
+      listUserRoleIdsMap(),
+    ]);
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name || r.username,
+      username: r.username,
+      roles: effective.get(r.id) ?? [],
+      manualRoleIds: manual[r.id] ?? [],
+    }));
   }
 
   async listAudit(limit = 100) {

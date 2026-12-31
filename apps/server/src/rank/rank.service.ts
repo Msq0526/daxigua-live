@@ -206,16 +206,21 @@ export class RankService {
     });
   }
 
-  /** GET /rank/vip：活跃会员按到期时间倒序 */
+  /** GET /rank/vip：活跃会员按到期时间倒序（充值会员 + 角色带的会员权益，角色会员按永久） */
   async vipRank(): Promise<VipRankRow[]> {
     const rows = await q<{ user_id: string; expires_at: string | number }>(
-      `SELECT m.user_id, MAX(m.expires_at) AS expires_at
-         FROM memberships m
-        WHERE m.expires_at > ?
-        GROUP BY m.user_id
+      `SELECT t.user_id, MAX(t.expires_at) AS expires_at
+         FROM (
+           SELECT m.user_id, m.expires_at FROM memberships m WHERE m.expires_at > ?
+           UNION ALL
+           SELECT ur.user_id, ? AS expires_at
+             FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+            WHERE r.grants_vip = 1
+         ) t
+        GROUP BY t.user_id
         ORDER BY expires_at DESC
         LIMIT ?`,
-      [Date.now(), RANK_LIMIT],
+      [Date.now(), 4102444800000, RANK_LIMIT],
     );
     if (rows.length === 0) return [];
 

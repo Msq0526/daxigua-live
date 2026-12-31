@@ -20,6 +20,7 @@ interface UserPermRow {
   name: string;
   isSuperAdmin: boolean;
   perms: string[];
+  rolePerms: string[];
 }
 
 /** /admin/user-names 返回：只有 ID 的字段（如处理人）映射成可读名字 */
@@ -236,9 +237,9 @@ export default function AdminBroadcastApps() {
       </table>
       </div>
 
-      <h3 style={{ margin: "28px 0 12px" }}>权限管理</h3>
+      <h3 style={{ margin: "28px 0 12px" }}>开播 / 免费直播源权限</h3>
       <p className="muted small" style={{ marginTop: -6 }}>
-        勾选即实时授权 / 取消即收回（超管默认拥有全部权限）。
+        勾选即实时授权 / 取消即收回（超管默认拥有全部权限）；「主播」角色提供的开播权限会置灰显示，需要到「角色与权限」里调整。
       </p>
       <div className="table-wrap">
       <table className="table">
@@ -268,17 +269,26 @@ export default function AdminBroadcastApps() {
                   {u.isSuperAdmin ? "（超管）" : `@${u.username}`}
                 </span>
               </td>
-              {PERM_KEYS.map((p) => (
-                <td key={p} style={{ textAlign: "center" }}>
-                  <input
-                    type="checkbox"
-                    checked={u.isSuperAdmin || u.perms.includes(p)}
-                    disabled={u.isSuperAdmin}
-                    title={u.isSuperAdmin ? "超管默认拥有全部权限" : `切换 ${PERM_LABEL[p]} 权限`}
-                    onChange={(e) => grant(u.userId, p, e.target.checked)}
-                  />
-                </td>
-              ))}
+              {PERM_KEYS.map((p) => {
+                const byRole = u.rolePerms.includes(p);
+                return (
+                  <td key={p} style={{ textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={u.isSuperAdmin || u.perms.includes(p)}
+                      disabled={u.isSuperAdmin || byRole}
+                      title={
+                        u.isSuperAdmin
+                          ? "超管默认拥有全部权限"
+                          : byRole
+                            ? `由角色提供（到「角色管理」或用户角色里调整）`
+                            : `切换 ${PERM_LABEL[p]} 权限`
+                      }
+                      onChange={(e) => grant(u.userId, p, e.target.checked)}
+                    />
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>

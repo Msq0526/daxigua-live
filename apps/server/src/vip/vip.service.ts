@@ -8,6 +8,7 @@ import { q, q1, tx } from "../common/mysql";
 import { redis } from "../common/redis";
 import { isRedirectRoom } from "../common/redirect-guard";
 import { getRoom } from "../common/room-store";
+import { userHasVipRole } from "../common/role-store";
 import {
   getPlaySession,
   issueRoomPlaySession,
@@ -117,33 +118,40 @@ export class VipService {
     };
   }
 
-  /** 会员是否生效中（status 与心跳共用判定） */
+  /** 会员是否生效中（status 与心跳共用判定）：充值会员或角色带的会员权益 */
   async isVipActive(userId: string): Promise<boolean> {
-    const row = await q1<{ n: string | number }>(
-      "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
-      [userId, Date.now()],
-    );
-    return Number(row?.n ?? 0) > 0;
+    const [row, roleVip] = await Promise.all([
+      q1<{ n: string | number }>(
+        "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
+        [userId, Date.now()],
+      ),
+      userHasVipRole(userId),
+    ]);
+    return Number(row?.n ?? 0) > 0 || roleVip;
   }
 
   /** GET /vip/status */
   async status(userId: string): Promise<VipStatus> {
-    const [s, row] = await Promise.all([
+    const [s, row, roleVip] = await Promise.all([
       this.settings(),
       q1<{ expires_at: string | number }>(
         "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
         [userId, Date.now()],
       ),
+      userHasVipRole(userId),
     ]);
-    const active = row != null;
+    const membershipActive = row != null;
+    const active = membershipActive || roleVip;
+    // 角色带的会员权益长期有效，按永久会员展示；充值会员仍显示自己的到期时间
+    const expiresAt = roleVip ? PERMANENT_EXPIRES_AT : membershipActive ? Number(row.expires_at) : 0;
     return {
       active,
-      expiresAt: active ? Number(row.expires_at) : 0,
+      expiresAt,
       priceCoins: s.vipPriceCoins,
       durationHours: s.vipDurationHours,
       enabled: s.vipEnabled,
       freeTrialSeconds: s.freeTrialSeconds,
-      permanent: active && Number(row.expires_at) >= PERMANENT_EXPIRES_AT,
+      permanent: roleVip || (membershipActive && expiresAt >= PERMANENT_EXPIRES_AT),
       packages: s.packages,
     };
   }
@@ -192,17 +200,20 @@ export class VipService {
     }
 
     const now = Date.now();
-    // 现有未过期会员的到期时间（无则 0）
-    const cur = await q1<{ expires_at: string | number }>(
-      "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
-      [userId, now],
-    );
+    // 现有未过期会员的到期时间（无则 0）；角色带会员权益 = 已是永久会员
+    const [cur, roleVip] = await Promise.all([
+      q1<{ expires_at: string | number }>(
+        "SELECT expires_at FROM memberships WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1",
+        [userId, now],
+      ),
+      userHasVipRole(userId),
+    ]);
     const curExpiresAt = cur ? Number(cur.expires_at) : 0;
 
     // 资金安全守卫：已是永久会员再购任意档 = 白花钱——直接拒绝。
     // 注意判定的是「当前已是永久」（curExpiresAt），不能拿本次算出的 expiresAt 比，
     // 否则首次购买永久档（expiresAt 恰为哨兵值）会被误拦成「已是永久会员」。
-    if (curExpiresAt >= PERMANENT_EXPIRES_AT) {
+    if (roleVip || curExpiresAt >= PERMANENT_EXPIRES_AT) {
       throw new BizException(ErrorCode.FORBIDDEN, "您已是永久会员，无需重复开通", 403);
     }
 

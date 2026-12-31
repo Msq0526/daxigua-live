@@ -2,7 +2,7 @@ import { config } from "../config/config";
 import { cached, invalidateCache } from "./cache";
 import { q1 } from "./mysql";
 import { DEFAULT_ADMIN_PERMISSIONS, matchPermission } from "./permissions";
-import { getUserAdminPerms } from "./user-admin-perms";
+import { getRolePermissionsForUser } from "./role-store";
 
 export interface AdminContext {
   isSuperAdmin: boolean;
@@ -11,9 +11,8 @@ export interface AdminContext {
 
 /**
  * 解析管理员上下文（P1：改读 MySQL，Redis 重启不再丢权限）
- * 优先级：环境变量 ADMIN_USER_IDS > users.is_super_admin / role_id='super_admin'
- *        > 账号级权限（user_admin_permissions，直接勾选）
- *        > users.role_id → roles.permissions（角色，兼容旧数据）
+ * 权限只认角色：环境变量 ADMIN_USER_IDS / 超管标记直接放行，其他账号用所挂角色的权限并集；
+ * 旧的账号级权限（user_admin_permissions）已停用，新角色体系不再读取它。
  * 进程内缓存 10s；角色变更调用 invalidateAdminContext() 立即失效。
  */
 export async function resolveAdmin(userId: string): Promise<AdminContext> {
@@ -34,29 +33,27 @@ export async function resolveAdmin(userId: string): Promise<AdminContext> {
       return { isSuperAdmin: true, permissions: DEFAULT_ADMIN_PERMISSIONS };
     }
 
-    // 账号级权限优先（直接勾选），非空即生效
-    const userPerms = await getUserAdminPerms(userId);
-    if (userPerms.length > 0) {
-      return { isSuperAdmin: false, permissions: userPerms };
+    const rolePerms = await getRolePermissionsForUser(userId);
+    if (rolePerms !== null) {
+      return { isSuperAdmin: false, permissions: rolePerms };
     }
-
-    if (!user.role_id) return { isSuperAdmin: false, permissions: [] };
-
-    const role = await q1<{ permissions: unknown }>(
-      "SELECT permissions FROM roles WHERE id = ? LIMIT 1",
-      [user.role_id],
-    );
-    let permissions: string[] = [];
-    if (role?.permissions) {
+    // 兼容还没跑 044 迁移的旧数据：users.role_id 单角色字段兜底（新角色体系用 user_roles）
+    if (user.role_id) {
+      const legacy = await q1<{ permissions: unknown }>(
+        "SELECT permissions FROM roles WHERE id = ? LIMIT 1",
+        [user.role_id],
+      );
+      let permissions: string[] = [];
       try {
         const parsed =
-          typeof role.permissions === "string" ? JSON.parse(role.permissions) : role.permissions;
+          typeof legacy?.permissions === "string" ? JSON.parse(legacy.permissions) : legacy?.permissions;
         if (Array.isArray(parsed)) permissions = parsed as string[];
       } catch {
         permissions = [];
       }
+      return { isSuperAdmin: false, permissions };
     }
-    return { isSuperAdmin: false, permissions };
+    return { isSuperAdmin: false, permissions: [] };
   });
 }
 

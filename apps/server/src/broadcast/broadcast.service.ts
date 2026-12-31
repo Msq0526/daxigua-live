@@ -4,6 +4,7 @@ import { invalidateUserPerms, USER_PERMS, type UserPerm } from "../common/user-p
 import { BizException } from "../common/errors";
 import { exec, q, q1, tx } from "../common/mysql";
 import { genId } from "../common/audit";
+import { getStoredRolesForUsers } from "../common/role-store";
 import { getUserById } from "../common/user-store";
 
 export interface BroadcasterApplication {
@@ -143,29 +144,46 @@ export class BroadcastService {
     return { ok: true };
   }
 
-  /** 权限管理小表：全部用户 + 两个权限键的持有情况 */
+  /** 开播 / 直播源权限小表：全部用户 + 两个权限键的持有情况（含角色带来的权益） */
   async listUserPerms(): Promise<
-    { userId: string; username: string; name: string; isSuperAdmin: boolean; perms: string[] }[]
+    {
+      userId: string;
+      username: string;
+      name: string;
+      isSuperAdmin: boolean;
+      perms: string[];
+      /** 由角色带的权限（页面上勾选框置灰，改角色才能收回） */
+      rolePerms: string[];
+    }[]
   > {
     const users = await q<{ id: string; username: string; name: string | null; is_super_admin: number }>(
       "SELECT id, username, name, is_super_admin FROM users ORDER BY created_at DESC LIMIT 500",
     );
-    const permRows = await q<{ user_id: string; perm: string }>(
-      "SELECT user_id, perm FROM user_permissions",
-    );
+    const ids = users.map((u) => u.id);
+    const [permRows, rolesMap] = await Promise.all([
+      q<{ user_id: string; perm: string }>("SELECT user_id, perm FROM user_permissions"),
+      getStoredRolesForUsers(ids),
+    ]);
     const map = new Map<string, string[]>();
     for (const r of permRows) {
       const arr = map.get(r.user_id) ?? [];
       arr.push(r.perm);
       map.set(r.user_id, arr);
     }
-    return users.map((u) => ({
-      userId: u.id,
-      username: u.username,
-      name: u.name ?? u.username,
-      isSuperAdmin: Number(u.is_super_admin) === 1,
-      perms: map.get(u.id) ?? [],
-    }));
+    return users.map((u) => {
+      const rolePerms: string[] = [];
+      const roles = rolesMap.get(u.id) ?? [];
+      if (roles.some((r) => r.grantsBroadcast)) rolePerms.push("broadcast");
+      if (roles.some((r) => r.grantsExternalSource)) rolePerms.push("external_source");
+      return {
+        userId: u.id,
+        username: u.username,
+        name: u.name ?? u.username,
+        isSuperAdmin: Number(u.is_super_admin) === 1,
+        perms: [...new Set([...(map.get(u.id) ?? []), ...rolePerms])],
+        rolePerms,
+      };
+    });
   }
 
   /** 管理员直接勾选/取消授权（实时生效） */

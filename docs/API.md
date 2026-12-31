@@ -506,7 +506,7 @@
 | POST | `/api/admin/balance-adjust` | 管理员 | 手工调整余额（正负均可，写审计） |
 | GET | `/api/admin/invites/codes` | 管理员 | 邀请码列表，每个码带汇总：`users` 注册人数、`payers` 充值人数、`paidFen` 充值金额（分）、`paidCoins`、`spend`、`refund`、`income`、`balance`；另有 `uncoded` = 没填邀请码的账号数（权限 `users.read`） |
 | GET | `/api/admin/invites/users?code=PROMO2026` | 管理员 | 账号明细：某个邀请码注册的账号，每个带充值 / 消费 / 收入汇总；不传 `code` = 全部账号（权限 `users.read`） |
-| POST | `/api/admin/invite-create` | 管理员 | 新建邀请码（权限 `users.invite`）；统一存大写，重复返回 409；超级管理员不限数量，其他账号限 1 个 |
+| POST | `/api/admin/invite-create` | 管理员 | 新建邀请码（权限 `users.invite`）；统一存大写，重复返回 409；超级管理员 / 管理员角色不限数量，其他账号限 1 个 |
 | POST | `/api/admin/invite-update` | 管理员 | 改备注 / 停用或启用（权限 `users.invite`）；停用后不能再用来注册，已注册的照常统计 |
 
 ```jsonc
@@ -605,21 +605,39 @@
 { "orderId": "po_xxx" }
 ```
 
-### 12.5 权限（RBAC，仅超管）
+### 12.5 角色与权限（RBAC）
+
+角色 = 身份 + 后台权限 + 权益。内置 `super_admin`（超级管理员）、`admin`（管理员）、
+`member`（会员：与充值 VIP 同权益）、`broadcaster`（主播：可直接开播）、`user`（普通用户）；
+内置角色不能修改/删除，可另建自定义角色。一个账号可挂多个角色。
+**账号的后台权限和身份全部由角色决定**：账号没有单独的后台权限，角色权限并集生效；
+旧的 `user_admin_permissions` 账号级权限表已停用，不再参与鉴权。
+角色分配权限 `users.roles` 可以授予非超管账号：可以给账号分配 / 移除角色，
+但不能分配权限超过自己的角色，也不能分配 / 取消超级管理员（超管仍可操作）。
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/admin/roles` | 超管 | 角色列表 |
-| POST | `/api/admin/role-update` | 超管 | 更新角色权限点 |
-| GET | `/api/admin/user-roles` | 超管 | 用户-角色映射 |
-| POST | `/api/admin/user-role-set` | 超管 | 设置用户角色，`roleId=null` 表示清除 |
+| GET | `/api/admin/roles` | 超管或 `users.roles` | 角色列表（含权限、权益、是否内置、手动分配人数） |
+| GET | `/api/admin/role-users` | `users.roles` | 角色分配页的账号列表（只含昵称 / 用户名 / 角色，不含邮箱余额） |
+| POST | `/api/admin/role-create` | 超管 | 新建自定义角色 |
+| POST | `/api/admin/role-update` | 超管 | 改自定义角色（内置角色拒绝） |
+| POST | `/api/admin/role-delete` | 超管 | 删除未被使用的自定义角色 |
+| POST | `/api/admin/user-roles-set` | `users.roles` | 覆盖设置用户的多个角色；不能越权分配 |
+| POST | `/api/admin/user-role-set` | `users.roles` | 旧单角色接口，`roleId=null` 表示只保留普通用户默认身份 |
 
 ```jsonc
-// POST /api/admin/role-update
-{ "roleId": "role_xxx", "permissions": ["rooms.*", "orders.read"] }
+// POST /api/admin/role-create / role-update（role-update 多传 roleId）
+{
+  "name": "客服",
+  "description": "接待用户",
+  "permissions": ["users.read", "users.invite"],
+  "grantsVip": false,
+  "grantsBroadcast": false,
+  "grantsExternalSource": false
+}
 
-// POST /api/admin/user-role-set
-{ "userId": "u_xxx", "roleId": "role_xxx" }
+// POST /api/admin/user-roles-set
+{ "userId": "u_xxx", "roleIds": ["member", "broadcaster"] }
 ```
 
 权限点：`system.*`、`users.*`、`stats.read`、`rooms.*`、`moderation.*`、`recordings.*`、`withdrawals.*`、`orders.read`、`audit.read`，`*` 表示全部。

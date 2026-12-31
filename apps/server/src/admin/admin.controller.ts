@@ -113,30 +113,6 @@ export class AdminController {
     return this.admin.setUserEnabled(body.userId, body.enabled, req.user!.sub);
   }
 
-  /** 读取账号级后台权限（RBAC 页勾选展示） */
-  @Get("user-perms")
-  @UseGuards(SuperAdminGuard)
-  getUserPerms(@Query("userId") userId: string) {
-    return this.admin.getUserPerms(userId);
-  }
-
-  /** 覆盖保存账号级后台权限（RBAC 页勾选保存） */
-  @Post("user-perms-set")
-  @UseGuards(SuperAdminGuard)
-  setUserPerms(
-    @Req() req: AuthedRequest,
-    @Body() body: { userId: string; perms: string[] },
-  ) {
-    return this.admin.setUserPerms(body.userId, body.perms, req.user!.sub);
-  }
-
-  /** 清空账号级后台权限（回落角色/无权限） */
-  @Post("user-perms-clear")
-  @UseGuards(SuperAdminGuard)
-  clearUserPerms(@Req() req: AuthedRequest, @Body() body: { userId: string }) {
-    return this.admin.clearUserPerms(body.userId, req.user!.sub);
-  }
-
   /** 批量封禁 / 全站禁言（权限同 user-flag） */
   @Post("users-batch-flag")
   @AdminPermAny("users.ban", "users.mute")
@@ -379,41 +355,49 @@ export class AdminController {
     return { url: buildJumpSsoUrl(token) };
   }
 
+  /** 角色列表：角色管理页（超管）和角色分配页（users.roles）都要读 */
   @Get("roles")
-  @UseGuards(SuperAdminGuard)
+  @AdminPerm("users.roles")
   roles() {
     return this.admin.listRoles();
   }
 
+  /** 角色分配页的账号列表（只含分配角色所需字段，不暴露邮箱 / 余额） */
+  @Get("role-users")
+  @AdminPerm("users.roles")
+  roleUsers() {
+    return this.admin.listRoleAssignUsers();
+  }
+
+  @Post("role-create")
+  @UseGuards(SuperAdminGuard)
+  roleCreate(@Req() req: AuthedRequest, @Body() body: Record<string, unknown>) {
+    return this.admin.createRole(body ?? {}, req.user!.sub);
+  }
+
   @Post("role-update")
   @UseGuards(SuperAdminGuard)
-  roleUpdate(@Body() body: { roleId: string; permissions: string[] }) {
-    return this.admin.updateRole(body.roleId, body.permissions);
+  roleUpdate(@Req() req: AuthedRequest, @Body() body: Record<string, unknown>) {
+    return this.admin.updateRole(String(body?.roleId ?? body?.id ?? ""), body ?? {}, req.user!.sub);
   }
 
   @Post("role-delete")
   @UseGuards(SuperAdminGuard)
-  roleDelete(@Body() body: { roleId: string }) {
-    return this.admin.deleteRole(body.roleId);
-  }
-
-  @Get("user-roles")
-  @UseGuards(SuperAdminGuard)
-  userRoles() {
-    return this.admin.listUserRoles();
-  }
-
-  /** RBAC 页「已有分配」用：user_id -> 展示名（昵称/用户名） */
-  @Get("user-roles-detail")
-  @UseGuards(SuperAdminGuard)
-  userRolesDetail() {
-    return this.admin.listUserRoleUsers();
+  roleDelete(@Req() req: AuthedRequest, @Body() body: { roleId?: string }) {
+    return this.admin.deleteRole(body?.roleId ?? "", req.user!.sub);
   }
 
   @Post("user-role-set")
-  @UseGuards(SuperAdminGuard)
-  userRoleSet(@Body() body: { userId: string; roleId: string | null }) {
-    return this.admin.setUserRole(body.userId, body.roleId);
+  @AdminPerm("users.roles")
+  userRoleSet(@Req() req: AuthedRequest, @Body() body: { userId: string; roleId: string | null }) {
+    return this.admin.setUserRole(body.userId, body.roleId, req.user!.sub);
+  }
+
+  /** 账号多角色分配（角色分配页 / 用户管理弹窗用） */
+  @Post("user-roles-set")
+  @AdminPerm("users.roles")
+  userRolesSet(@Req() req: AuthedRequest, @Body() body: { userId: string; roleIds?: string[] }) {
+    return this.admin.setUserRolesForUser(body.userId, body.roleIds ?? [], req.user!.sub);
   }
 
   @Get("audit")

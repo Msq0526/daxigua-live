@@ -6,7 +6,8 @@ import { get, post } from "../../lib/api";
 import { downloadCsv } from "../../lib/csv";
 import { batchResultText, useSelection, type BatchResult } from "../../lib/use-selection";
 import { useAuth } from "../../context/AuthContext";
-import { ROLE_LABELS, hasAdminPerm, permissionLabel, roleLabel } from "./permission-labels";
+import { hasAdminPerm } from "./permission-labels";
+import AssignRolesModal, { type RoleDef } from "./RoleAssignModal";
 
 const PAGE_SIZE = 20;
 
@@ -22,6 +23,10 @@ interface AdminUser {
   isSuperAdmin: boolean;
   coins: number;
   createdAt: number;
+  /** 有效角色（含普通用户默认身份、VIP 自动会员） */
+  roles?: { id: string; name: string; description?: string; auto?: boolean }[];
+  /** 手动分配的角色（角色分配弹窗回显） */
+  manualRoleIds?: string[];
   /** 注册时填的邀请码；没填是空串 */
   inviteCode?: string;
   /** 是否有本地密码（OAuth 独立账号无密码） */
@@ -246,65 +251,34 @@ export default function AdminUsers() {
   const [batchMsg, setBatchMsg] = useState("");
   const [passwordFilter, setPasswordFilter] = useState<PasswordFilter>("all");
   const [passwordPolicyOn, setPasswordPolicyOn] = useState(false);
-  const [userRoles, setUserRoles] = useState<Record<string, string>>({});
-  const [roleNames, setRoleNames] = useState<Record<string, string>>({});
-  const [userPerms, setUserPerms] = useState<Record<string, string[]>>({});
+  const [roleDefs, setRoleDefs] = useState<RoleDef[]>([]);
+  const [assigning, setAssigning] = useState<AdminUser | null>(null);
   const { selected, toggle, toggleAll, clear, allChecked } = useSelection();
   // 封禁 / 禁言是两个权限点：没有对应权限的不显示按钮（服务端同样会拒）。有封禁权限的默认也能禁言
-  const { user: me } = useAuth();
+  const { user: me, isSuperAdmin } = useAuth();
   const canBan = hasAdminPerm(me?.permissions, "users.ban");
   const canMute = canBan || hasAdminPerm(me?.permissions, "users.mute");
-
-  /** 权限列数据：逐账号 GET /admin/user-perms?userId= 拿账号级后台权限（超管恒有全部，跳过） */
-  const loadPerms = (users: AdminUser[]) => {
-    Promise.all(
-      users
-        .filter((u) => !u.isSuperAdmin)
-        .map((u) =>
-          get<{ perms: string[] }>(`/admin/user-perms?userId=${u.id}`)
-            .then((r) => ({ id: u.id, perms: r.perms }))
-            .catch(() => ({ id: u.id, perms: [] })),
-        ),
-    )
-      .then((list) => {
-        const map: Record<string, string[]> = {};
-        list.forEach((item) => {
-          map[item.id] = item.perms;
-        });
-        setUserPerms(map);
-      })
-      .catch(() => undefined);
-  };
+  const canAssignRoles = isSuperAdmin || hasAdminPerm(me?.permissions, "users.roles");
 
   const load = () =>
     get<AdminUser[]>("/admin/users")
-      .then((users) => {
-        setUsers(users);
-        loadPerms(users);
-      })
+      .then((users) => setUsers(users))
       .catch(() => undefined);
-
-  /** 角色列数据：GET /admin/roles 做 id->名映射，GET /admin/user-roles 做 userId->roleId 映射 */
-  const loadRoles = () => {
-    get<{ roleId: string }[]>("/admin/roles")
-      .then((rs) => {
-        const map: Record<string, string> = { super_admin: ROLE_LABELS.super_admin };
-        rs.forEach((r) => {
-          map[r.roleId] = roleLabel(r.roleId);
-        });
-        setRoleNames(map);
-      })
-      .catch(() => undefined);
-    get<Record<string, string>>("/admin/user-roles").then(setUserRoles).catch(() => undefined);
-  };
 
   useEffect(() => {
     void load();
-    void loadRoles();
     get<{ passwordPolicyEnabled?: boolean }>("/system/features")
       .then((f) => setPasswordPolicyOn(f.passwordPolicyEnabled === true))
       .catch(() => undefined);
   }, []);
+
+  // 角色定义：超管或有「分配角色」权限的账号都能读（角色分配弹窗要用）
+  useEffect(() => {
+    if (!canAssignRoles) return;
+    get<RoleDef[]>("/admin/roles")
+      .then((rs) => setRoleDefs(Array.isArray(rs) ? rs : []))
+      .catch(() => undefined);
+  }, [canAssignRoles]);
 
   const flag = async (userId: string, field: "banned" | "muted", value: boolean) => {
     await post("/admin/user-flag", { userId, field, value });
@@ -470,7 +444,6 @@ export default function AdminUsers() {
             <th>邀请码</th>
             <th>余额</th>
             <th>角色</th>
-            <th>权限</th>
             <th>状态</th>
             <th>密码强度</th>
             <th>注册时间</th>
@@ -480,7 +453,7 @@ export default function AdminUsers() {
         <tbody>
           {shown.length === 0 && (
             <tr>
-              <td className="table-empty" colSpan={11}>
+              <td className="table-empty" colSpan={10}>
                 没有匹配的用户
               </td>
             </tr>
@@ -522,26 +495,22 @@ export default function AdminUsers() {
               </td>
               <td>⭐ {u.coins}</td>
               <td>
-                {userRoles[u.id] ? (
-                  <span className="badge">{roleNames[userRoles[u.id]] ?? roleLabel(userRoles[u.id])}</span>
-                ) : (
-                  <span className="muted">—</span>
-                )}
-              </td>
-              <td>
-                {u.isSuperAdmin ? (
-                  <span className="badge badge-ok">全部（超管）</span>
-                ) : (userPerms[u.id] ?? []).length > 0 ? (
-                  <span
-                    className="badge"
-                    title={(userPerms[u.id] ?? []).map((p) => permissionLabel(p)).join("、")}
-                    style={{ cursor: "help" }}
-                  >
-                    {(userPerms[u.id] ?? []).length} 项权限
-                  </span>
-                ) : (
-                  <span className="muted">—</span>
-                )}
+                <div className="flex wrap" style={{ gap: 4 }}>
+                  {(u.roles ?? []).length > 0 ? (
+                    (u.roles ?? []).map((r) => (
+                      <span
+                        key={r.id}
+                        className={`badge ${r.id === "super_admin" ? "badge-ok" : ""}`}
+                        title={r.description || r.name}
+                      >
+                        {r.name}
+                        {r.auto && r.id !== "user" ? "（自动）" : ""}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="muted">—</span>
+                  )}
+                </div>
               </td>
               <td>
                 {u.isSuperAdmin ? (
@@ -583,6 +552,20 @@ export default function AdminUsers() {
                   <button className="btn btn-sm" onClick={() => setEditing(u)}>
                     编辑
                   </button>
+                  {canAssignRoles && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setAssigning(u);
+                        // 角色定义可能刚在「角色管理」里改过，打开弹窗前再取一次
+                        get<RoleDef[]>("/admin/roles")
+                          .then((rs) => setRoleDefs(Array.isArray(rs) ? rs : []))
+                          .catch(() => undefined);
+                      }}
+                    >
+                      角色
+                    </button>
+                  )}
                   {u.isSuperAdmin ? (
                     <button
                       className={`btn btn-sm ${u.disabled ? "btn-danger" : ""}`}
@@ -633,6 +616,17 @@ export default function AdminUsers() {
       />
       {editing && (
         <EditUserModal user={editing} onClose={() => setEditing(null)} onSaved={load} />
+      )}
+      {assigning && (
+        <AssignRolesModal
+          user={assigning}
+          roles={roleDefs}
+          onClose={() => setAssigning(null)}
+          onSaved={() => {
+            setAssigning(null);
+            load();
+          }}
+        />
       )}
     </div>
   );

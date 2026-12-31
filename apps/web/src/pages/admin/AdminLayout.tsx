@@ -11,6 +11,7 @@ import { hasAdminPerm } from "./permission-labels";
 const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }> = [
   { to: "/admin", label: "📊 概览", end: true, perms: ["stats.read"] },
   { to: "/admin/users", label: "👤 用户管理", perms: ["users.read"] },
+  { to: "/admin/roles", label: "🎭 角色与权限", perms: ["users.roles"] },
   { to: "/admin/invites", label: "🎟️ 邀请统计", perms: ["users.read", "users.invite"] },
   { to: "/admin/rooms", label: "📺 房间管理", perms: ["rooms.read"] },
   { to: "/admin/withdrawals", label: "💸 提现管理", perms: ["withdrawals.read"] },
@@ -23,7 +24,6 @@ const LINKS: Array<{ to: string; label: string; end?: boolean; perms: string[] }
     perms: ["content.read", "content.import", "rooms.health"],
   },
   { to: "/admin/videos", label: "🎬 视频库", perms: ["content.upload", "content.audit"] },
-  { to: "/admin/rbac", label: "🔐 权限管理", perms: ["*"] },
   { to: "/admin/broadcast-apps", label: "📋 开播申请", perms: ["users.perms"] },
   {
     to: "/admin/moderation",
@@ -82,9 +82,12 @@ export default function AdminLayout() {
     location.pathname === "/admin/content" &&
     new URLSearchParams(location.search).get("tab") === "videos" &&
     visible(["content.upload", "content.audit"]);
+  // 旧的「权限管理」页（/admin/rbac）已合并到「角色与权限」，保留重定向入口
+  const legacyRbacRedirect = location.pathname === "/admin/rbac" && visible(["users.roles"]);
   const pageAllowed =
     isSuperAdmin ||
     legacyVideosRedirect ||
+    legacyRbacRedirect ||
     LINKS.some(
       (l) =>
         visible(l.perms) &&
@@ -96,7 +99,7 @@ export default function AdminLayout() {
       <div className="status-page">
         <span className="status-icon">🔒</span>
         <h2>后台没有分配给你的权限</h2>
-        <p className="muted">请联系超级管理员在「权限管理」里为你的账号分配权限</p>
+        <p className="muted">请联系超级管理员在「角色与权限」里为你的账号分配角色</p>
         <Link className="btn btn-primary" to="/">
           返回首页
         </Link>

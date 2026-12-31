@@ -1,14 +1,16 @@
 import { cached, invalidateCache } from "./cache";
 import { q, q1 } from "./mysql";
+import { getUserRoleCapabilities } from "./role-store";
 
 /**
- * 用户级权限（与 RBAC 角色权限相互独立）：
+ * 用户级权限（功能权益）：
  *   broadcast       可开播（建房 / 推流）
  *   external_source 可添加免费直播源
- * 存 MySQL user_permissions 表（联合主键 user_id+perm）；
+ * 来源两处：账号级授权 user_permissions（联合主键 user_id+perm）和角色带的权益
+ * （主播角色给 broadcast、自定义角色可带 external_source）；两边合并生效。
  * is_super_admin=1 恒有全部权限。
  * 进程内缓存 10s（与 admin.ts 的 resolveAdmin 同款 cached 模式）；
- * 授权变更后调 invalidateUserPerms(userId) 立即生效。
+ * 授权/角色变更后调 invalidateUserPerms(userId) 立即生效。
  */
 export const USER_PERMS = ["broadcast", "external_source"] as const;
 export type UserPerm = (typeof USER_PERMS)[number];
@@ -19,19 +21,23 @@ export interface UserPermContext {
 }
 
 async function loadUserPermContext(userId: string): Promise<UserPermContext> {
-  const user = await q1<{ is_super_admin: number }>(
-    "SELECT is_super_admin FROM users WHERE id = ? LIMIT 1",
+  const user = await q1<{ is_super_admin: number; role_id?: string | null }>(
+    "SELECT is_super_admin, role_id FROM users WHERE id = ? LIMIT 1",
     [userId],
   );
   if (!user) return { isSuperAdmin: false, perms: [] };
-  if (Number(user.is_super_admin) === 1) {
+  if (Number(user.is_super_admin) === 1 || user.role_id === "super_admin") {
     return { isSuperAdmin: true, perms: [...USER_PERMS] };
   }
-  const rows = await q<{ perm: string }>(
-    "SELECT perm FROM user_permissions WHERE user_id = ?",
-    [userId],
-  );
-  return { isSuperAdmin: false, perms: rows.map((r) => r.perm) };
+  const [rows, roleCaps] = await Promise.all([
+    q<{ perm: string }>("SELECT perm FROM user_permissions WHERE user_id = ?", [userId]),
+    getUserRoleCapabilities(userId),
+  ]);
+  // 账号级授权 + 角色带的权益（主播角色直接给 broadcast、自定义角色可带 external_source）
+  const perms = new Set(rows.map((r) => r.perm));
+  if (roleCaps.broadcast) perms.add("broadcast");
+  if (roleCaps.externalSource) perms.add("external_source");
+  return { isSuperAdmin: false, perms: [...perms] };
 }
 
 export async function getUserPermContext(userId: string): Promise<UserPermContext> {

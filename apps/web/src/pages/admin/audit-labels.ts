@@ -51,6 +51,10 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   admin_balance_adjust: "调整用户余额",
   user_admin_perms_set: "设置账号级权限",
   user_admin_perms_clear: "清除账号级权限",
+  user_roles_set: "设置用户角色",
+  role_create: "新增角色",
+  role_update: "修改角色",
+  role_delete: "删除角色",
   user_banned_true: "封禁用户",
   user_banned_false: "解封用户",
   user_muted_true: "禁言用户",
@@ -120,6 +124,8 @@ export function auditActionLabel(action: string): string {
 /** detail 字段名 -> 中文 */
 const FIELD_LABELS: Record<string, string> = {
   userId: "用户ID",
+  roleId: "角色ID",
+  roleIds: "角色列表",
   roomId: "房间ID",
   recordingId: "录播ID",
   orderId: "订单ID",

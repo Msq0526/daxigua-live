@@ -517,7 +517,9 @@ export default function AdminOverview() {
                 <td>
                   {u.vipActive ? (
                     <span className="badge badge-ok">
-                      👑 生效中 · {fmtTime(u.vipExpiresAt)} 到期
+                      {u.vipExpiresAt >= 4102444800000
+                        ? "👑 生效中 · 永久"
+                        : `👑 生效中 · ${fmtTime(u.vipExpiresAt)} 到期`}
                     </span>
                   ) : (
                     <span className="muted small">普通用户</span>

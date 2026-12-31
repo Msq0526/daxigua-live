@@ -88,6 +88,23 @@ describe("resolveAdmin（MySQL 角色解析 + 10s 进程内缓存）", () => {
     expect(ctx).toEqual({ isSuperAdmin: false, permissions: [] });
     expect(db.q1).toHaveBeenCalledTimes(1);
   });
+
+  it("多角色：角色权限并集生效，不再读账号级权限表", async () => {
+    mockRoleLookup(null, 0);
+    db.q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes("FROM user_roles")) {
+        return [{ permissions: JSON.stringify(["rooms.*"]) }, { permissions: JSON.stringify(["users.read"]) }];
+      }
+      // 旧的账号级权限表就算有数据也不再参与解析
+      if (s.includes("FROM user_admin_permissions")) return [{ perm: "users.ban" }];
+      return [];
+    });
+    expect(await resolveAdmin("u_multi")).toEqual({
+      isSuperAdmin: false,
+      permissions: ["rooms.*", "users.read"],
+    });
+  });
 });
 
 /**
@@ -110,12 +127,6 @@ describe("isAdminUser / hasAdminAccess", () => {
 
   it("已注销用户（查无此人）→ 非管理员", async () => {
     expect(await isAdminUser("u_ghost")).toBe(false);
-  });
-
-  it("账号级权限键（非超管）→ 管理员", async () => {
-    mockRoleLookup(null, 0);
-    db.q.mockResolvedValue([{ perm: "rooms.*" }]);
-    expect(await isAdminUser("u_limited")).toBe(true);
   });
 
   it("角色带权限 → 管理员；角色权限为空 → 非管理员", async () => {
@@ -183,9 +194,6 @@ describe("「房管」权限点（moderation.room）：只在直播间里有效�
     invalidateCache();
     mockRoleLookup(null, 0);
     expect(await adminHasAnyPerm("u_plain", ["users.ban", "users.mute"])).toBe(false);
-    // 账号级权限（直接勾选的）同样算
-    db.q.mockResolvedValueOnce([{ perm: "users.ban" }]);
-    expect(await adminHasAnyPerm("u_granted", ["users.ban", "users.mute"])).toBe(true);
     // 超管不看点
     expect(await adminHasAnyPerm("u_env_admin", ["anything.here"])).toBe(true);
   });

@@ -56,12 +56,13 @@ describe("hasPerm（用户级权限 + 10s 进程内缓存）", () => {
     mockPermLookup(0, ["broadcast"]);
     await hasPerm("u_1", "broadcast");
     expect(db.q).toHaveBeenCalledTimes(1);
-    expect(db.q1).toHaveBeenCalledTimes(1);
+    // q1：users 一次 + 角色权益（broadcast/external_source）一次
+    expect(db.q1).toHaveBeenCalledTimes(2);
 
     const again = await hasPerm("u_1", "broadcast");
     expect(again).toBe(true);
     expect(db.q).toHaveBeenCalledTimes(1);
-    expect(db.q1).toHaveBeenCalledTimes(1);
+    expect(db.q1).toHaveBeenCalledTimes(2);
   });
 
   it("invalidateUserPerms(userId) 后重新读取到最新授权", async () => {
@@ -74,6 +75,19 @@ describe("hasPerm（用户级权限 + 10s 进程内缓存）", () => {
 
     expect(await hasPerm("u_1", "broadcast")).toBe(true);
     expect(db.q).toHaveBeenCalledTimes(2);
+  });
+
+  it("主播角色直接给开播权限（不依赖 user_permissions 单独授权）", async () => {
+    db.q.mockResolvedValue([]);
+    db.q1.mockImplementation(async (sql: string) => {
+      if (String(sql).includes("FROM users")) return { is_super_admin: 0, role_id: null };
+      if (String(sql).includes("MAX(r.grants_vip)")) {
+        return { vip: 0, broadcast: 1, external_source: 0 };
+      }
+      return null;
+    });
+    expect(await hasPerm("u_broadcaster", "broadcast")).toBe(true);
+    expect(await hasPerm("u_broadcaster", "external_source")).toBe(false);
   });
 
   it("用户不存在 → 无任何权限", async () => {

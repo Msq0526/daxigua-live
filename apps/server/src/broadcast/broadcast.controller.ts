@@ -52,7 +52,7 @@ export class BroadcastController {
     return this.broadcast.review(body.id, { approve: !!body.approve, reason: body.reason }, req.user!.sub);
   }
 
-  /** 后台权限管理小表（admin）：全部用户 + broadcast/external_source 勾选状态 */
+  /** 后台开播 / 直播源权限小表（admin）：全部用户 + broadcast/external_source 勾选状态 */
   @Get("user-perms")
   @AdminPerm("users.perms")
   @UseGuards(RequireAdminGuard, AdminPermGuard)

@@ -7,6 +7,7 @@ import { exec, q, q1 } from "../common/mysql";
 import { redis } from "../common/redis";
 import { signJwt } from "../common/jwt";
 import { invalidateAdminContext, resolveAdmin } from "../common/admin";
+import { listEffectiveRolesForUsers } from "../common/role-store";
 import { getUserPermKeys } from "../common/user-perms";
 import { emailFormatOk, genCode, hashCode, mailerReady, sendVerifyCode } from "../common/mailer";
 import { getInviteCode, INVITE_CODE_RE, normalizeInviteCode } from "../common/invite-store";
@@ -84,6 +85,11 @@ export class AuthService {
       await exec("UPDATE users SET is_super_admin = 1, role_id = 'super_admin' WHERE id = ?", [
         created.id,
       ]);
+      // 新角色体系里超管也要有一条 super_admin 角色（角色管理页/权限分配页才能看到）
+      await exec(
+        "INSERT IGNORE INTO user_roles (user_id, role_id, granted_by, created_at) VALUES (?, 'super_admin', NULL, ?)",
+        [created.id, Date.now()],
+      );
       // 保持「每次写 adminUserRoles 必失效缓存」的不变量（见 common/admin.ts）
       invalidateAdminContext(created.id);
       await r.set(Keys.systemSetupDone, "1");
@@ -307,18 +313,22 @@ export class AuthService {
   async me(userId: string) {
     const user = await getUserById(userId);
     if (!user) return null;
-    const [admin, userPermKeys] = await Promise.all([
+    const [admin, userPermKeys, roleMap] = await Promise.all([
       resolveAdmin(userId),
       getUserPermKeys(userId),
+      listEffectiveRolesForUsers([userId]),
     ]);
     // RBAC 角色权限与用户级权限（broadcast/external_source）合并下发，前端据此控制入口显隐
     const merged = Array.from(new Set([...admin.permissions, ...userPermKeys]));
+    const roles = roleMap.get(userId) ?? [];
     const { getActiveBadge } = await import("../common/level-store");
     const levelBadge = await getActiveBadge(userId).catch(() => "");
     return {
       ...toProfile(user),
       isSuperAdmin: admin.isSuperAdmin,
-      roleId: (await this.roleId(userId)) ?? undefined,
+      // 兼容旧字段：主角色 id（超级管理员优先，其次按角色列表顺序）；新客户端用 roles
+      roleId: roles.find((r) => r.id === "super_admin")?.id ?? roles[0]?.id,
+      roles,
       permissions: merged,
       levelBadge,
     };
@@ -437,11 +447,6 @@ export class AuthService {
       permissions: admin.permissions,
       tv: user.tokenVersion + 1,
     });
-  }
-
-  async roleId(userId: string): Promise<string | null> {
-    const { redis } = await import("../common/redis");
-    return redis().hget("admin:user_roles", userId);
   }
 
   async guest(): Promise<{ guestId: string }> {

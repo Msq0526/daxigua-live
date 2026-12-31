@@ -4,6 +4,7 @@ import { genId } from "../common/audit";
 import { BizException } from "../common/errors";
 import { signJwt, verifyJwt } from "../common/jwt";
 import { q, q1 } from "../common/mysql";
+import { userHasVipRole } from "../common/role-store";
 import { withPlayToken } from "../common/play-session";
 import { config } from "../config/config";
 import {
@@ -154,13 +155,16 @@ interface ChannelRow {
  * 无 token / token 无效 / 会员过期 → 403「会员无效」（壳上表现为订阅失败）。
  * 生产环境建议：独立 token 表（可吊销）+ HTTPS + 访问日志脱敏，见 docs/TVBox接入.md。
  */
-/** 会员判定：memberships 存在未过期记录（与 VipService.isVipActive 同一口径） */
+/** 会员判定：memberships 存在未过期记录，或账号挂了带会员权益的角色（与 VipService 同一口径） */
 async function memberActive(userId: string): Promise<boolean> {
-  const row = await q1<{ n: string | number }>(
-    "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
-    [userId, Date.now()],
-  );
-  return Number(row?.n ?? 0) > 0;
+  const [row, roleVip] = await Promise.all([
+    q1<{ n: string | number }>(
+      "SELECT COUNT(*) AS n FROM memberships WHERE user_id = ? AND expires_at > ? LIMIT 1",
+      [userId, Date.now()],
+    ),
+    userHasVipRole(userId),
+  ]);
+  return Number(row?.n ?? 0) > 0 || roleVip;
 }
 
 /**

@@ -2,12 +2,12 @@
  * 管理后台 RBAC 中英映射：权限点 / 角色 id -> 中文描述。
  *
  * 权限点由服务端逐路由强制校验（各管理控制器的 @AdminPerm），超级管理员恒放行。
- * 通配键（users.* / rooms.* …，即后端 DEFAULT_ADMIN_PERMISSIONS 的 9 项）覆盖同前缀的全部细项；
+ * 通配键（users.* / rooms.* …）覆盖同前缀的全部细项；
  * 细项可以单独授予（例如只给「提现审核」里的「查看」）。
  * 没有列在这里的键在服务端默认只有超管能调。
  */
 
-/** 可分配的权限点：先是 9 个通配键（与后端 DEFAULT_ADMIN_PERMISSIONS 对齐），再是各前缀下的细项 */
+/** 角色可配置的权限点：先是各前缀的通配键，再是各模块细项 */
 export const PERMISSION_OPTIONS = [
   "system.*",
   "system.config",
@@ -25,6 +25,7 @@ export const PERMISSION_OPTIONS = [
   "users.transactions",
   "users.perms",
   "users.invite",
+  "users.roles",
   "stats.read",
   "rooms.*",
   "rooms.read",
@@ -87,7 +88,7 @@ const GROUP_ORDER = [
 ] as const;
 
 const GROUP_META: Record<string, { label: string; desc: string }> = {
-  users: { label: "用户管理", desc: "账号、封禁、禁言、余额、邀请码、开播审批" },
+  users: { label: "用户管理", desc: "账号、封禁、禁言、余额、邀请码、分配角色、开播审批" },
   rooms: { label: "直播间管理", desc: "房间查看、改删封禁、标签、频道巡检" },
   moderation: { label: "内容治理", desc: "举报、敏感词、弹幕、瓜圈、私密通话监看、房管" },
   content: { label: "内容管理", desc: "影视库、直播源/订阅导入、视频库上传与审计" },
@@ -144,6 +145,7 @@ export const PERMISSION_LABELS: Record<string, string> = {
   "users.transactions": "用户管理 › 查看用户资金流水",
   "users.perms": "用户管理 › 审批开播 / 源管理权限",
   "users.invite": "用户管理 › 邀请码（新建 / 改备注 / 停用）",
+  "users.roles": "用户管理 › 分配角色（给账号分配 / 移除角色）",
   "stats.read": "查看统计",
   "rooms.*": "直播间管理",
   "rooms.read": "直播间管理 › 查看直播间",
@@ -179,6 +181,9 @@ export const PERMISSION_LABELS: Record<string, string> = {
 export const ROLE_LABELS: Record<string, string> = {
   super_admin: "超级管理员",
   admin: "管理员",
+  member: "会员",
+  broadcaster: "主播",
+  user: "普通用户",
   moderator: "内容治理员",
 };
 

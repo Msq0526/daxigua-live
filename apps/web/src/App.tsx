@@ -41,7 +41,7 @@ const AdminWithdrawals = lazy(() => import("./pages/admin/AdminWithdrawals"));
 const AdminOrders = lazy(() => import("./pages/admin/AdminOrders"));
 const AdminRecordings = lazy(() => import("./pages/admin/AdminRecordings"));
 const AdminPvRecordings = lazy(() => import("./pages/admin/AdminPvRecordings"));
-const AdminRBAC = lazy(() => import("./pages/admin/AdminRBAC"));
+const AdminRoles = lazy(() => import("./pages/admin/AdminRoles"));
 const AdminBroadcastApps = lazy(() => import("./pages/admin/AdminBroadcastApps"));
 const AdminAudit = lazy(() => import("./pages/admin/AdminAudit"));
 const AdminModeration = lazy(
@@ -173,13 +173,15 @@ function Shell() {
           <Route path="/admin" element={<AdminLayout />}>
             <Route index element={<AdminOverview />} />
             <Route path="users" element={<AdminUsers />} />
+            <Route path="roles" element={<AdminRoles />} />
+            {/* 旧的「权限管理」页：账号级权限已取消，统一到「角色与权限」 */}
+            <Route path="rbac" element={<Navigate to="/admin/roles" replace />} />
             <Route path="invites" element={<AdminInvites />} />
             <Route path="rooms" element={<AdminRooms />} />
             <Route path="withdrawals" element={<AdminWithdrawals />} />
             <Route path="orders" element={<AdminOrders />} />
             <Route path="recordings" element={<AdminRecordings />} />
             <Route path="pv-recordings" element={<AdminPvRecordings />} />
-            <Route path="rbac" element={<AdminRBAC />} />
             <Route path="broadcast-apps" element={<AdminBroadcastApps />} />
             <Route path="moderation" element={<AdminModeration />} />
             <Route path="audit" element={<AdminAudit />} />

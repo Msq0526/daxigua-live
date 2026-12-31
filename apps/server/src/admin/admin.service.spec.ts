@@ -7,10 +7,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * - 权限：RequireAdminGuard 对普通用户/游客拒绝（no_permission / not_authenticated），超管放行
  * - gift-stats 聚合排序（coins 倒序 + rank）与 overview-v2 字段齐全
  */
+const txConn = vi.hoisted(() => ({
+  execute: vi.fn(async (_sql: string, _params: unknown[] = []) => ({ affectedRows: 1 })),
+}));
 const db = vi.hoisted(() => ({
   q: vi.fn(async (_sql: string, _params: unknown[] = []) => [] as unknown[]),
   q1: vi.fn(async (_sql: string, _params: unknown[] = []) => null as unknown),
   exec: vi.fn(async (_sql: string, _params: unknown[] = []) => ({ affectedRows: 1 })),
+  tx: vi.fn(async (fn: (conn: typeof txConn) => Promise<unknown>) => fn(txConn)),
 }));
 
 vi.mock("../common/mysql", () => db);
@@ -441,6 +445,7 @@ describe("AdminService 邀请码", () => {
     updated_at: number;
   }
   let codes: Map<string, Row>;
+  const userRoleRows = new Map<string, string[]>();
   const row = (code: string, over: Partial<Row> = {}): Row => ({
     code,
     remark: "",
@@ -454,6 +459,7 @@ describe("AdminService 邀请码", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     codes = new Map();
+    userRoleRows.clear();
     db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
       const s = String(sql);
       if (s.includes("FROM invite_codes WHERE code")) return codes.get(String(params[0])) ?? null;
@@ -465,6 +471,9 @@ describe("AdminService 邀请码", () => {
     });
     db.q.mockImplementation(async (sql: string) => {
       const s = String(sql);
+      if (s.includes("FROM user_roles WHERE user_id")) {
+        return (userRoleRows.get("u_admin") ?? []).map((role_id) => ({ role_id }));
+      }
       if (s.includes("FROM invite_codes ORDER BY")) return [...codes.values()];
       if (s.includes("GROUP BY u.invite_code")) {
         return [
@@ -517,6 +526,15 @@ describe("AdminService 邀请码", () => {
       message: "每个账号只能创建一个邀请码",
     });
     expect(db.exec).not.toHaveBeenCalled();
+  });
+
+  it("管理员角色也不受创建数量限制：已有自己创建的码时仍可再建", async () => {
+    userRoleRows.set("u_admin", ["admin"]);
+    codes.set("PROMO2026", row("PROMO2026", { created_by: "u_admin" }));
+    const rec = await svc().createInviteCode({ code: "SECOND" }, "u_admin");
+    expect(rec).toMatchObject({ code: "SECOND", createdBy: "u_admin" });
+    const [sql] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).not.toContain("WHERE NOT EXISTS");
   });
 
   it("超管不受创建数量限制：已有自己创建的码时仍可再建", async () => {
@@ -804,5 +822,164 @@ describe("AdminService.addSensitiveWord：先校验再保存", () => {
       message: "敏感词最多 2000 条",
     });
     expect(words().size).toBe(2000);
+  });
+});
+
+describe("AdminService 角色管理", () => {
+  const roleRow = (id: string, over: Record<string, unknown> = {}) => ({
+    id,
+    name: id,
+    description: "",
+    permissions: "[]",
+    grants_vip: 0,
+    grants_broadcast: 0,
+    grants_external_source: 0,
+    is_system: 0,
+    sort_order: 100,
+    created_at: 1,
+    ...over,
+  });
+  const userRow = (over: Record<string, unknown> = {}) => ({
+    id: "u_1",
+    username: "u1",
+    name: "U1",
+    email: null,
+    password_hash: "h",
+    avatar_url: null,
+    oauth_id: null,
+    oauth_name: null,
+    banned: 0,
+    muted: 0,
+    disabled: 0,
+    role_id: null,
+    is_super_admin: 0,
+    created_at: "1",
+    ...over,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invalidateCache();
+    db.q.mockResolvedValue([]);
+    db.q1.mockResolvedValue(null);
+    db.exec.mockResolvedValue({ affectedRows: 1 });
+    txConn.execute.mockResolvedValue({ affectedRows: 1 });
+  });
+
+  it("新建自定义角色：名称/说明去空白、权限去重，记审计", async () => {
+    db.q1.mockResolvedValueOnce({ n: "0" });
+    const role = await svc().createRole(
+      {
+        name: " 客服 ",
+        description: " 接待用户 ",
+        permissions: ["users.read", "users.read", " rooms.* "],
+        grantsVip: true,
+      },
+      "admin_1",
+    );
+    expect(role).toMatchObject({
+      name: "客服",
+      description: "接待用户",
+      permissions: ["users.read", "rooms.*"],
+      grantsVip: true,
+      isSystem: false,
+    });
+    const [sql, params] = db.exec.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("INSERT INTO roles");
+    expect(params[1]).toBe("客服");
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith(
+      "role_create",
+      "admin_1",
+      expect.objectContaining({ name: "客服" }),
+    );
+  });
+
+  it("内置角色不能修改、不能删除", async () => {
+    db.q1.mockResolvedValue(roleRow("admin", { name: "管理员", is_system: 1 }));
+    await expect(svc().updateRole("admin", { name: "新名字" }, "admin_1")).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+    });
+    await expect(svc().deleteRole("admin", "admin_1")).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+    });
+  });
+
+  it("删除还在使用的自定义角色：拒绝并说明使用人数", async () => {
+    db.q1
+      .mockResolvedValueOnce(roleRow("role_ops"))
+      .mockResolvedValueOnce({ n: "2" });
+    await expect(svc().deleteRole("role_ops", "admin_1")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: expect.stringContaining("2 个账号"),
+    });
+  });
+
+  it("账号可以一次分配多个角色，覆盖保存并记审计", async () => {
+    db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const s = String(sql);
+      if (s.includes("FROM users WHERE id")) return userRow();
+      if (s.includes("FROM roles WHERE id")) return roleRow(String(params[0]), { is_system: 1 });
+      return null;
+    });
+    const out = await svc().setUserRolesForUser("u_1", ["member", "broadcaster"], "admin_1");
+    expect(out).toEqual({ ok: true, roleIds: ["member", "broadcaster"] });
+    expect(txConn.execute).toHaveBeenCalledWith("DELETE FROM user_roles WHERE user_id = ?", ["u_1"]);
+    expect(txConn.execute).toHaveBeenCalledWith(
+      "INSERT INTO user_roles (user_id, role_id, granted_by, created_at) VALUES (?, ?, ?, ?)",
+      ["u_1", "member", "admin_1", expect.any(Number)],
+    );
+    expect(audit.writeAdminAuditLog).toHaveBeenCalledWith("user_roles_set", "admin_1", {
+      userId: "u_1",
+      roleIds: ["member", "broadcaster"],
+    });
+  });
+
+  it("不能取消最后一个启用中的超级管理员", async () => {
+    db.q1.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes("role_id, is_super_admin, disabled")) {
+        return { role_id: "super_admin", is_super_admin: 1, disabled: 0 };
+      }
+      if (s.includes("SELECT * FROM users WHERE id")) {
+        return userRow({ role_id: "super_admin", is_super_admin: 1 });
+      }
+      if (s.includes("COUNT(*) AS n FROM users u")) return { n: "0" };
+      return null;
+    });
+    await expect(svc().setUserRolesForUser("u_1", [], "admin_1")).rejects.toMatchObject({
+      code: ErrorCode.CONFLICT,
+      message: expect.stringContaining("超级管理员"),
+    });
+    expect(txConn.execute).not.toHaveBeenCalled();
+  });
+
+  it("非超管不能分配权限超过自己的角色", async () => {
+    db.q.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const s = String(sql);
+      if (s.includes("FROM user_roles ur JOIN roles r") && params[0] === "u_actor") {
+        return [{ permissions: JSON.stringify(["users.roles"]) }];
+      }
+      return [];
+    });
+    db.q1.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      const s = String(sql);
+      if (s.includes("role_id, is_super_admin, disabled")) {
+        return { role_id: null, is_super_admin: 0, disabled: 0 };
+      }
+      if (s.includes("SELECT * FROM users WHERE id")) return userRow();
+      if (s.includes("FROM users WHERE id")) return userRow();
+      if (s.includes("FROM roles WHERE id")) {
+        return roleRow(String(params[0]), {
+          name: "管理员",
+          permissions: JSON.stringify(["rooms.*"]),
+          is_system: 1,
+        });
+      }
+      return null;
+    });
+    await expect(svc().setUserRolesForUser("u_1", ["admin"], "u_actor")).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+      message: expect.stringContaining("权限范围"),
+    });
   });
 });

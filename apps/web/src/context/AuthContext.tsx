@@ -20,6 +20,7 @@ export interface User {
   muted: boolean;
   isSuperAdmin?: boolean;
   roleId?: string;
+  roles?: { id: string; name: string; description?: string; auto?: boolean }[];
   permissions?: string[];
   levelBadge?: string;
 }
